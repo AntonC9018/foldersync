@@ -778,7 +778,8 @@ pub fn run_once(
 }
 
 /// The text of `run`'s assistant messages, in order; `None` without any.
-/// Fails closed with `Err` if a truncated assistant message cannot be read to completion.
+/// Paginates through message pages when a thread exceeds 100 items, and fails closed with `Err`
+/// if a truncated assistant message cannot be read to completion.
 pub fn final_reply(
     mcp: &mut dyn McpClient,
     thread: &str,
@@ -786,24 +787,60 @@ pub fn final_reply(
     deadline: Instant,
     stop_flag: &AtomicBool,
 ) -> Result<Option<String>, GuardError> {
-    let resp = mcp.call(
-        "t3_thread_read",
-        json!({
-            "threadId": thread,
-            "view": "messages",
-            "limit": 100,
-            "maxCharsPerItem": READ_CHARS
-        }),
-    )?;
-    let mut items = resp
-        .get("items")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    items.sort_by_key(|item| item.get("position").and_then(Value::as_i64).unwrap_or(0));
+    let mut all_items: Vec<Value> = Vec::new();
+    let mut seen_keys: HashSet<(i64, String)> = HashSet::new();
+    let mut before_pos: Option<i64> = None;
+    let mut list_pages: usize = 0;
+
+    loop {
+        if stop_flag.load(Ordering::Relaxed) {
+            return Err(GuardError::t3("interrupted while reading reply"));
+        }
+        if Instant::now() >= deadline {
+            return Err(GuardError::t3("timed out while reading reply"));
+        }
+        if list_pages >= MAX_READ_PAGES {
+            return Err(GuardError::t3(
+                "thread message pagination exceeded maximum page count",
+            ));
+        }
+        let mut args = serde_json::Map::new();
+        args.insert("threadId".to_owned(), json!(thread));
+        args.insert("view".to_owned(), json!("messages"));
+        args.insert("limit".to_owned(), json!(100));
+        args.insert("maxCharsPerItem".to_owned(), json!(READ_CHARS));
+        if let Some(bp) = before_pos {
+            args.insert("beforePosition".to_owned(), json!(bp));
+        }
+        let resp = mcp.call("t3_thread_read", Value::Object(args))?;
+        list_pages += 1;
+
+        if let Some(arr) = resp.get("items").and_then(Value::as_array) {
+            for item in arr {
+                let pos = item.get("position").and_then(Value::as_i64).unwrap_or(0);
+                let id = item
+                    .get("itemId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                if seen_keys.insert((pos, id)) {
+                    all_items.push(item.clone());
+                }
+            }
+        }
+        let Some(earlier) = resp.get("earlierPosition").and_then(Value::as_i64) else {
+            break;
+        };
+        if before_pos.is_some_and(|prev| earlier >= prev) {
+            break;
+        }
+        before_pos = Some(earlier);
+    }
+
+    all_items.sort_by_key(|item| item.get("position").and_then(Value::as_i64).unwrap_or(0));
 
     let mut parts = Vec::new();
-    for mut item in items {
+    for mut item in all_items {
         if item.get("type").and_then(Value::as_str) != Some("assistant_message") {
             continue;
         }
@@ -1260,6 +1297,50 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("did not advance"), "{err}");
+        assert_eq!(mcp.calls.len(), 2);
+    }
+
+    #[test]
+    fn final_reply_paginates_multiple_message_pages() {
+        let mut mcp = FakeMcp {
+            calls: Vec::new(),
+            handler: Box::new(|tool, args| {
+                assert_eq!(tool, "t3_thread_read");
+                if args.get("beforePosition").is_none() {
+                    Ok(json!({
+                        "items": [{
+                            "position": 105,
+                            "itemId": "item-2",
+                            "type": "assistant_message",
+                            "runId": "r-1",
+                            "text": "second-part"
+                        }],
+                        "earlierPosition": 100
+                    }))
+                } else {
+                    assert_eq!(args["beforePosition"], json!(100));
+                    Ok(json!({
+                        "items": [{
+                            "position": 10,
+                            "itemId": "item-1",
+                            "type": "assistant_message",
+                            "runId": "r-1",
+                            "text": "first-part"
+                        }]
+                    }))
+                }
+            }),
+        };
+        let stop = AtomicBool::new(false);
+        let reply = final_reply(
+            &mut mcp,
+            "t-1",
+            Some("r-1"),
+            Instant::now() + Duration::from_secs(30),
+            &stop,
+        )
+        .unwrap();
+        assert_eq!(reply.as_deref(), Some("first-part\n\nsecond-part"));
         assert_eq!(mcp.calls.len(), 2);
     }
 

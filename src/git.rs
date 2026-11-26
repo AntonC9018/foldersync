@@ -1,6 +1,6 @@
 //! Git repository access, per-repository state files, locking, and bounded subprocess execution.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
@@ -8,7 +8,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -17,6 +18,7 @@ use rustix::process::{Pid, Signal, kill_process_group};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tempfile::NamedTempFile;
+use url::Url;
 
 const MAX_CAPTURE_BYTES: usize = 64 * 1024 * 1024;
 
@@ -40,6 +42,7 @@ pub struct CmdOutput {
     pub stdout: String,
     pub stderr: String,
     pub timed_out: bool,
+    pub truncated: bool,
 }
 
 impl CmdOutput {
@@ -59,24 +62,35 @@ impl CmdOutput {
     }
 }
 
-fn set_nonblocking<Fd: std::os::fd::AsFd>(fd: &Fd) {
+pub(crate) fn set_nonblocking<Fd: std::os::fd::AsFd>(fd: &Fd) {
     if let Ok(flags) = fcntl_getfl(fd) {
         let _ = fcntl_setfl(fd, flags | OFlags::NONBLOCK);
     }
 }
 
 /// Drains available bytes from a non-blocking pipe into `dest` (capping retained bytes at
-/// `MAX_CAPTURE_BYTES` while still discarding overflow to prevent pipe deadlocks).
+/// `max_bytes` while still discarding overflow to prevent pipe deadlocks).
+/// Sets `*truncated = true` if any bytes were discarded.
 /// Returns `true` when EOF or a fatal read error is reached.
-fn drain_nonblocking<R: Read>(pipe: &mut R, dest: &mut Vec<u8>) -> bool {
+fn drain_nonblocking<R: Read>(
+    pipe: &mut R,
+    dest: &mut Vec<u8>,
+    max_bytes: usize,
+    truncated: &mut bool,
+) -> bool {
     let mut chunk = [0u8; 8192];
     loop {
         match pipe.read(&mut chunk) {
             Ok(0) => return true,
             Ok(n) => {
-                if dest.len() < MAX_CAPTURE_BYTES {
-                    let keep = (MAX_CAPTURE_BYTES - dest.len()).min(n);
+                if dest.len() < max_bytes {
+                    let keep = (max_bytes - dest.len()).min(n);
                     dest.extend_from_slice(&chunk[..keep]);
+                    if keep < n {
+                        *truncated = true;
+                    }
+                } else if n > 0 {
+                    *truncated = true;
                 }
             }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => return false,
@@ -96,6 +110,14 @@ pub fn run_command_captured(
     cmd: &mut Command,
     timeout: Option<Duration>,
 ) -> Result<CmdOutput, GuardError> {
+    run_command_captured_limit(cmd, timeout, MAX_CAPTURE_BYTES)
+}
+
+fn run_command_captured_limit(
+    cmd: &mut Command,
+    timeout: Option<Duration>,
+    max_capture_bytes: usize,
+) -> Result<CmdOutput, GuardError> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -113,6 +135,8 @@ pub fn run_command_captured(
 
     let mut stdout_bytes = Vec::new();
     let mut stderr_bytes = Vec::new();
+    let mut stdout_truncated = false;
+    let mut stderr_truncated = false;
     let deadline = timeout.map(|limit| Instant::now() + limit);
     let mut status = None;
     let mut timed_out = false;
@@ -120,12 +144,22 @@ pub fn run_command_captured(
 
     loop {
         if let Some(p) = stdout_pipe.as_mut()
-            && drain_nonblocking(p, &mut stdout_bytes)
+            && drain_nonblocking(
+                p,
+                &mut stdout_bytes,
+                max_capture_bytes,
+                &mut stdout_truncated,
+            )
         {
             stdout_pipe = None;
         }
         if let Some(p) = stderr_pipe.as_mut()
-            && drain_nonblocking(p, &mut stderr_bytes)
+            && drain_nonblocking(
+                p,
+                &mut stderr_bytes,
+                max_capture_bytes,
+                &mut stderr_truncated,
+            )
         {
             stderr_pipe = None;
         }
@@ -170,7 +204,7 @@ pub fn run_command_captured(
             tv_nsec: 25_000_000,
         };
         if poll_fds.is_empty() {
-            std::thread::sleep(Duration::from_millis(25));
+            thread::sleep(Duration::from_millis(25));
         } else {
             let _ = poll(&mut poll_fds, Some(&slice));
         }
@@ -184,6 +218,7 @@ pub fn run_command_captured(
         stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
         stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
         timed_out,
+        truncated: stdout_truncated || stderr_truncated,
     })
 }
 
@@ -258,7 +293,8 @@ impl Repo {
         cmd
     }
 
-    /// Runs git, capturing stdout and stderr; returns `Err(CommandFailed)` on non-zero exit.
+    /// Runs git, capturing stdout and stderr; returns `Err(CommandFailed)` on non-zero exit
+    /// or `Err(Internal)` if captured output exceeded the capture limit.
     pub fn run_checked(&self, args: &[&str]) -> Result<CmdOutput, GuardError> {
         let out = self.run_raw(args, None, &[])?;
         if !out.success() {
@@ -267,6 +303,12 @@ impl Repo {
                 code: out.code,
                 stderr_tail: out.stderr_tail(),
             });
+        }
+        if out.truncated {
+            return Err(GuardError::internal(format!(
+                "{} output exceeded capture limit and was truncated",
+                format_git_cmd(&self.path, args)
+            )));
         }
         Ok(out)
     }
@@ -338,7 +380,7 @@ impl Repo {
         args.extend_from_slice(revisions);
         let text = self.git(&args)?;
         text.parse::<usize>()
-            .map_err(|_| GuardError::refused(format!("invalid commit count: {text}")))
+            .map_err(|_| GuardError::internal(format!("invalid commit count: {text}")))
     }
 
     pub fn is_clean(&self) -> Result<bool, GuardError> {
@@ -447,7 +489,7 @@ impl Repo {
     pub fn common_dir_checked(&self) -> Result<PathBuf, GuardError> {
         let raw = self.git(&["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
         if raw.is_empty() {
-            return Err(GuardError::refused("could not determine git common dir"));
+            return Err(GuardError::internal("could not determine git common dir"));
         }
         Ok(expand_path(&raw))
     }
@@ -526,19 +568,160 @@ impl Repo {
         let Ok(remotes) = self.git(&["remote"]) else {
             return false;
         };
+        let repo_canon = fs::canonicalize(&self.path).unwrap_or_else(|_| self.path.clone());
+        let repo_git_canon = fs::canonicalize(self.path.join(".git")).ok();
         for name in remotes.lines() {
             let url = self.remote_url(name);
             if url.is_empty() {
                 continue;
             }
-            let expanded_tilde = expand_tilde(&url);
-            if expanded_tilde.exists() && expand_path(&url) == self.path {
-                continue;
+            if let Some(local_target) = resolve_local_remote(&self.path, &url)
+                && local_target.exists()
+            {
+                let target_canon = fs::canonicalize(&local_target).unwrap_or(local_target);
+                if target_canon == repo_canon || repo_git_canon.as_ref() == Some(&target_canon) {
+                    continue;
+                }
             }
             return true;
         }
         false
     }
+}
+
+/// Resolves a local or `file://` remote URL against `repo_dir`; returns `None` for network URLs.
+fn resolve_local_remote(repo_dir: &Path, raw: &str) -> Option<PathBuf> {
+    if raw.starts_with("file://") {
+        let parsed = Url::parse(raw).ok()?;
+        return parsed.to_file_path().ok();
+    }
+    if raw.contains("://") {
+        return None;
+    }
+    // SCP-like syntax `host:path` (colon before any slash) is a remote SSH URL, not a local path.
+    if let Some(colon) = raw.find(':')
+        && !raw[..colon].contains('/')
+        && !raw.starts_with('/')
+        && !raw.starts_with('.')
+    {
+        return None;
+    }
+    let expanded = expand_tilde(raw);
+    if expanded.is_absolute() {
+        Some(expanded)
+    } else {
+        Some(repo_dir.join(expanded))
+    }
+}
+
+/// Strips credentials (username/password) and query/fragment from a remote URL before sending it
+/// to an external LLM reviewer or saving it in prompt history.
+#[must_use]
+pub fn sanitize_remote_url(raw: &str) -> String {
+    if raw.contains("://") {
+        if let Ok(mut parsed) = Url::parse(raw) {
+            if matches!(parsed.scheme(), "http" | "https" | "ssh" | "git" | "ftp") {
+                let _ = parsed.set_username("");
+                let _ = parsed.set_password(None);
+                parsed.set_query(None);
+                parsed.set_fragment(None);
+                return parsed.to_string();
+            }
+            return raw.to_owned();
+        }
+        // Fallback for malformed scheme URLs carrying userinfo before host.
+        if let Some(scheme_end) = raw.find("://") {
+            let after_scheme = &raw[scheme_end + 3..];
+            let auth_end = after_scheme
+                .find(['/', '?', '#'])
+                .unwrap_or(after_scheme.len());
+            let auth = &after_scheme[..auth_end];
+            let rest_path = &after_scheme[auth_end..];
+            let clean_path = rest_path.split(['?', '#']).next().unwrap_or("");
+            if let Some((_, host)) = auth.rsplit_once('@') {
+                return format!("{}{host}{clean_path}", &raw[..scheme_end + 3]);
+            }
+            return format!("{}{auth}{clean_path}", &raw[..scheme_end + 3]);
+        }
+    }
+    // SCP-like syntax: `user[:pass]@host:path` -> preserve literal `git@`, strip any other userinfo.
+    if let Some(colon) = raw.find(':')
+        && !raw[..colon].contains('/')
+        && let Some((userinfo, host_and_path)) = raw.split_once('@')
+        && !userinfo.contains('/')
+    {
+        if userinfo == "git" {
+            return raw.to_owned();
+        }
+        return host_and_path.to_owned();
+    }
+    raw.to_owned()
+}
+
+/// Groups indices into `repos` by canonical `git-common-dir` so sibling worktrees run serially
+/// without racing on shared remote-tracking refs while distinct repositories run in parallel.
+#[must_use]
+pub fn group_by_common_dir(repos: &[&Repo]) -> Vec<Vec<usize>> {
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut group_idx: HashMap<PathBuf, usize> = HashMap::new();
+    for (idx, repo) in repos.iter().enumerate() {
+        let common = repo.common_dir();
+        if let Some(&g) = group_idx.get(&common) {
+            groups[g].push(idx);
+        } else {
+            let g = groups.len();
+            group_idx.insert(common, g);
+            groups.push(vec![idx]);
+        }
+    }
+    groups
+}
+
+/// Runs `f(idx)` across `groups` using up to `max_workers` scoped threads (executing each group's
+/// indices serially), returning results sorted by original index.
+pub fn run_parallel_groups<T: Send, F>(
+    groups: Vec<Vec<usize>>,
+    max_workers: usize,
+    f: F,
+) -> Vec<(usize, T)>
+where
+    F: Fn(usize) -> T + Sync,
+{
+    if groups.is_empty() {
+        return Vec::new();
+    }
+    let worker_count = groups.len().clamp(1, max_workers.max(1));
+    let queue: Mutex<Vec<Vec<usize>>> = Mutex::new(groups);
+    let results: Mutex<Vec<(usize, T)>> = Mutex::new(Vec::new());
+    let f_ref = &f;
+
+    thread::scope(|s| {
+        for _ in 0..worker_count {
+            s.spawn(|| {
+                loop {
+                    let next = {
+                        let mut q = queue.lock().expect("queue lock");
+                        if q.is_empty() {
+                            None
+                        } else {
+                            Some(q.remove(0))
+                        }
+                    };
+                    let Some(indices) = next else {
+                        break;
+                    };
+                    for idx in indices {
+                        let value = f_ref(idx);
+                        results.lock().expect("results lock").push((idx, value));
+                    }
+                }
+            });
+        }
+    });
+
+    let mut ordered = results.into_inner().expect("results");
+    ordered.sort_by_key(|(idx, _)| *idx);
+    ordered
 }
 
 /// True when `path` is a linked git worktree (its git-dir differs from git-common-dir).
@@ -569,12 +752,15 @@ pub fn is_linked_worktree(path: &Path) -> bool {
     lines.len() == 2 && expand_path(lines[0]) != expand_path(lines[1])
 }
 
-/// Non-interactive git network environment (no terminal prompts, SSH `BatchMode`).
+/// Non-interactive git network environment (no terminal or askpass prompts, SSH `BatchMode`).
 #[must_use]
 pub fn noninteractive_git_env() -> Vec<(&'static str, String)> {
     let ssh = env::var("GIT_SSH_COMMAND").unwrap_or_else(|_| "ssh -o BatchMode=yes".to_owned());
     vec![
         ("GIT_TERMINAL_PROMPT", "0".to_owned()),
+        ("GIT_ASKPASS", String::new()),
+        ("SSH_ASKPASS", String::new()),
+        ("SSH_ASKPASS_REQUIRE", "never".to_owned()),
         ("GIT_SSH_COMMAND", ssh),
     ]
 }
@@ -616,5 +802,70 @@ mod tests {
             "timed out command took too long: {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn capture_limit_sets_truncated_flag() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "printf '0123456789abcdef'"]);
+        let out = run_command_captured_limit(&mut cmd, Some(Duration::from_secs(5)), 8).unwrap();
+        assert!(out.success());
+        assert!(out.truncated);
+        assert_eq!(out.stdout, "01234567");
+
+        let mut cmd2 = Command::new("sh");
+        cmd2.args(["-c", "printf '01234567'"]);
+        let out2 = run_command_captured_limit(&mut cmd2, Some(Duration::from_secs(5)), 8).unwrap();
+        assert!(out2.success());
+        assert!(!out2.truncated);
+        assert_eq!(out2.stdout, "01234567");
+    }
+
+    #[test]
+    fn sanitize_remote_url_strips_credentials_and_query() {
+        assert_eq!(
+            sanitize_remote_url("https://user:ghp_secret@github.com/org/repo.git?token=1#frag"),
+            "https://github.com/org/repo.git"
+        );
+        assert_eq!(
+            sanitize_remote_url("https://ghp_onlytoken@github.com/org/repo.git"),
+            "https://github.com/org/repo.git"
+        );
+        assert_eq!(
+            sanitize_remote_url("ssh://git@github.com:22/org/repo.git"),
+            "ssh://github.com:22/org/repo.git"
+        );
+        assert_eq!(
+            sanitize_remote_url("git@github.com:org/repo.git"),
+            "git@github.com:org/repo.git"
+        );
+        assert_eq!(
+            sanitize_remote_url("user:secret@github.com:org/repo.git"),
+            "github.com:org/repo.git"
+        );
+        assert_eq!(sanitize_remote_url("/tmp/bare.git"), "/tmp/bare.git");
+    }
+
+    #[test]
+    fn has_external_remote_resolves_relative_and_file_urls_against_repo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_dir = tmp.path().join("self-repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+        let init = Command::new("git")
+            .args(["-C", repo_dir.to_str().unwrap(), "init", "-q"])
+            .status()
+            .unwrap();
+        assert!(init.success());
+
+        let repo = Repo::new(repo_dir.clone(), RepoSettings::default());
+        repo.run_checked(&["remote", "add", "rel", "."]).unwrap();
+        let file_url = format!("file://{}", repo_dir.display());
+        repo.run_checked(&["remote", "add", "fileurl", &file_url])
+            .unwrap();
+        assert!(!repo.has_external_remote());
+
+        repo.run_checked(&["remote", "add", "ext", "https://github.com/org/repo.git"])
+            .unwrap();
+        assert!(repo.has_external_remote());
     }
 }

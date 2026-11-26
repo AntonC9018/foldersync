@@ -3,14 +3,13 @@
 use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Mutex;
-use std::thread;
 
 use clap::{Parser, Subcommand};
 
 use crate::config::{discover, expand_tilde, load_config, select};
 use crate::diff_view::{BOLD, RED, ask, describe, paint, safe};
 use crate::error::GuardError;
+use crate::git::{group_by_common_dir, run_parallel_groups};
 use crate::ops::{
     apply, fetch, hardening_enabled, llm_prompt, llm_review, push_many, report_result, review,
     summarize, trust, wants_llm_review,
@@ -18,8 +17,6 @@ use crate::ops::{
 use crate::status::{StatusReport, read_status};
 use crate::t3_review::{self, T3ReviewArgs};
 use crate::tray;
-
-type FetchOutcome = (usize, Result<Option<String>, GuardError>, Vec<String>);
 
 #[derive(Debug, Parser)]
 #[command(
@@ -189,6 +186,10 @@ pub fn run() -> ExitCode {
             eprintln!("t3 review failed: {}", safe(&msg, false));
             1
         }
+        Err(GuardError::Interrupted) => {
+            eprintln!("{}", paint("Interrupted", &[RED, BOLD]));
+            130
+        }
         Err(err) => {
             eprintln!("{}", paint(&safe(&err.to_string(), false), &[RED, BOLD]));
             1
@@ -202,10 +203,11 @@ pub fn run() -> ExitCode {
 }
 
 fn dispatch(cli: Cli) -> Result<i32, GuardError> {
+    let config_path = cli.config;
     match cli.command {
         Command::Tray => {
             tray::run()?;
-            return Ok(0);
+            Ok(0)
         }
         Command::T3Review {
             settle,
@@ -240,74 +242,27 @@ fn dispatch(cli: Cli) -> Result<i32, GuardError> {
                 open,
             };
             t3_review::execute(&args)?;
-            return Ok(0);
+            Ok(0)
         }
-        _ => {}
-    }
-
-    let config = load_config(cli.config.as_deref())?;
-    let repos = discover(&config);
-
-    match cli.command {
         Command::Repos => {
-            for repo in &repos {
+            let config = load_config(config_path.as_deref())?;
+            for repo in discover(&config) {
                 println!("{}", repo.path_str());
             }
             Ok(0)
         }
         Command::Fetch { repo: paths } => {
+            let config = load_config(config_path.as_deref())?;
+            let repos = discover(&config);
             let chosen = select(&repos, &paths)?;
-            // Group worktrees sharing the same git-common-dir so they never race on shared
-            // remote-tracking refs, while distinct repositories fetch in parallel (up to 8).
-            let mut groups: Vec<Vec<usize>> = Vec::new();
-            let mut group_idx: std::collections::HashMap<PathBuf, usize> =
-                std::collections::HashMap::new();
-            for (idx, repo) in chosen.iter().enumerate() {
-                let common = repo.common_dir();
-                if let Some(&g) = group_idx.get(&common) {
-                    groups[g].push(idx);
-                } else {
-                    let g = groups.len();
-                    group_idx.insert(common, g);
-                    groups.push(vec![idx]);
-                }
-            }
-            let worker_count = groups.len().clamp(1, 8);
-            let queue: Mutex<Vec<Vec<usize>>> = Mutex::new(groups);
-            let outcomes: Mutex<Vec<FetchOutcome>> = Mutex::new(Vec::new());
-
-            thread::scope(|s| {
-                for _ in 0..worker_count {
-                    s.spawn(|| {
-                        loop {
-                            let next = {
-                                let mut q = queue.lock().expect("queue lock");
-                                if q.is_empty() {
-                                    None
-                                } else {
-                                    Some(q.remove(0))
-                                }
-                            };
-                            let Some(indices) = next else {
-                                break;
-                            };
-                            for idx in indices {
-                                let repo = chosen[idx];
-                                let res = fetch(repo, Some(&config.reviewer));
-                                let desc = describe(&read_status(repo));
-                                outcomes
-                                    .lock()
-                                    .expect("outcomes lock")
-                                    .push((idx, res, desc));
-                            }
-                        }
-                    });
-                }
+            let groups = group_by_common_dir(&chosen);
+            let ordered = run_parallel_groups(groups, 8, |idx| {
+                let repo = chosen[idx];
+                let res = fetch(repo, Some(&config.reviewer));
+                let desc = describe(&read_status(repo));
+                (res, desc)
             });
-
-            let mut ordered = outcomes.into_inner().expect("outcomes");
-            ordered.sort_by_key(|(idx, _, _)| *idx);
-            for (idx, res, desc) in ordered {
+            for (idx, (res, desc)) in ordered {
                 let repo = chosen[idx];
                 let _ = report_result(repo, res.map(Option::unwrap_or_default));
                 for line in desc {
@@ -318,35 +273,11 @@ fn dispatch(cli: Cli) -> Result<i32, GuardError> {
             Ok(0)
         }
         Command::Status { json, repo: paths } => {
+            let config = load_config(config_path.as_deref())?;
+            let repos = discover(&config);
             let chosen = select(&repos, &paths)?;
-            let worker_count = chosen.len().clamp(1, 8);
-            let queue: Mutex<Vec<usize>> = Mutex::new((0..chosen.len()).collect());
-            let results: Mutex<Vec<(usize, crate::status::Status)>> = Mutex::new(Vec::new());
-
-            thread::scope(|s| {
-                for _ in 0..worker_count {
-                    s.spawn(|| {
-                        loop {
-                            let next = {
-                                let mut q = queue.lock().expect("queue lock");
-                                if q.is_empty() {
-                                    None
-                                } else {
-                                    Some(q.remove(0))
-                                }
-                            };
-                            let Some(idx) = next else {
-                                break;
-                            };
-                            let st = read_status(chosen[idx]);
-                            results.lock().expect("results lock").push((idx, st));
-                        }
-                    });
-                }
-            });
-
-            let mut ordered = results.into_inner().expect("results");
-            ordered.sort_by_key(|(idx, _)| *idx);
+            let groups = (0..chosen.len()).map(|i| vec![i]).collect();
+            let ordered = run_parallel_groups(groups, 8, |idx| read_status(chosen[idx]));
             if json {
                 let report = StatusReport {
                     repos: ordered.into_iter().map(|(_, st)| st.to_wire()).collect(),
@@ -362,10 +293,14 @@ fn dispatch(cli: Cli) -> Result<i32, GuardError> {
             Ok(0)
         }
         Command::Review { repo, editor, .. } => {
+            let config = load_config(config_path.as_deref())?;
+            let repos = discover(&config);
             let chosen = select(&repos, &[repo])?;
             review(chosen[0], editor.as_deref(), Some(&config.reviewer))
         }
         Command::Apply { repo, commit, .. } => {
+            let config = load_config(config_path.as_deref())?;
+            let repos = discover(&config);
             let chosen = select(&repos, &[repo])?;
             apply(chosen[0], &commit, Some(&config.reviewer))?;
             Ok(0)
@@ -376,6 +311,8 @@ fn dispatch(cli: Cli) -> Result<i32, GuardError> {
             confirm,
             ..
         } => {
+            let config = load_config(config_path.as_deref())?;
+            let repos = discover(&config);
             let chosen = select(&repos, &[repo])?;
             trust(chosen[0], &commit, confirm, Some(&config.reviewer))?;
             Ok(0)
@@ -386,6 +323,8 @@ fn dispatch(cli: Cli) -> Result<i32, GuardError> {
             confirm,
             ..
         } => {
+            let config = load_config(config_path.as_deref())?;
+            let repos = discover(&config);
             let chosen = if !paths.is_empty() {
                 select(&repos, &paths)?
             } else if all {
@@ -404,6 +343,8 @@ fn dispatch(cli: Cli) -> Result<i32, GuardError> {
             open,
             ..
         } => {
+            let config = load_config(config_path.as_deref())?;
+            let repos = discover(&config);
             let chosen = if !paths.is_empty() {
                 select(&repos, &paths)?
             } else if flagged {
@@ -419,18 +360,25 @@ fn dispatch(cli: Cli) -> Result<i32, GuardError> {
                 if flagged && !wants_llm_review(&read_status(repo)) {
                     continue;
                 }
-                let res = llm_review(repo, &config.reviewer, open).map(|rec| summarize(&rec));
-                code |= report_result(repo, res);
+                match llm_review(repo, &config.reviewer, open) {
+                    Ok(rec) => code |= report_result(repo, Ok(summarize(&rec))),
+                    Err(GuardError::Interrupted) => {
+                        let _ = report_result(repo, Err(GuardError::Interrupted));
+                        return Err(GuardError::Interrupted);
+                    }
+                    Err(err) => code |= report_result(repo, Err(err)),
+                }
             }
             Ok(code)
         }
         Command::DumpPrompt { repo } => {
+            let config = load_config(config_path.as_deref())?;
+            let repos = discover(&config);
             let chosen = select(&repos, &[repo])?;
             let status = read_status(chosen[0]);
             let (prompt, _nonce, _pre) = llm_prompt(chosen[0], &status, hardening_enabled())?;
             print!("{prompt}");
             Ok(0)
         }
-        Command::Tray | Command::T3Review { .. } => unreachable!(),
     }
 }

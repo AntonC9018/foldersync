@@ -4,17 +4,16 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::env;
 use std::io::{self, Read, Write};
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use rustix::process::{Pid, Signal, kill_process_group};
 use serde_json::Value;
+use signal_hook::SigId;
 
 use crate::config::ReviewerConfig;
 use crate::diff_view::{
@@ -23,14 +22,15 @@ use crate::diff_view::{
 };
 use crate::error::GuardError;
 use crate::git::{
-    LEGACY_REVIEWED_REF, NO_HOOKS, Repo, Tracking, is_linked_worktree, noninteractive_git_env,
-    run_command_captured,
+    LEGACY_REVIEWED_REF, NO_HOOKS, Repo, Tracking, group_by_common_dir, is_linked_worktree,
+    noninteractive_git_env, run_command_captured, run_parallel_groups, sanitize_remote_url,
+    set_nonblocking,
 };
 use crate::prechecks::{self, PrecheckFinding};
 use crate::review_prompt::{self, PromptInput, VerdictDecision};
 use crate::status::{
-    FetchState, LlmState, PushState, Status, accept_tags, baseline, pid_alive, read_llm_state,
-    read_status,
+    FetchState, LlmState, PushState, Status, accept_tags, baseline, pid_alive, process_start_time,
+    read_llm_state, read_status,
 };
 
 #[must_use]
@@ -133,12 +133,33 @@ pub fn fetch(repo: &Repo, reviewer: Option<&ReviewerConfig>) -> Result<Option<St
         let status = read_status(repo);
         if low_risk(&status) {
             if let Some(remote) = status.remote.as_deref() {
-                forward(repo, &tracking, remote, "low-risk fast-forward")?;
+                if let Err(err) = forward(repo, &tracking, remote, "low-risk fast-forward") {
+                    let _ = repo.write_state(
+                        "fetch.json",
+                        &FetchState {
+                            at: Some(now_unix()),
+                            error: Some(format!("auto-merge failed: {}", err.detail())),
+                        },
+                    );
+                    return Err(err);
+                }
                 result_note = Some(format!("fast-forwarded to {}", short(Some(remote), 10)));
             }
         } else if clean_verdict_waiting(&status) {
             let mut rec = status.llm;
-            result_note = Some(merge_reviewed(repo, &mut rec)?);
+            match merge_reviewed(repo, &mut rec) {
+                Ok(note) => result_note = Some(note),
+                Err(err) => {
+                    let _ = repo.write_state(
+                        "fetch.json",
+                        &FetchState {
+                            at: Some(now_unix()),
+                            error: Some(format!("auto-merge failed: {}", err.detail())),
+                        },
+                    );
+                    return Err(err);
+                }
+            }
         }
     }
     settle_if_pulled(repo, reviewer);
@@ -229,7 +250,11 @@ fn merge_reviewed(repo: &Repo, record: &mut LlmState) -> Result<String, GuardErr
         record.note = Some(format!("not merged: {}", problems.join("; ")));
     } else if let Some(target) = record.new.clone() {
         let tracking = repo.tracking()?;
-        forward(repo, &tracking, &target, "LLM review clean")?;
+        if let Err(err) = forward(repo, &tracking, &target, "LLM review clean") {
+            record.note = Some(format!("merge failed: {}", err.detail()));
+            let _ = repo.write_state("llm-review.json", record);
+            return Err(err);
+        }
         record.merged = Some(true);
         record.note = Some(format!("merged {}", short(Some(&target), 10)));
     }
@@ -371,36 +396,47 @@ pub fn trust(
     confirm: bool,
     reviewer: Option<&ReviewerConfig>,
 ) -> Result<(), GuardError> {
-    let sha = {
+    // Resolve the target commit and ask for confirmation without holding any repository lock so
+    // an unanswered terminal prompt cannot stall background fetches, pushes, or sibling worktrees.
+    let tracking_before = repo.tracking()?;
+    let Some(sha) = repo.rev(commit) else {
+        return Err(GuardError::refused(format!(
+            "{commit} is not a commit in {}",
+            tracking_before.upstream
+        )));
+    };
+    if !repo.is_ancestor(&sha, &tracking_before.upstream) {
+        return Err(GuardError::refused(format!(
+            "{commit} is not a commit in {}",
+            tracking_before.upstream
+        )));
+    }
+    if confirm {
+        show_review(repo, &read_status(repo));
+        if ask(&format!(
+            "\nMark {} and everything before it as reviewed? [y/N] ",
+            short(Some(&sha), 10)
+        )) != "y"
+        {
+            return Err(GuardError::refused("not confirmed"));
+        }
+    }
+
+    {
         let _common_lock = repo.common_lock()?;
         let _lock = repo.lock()?;
         let tracking = repo.tracking()?;
-        let Some(sha) = repo.rev(commit) else {
+        if repo.rev(commit).as_deref() != Some(sha.as_str())
+            || !repo.is_ancestor(&sha, &tracking.upstream)
+        {
             return Err(GuardError::refused(format!(
-                "{commit} is not a commit in {}",
+                "{commit} moved or is no longer in {}; inspect and try again",
                 tracking.upstream
             )));
-        };
-        if !repo.is_ancestor(&sha, &tracking.upstream) {
-            return Err(GuardError::refused(format!(
-                "{commit} is not a commit in {}",
-                tracking.upstream
-            )));
-        }
-        if confirm {
-            show_review(repo, &read_status(repo));
-            if ask(&format!(
-                "\nMark {} and everything before it as reviewed? [y/N] ",
-                short(Some(&sha), 10)
-            )) != "y"
-            {
-                return Err(GuardError::refused("not confirmed"));
-            }
         }
         repo.set_reviewed(&tracking, &sha, "trusted by a person")?;
         accept_tags(repo, true)?;
-        sha
-    };
+    }
     settle_if_pulled(repo, reviewer);
     println!(
         "Reviewed commit of {} set to {}.",
@@ -562,54 +598,12 @@ pub fn push_many(repos: &[&Repo], confirm: bool) -> Result<i32, GuardError> {
         }
     }
 
-    // Group sibling worktrees sharing the same git-common-dir so they never race on shared refs.
-    let mut groups: Vec<Vec<usize>> = Vec::new();
-    let mut group_idx: HashMap<PathBuf, usize> = HashMap::new();
-    for (idx, (repo, _)) in eligible.iter().enumerate() {
-        let common = repo.common_dir();
-        if let Some(&g) = group_idx.get(&common) {
-            groups[g].push(idx);
-        } else {
-            let g = groups.len();
-            group_idx.insert(common, g);
-            groups.push(vec![idx]);
-        }
-    }
-
-    let worker_count = groups.len().clamp(1, 8);
-    let queue: Mutex<Vec<Vec<usize>>> = Mutex::new(groups);
-    let results: Mutex<Vec<(usize, Result<String, GuardError>)>> = Mutex::new(Vec::new());
-
-    thread::scope(|s| {
-        for _ in 0..worker_count {
-            s.spawn(|| {
-                loop {
-                    let next = {
-                        let mut q = queue.lock().expect("queue lock");
-                        if q.is_empty() {
-                            None
-                        } else {
-                            Some(q.remove(0))
-                        }
-                    };
-                    let Some(indices) = next else {
-                        break;
-                    };
-                    for idx in indices {
-                        let repo = eligible[idx].0;
-                        let res = push(repo);
-                        results.lock().expect("results lock").push((idx, res));
-                    }
-                }
-            });
-        }
-    });
-
-    let mut ordered = results.into_inner().expect("results");
-    ordered.sort_by_key(|(idx, _)| *idx);
+    let eligible_repos: Vec<&Repo> = eligible.iter().map(|(r, _)| *r).collect();
+    let groups = group_by_common_dir(&eligible_repos);
+    let ordered = run_parallel_groups(groups, 8, |idx| push(eligible_repos[idx]));
     let mut code = 0;
     for (idx, res) in ordered {
-        let repo = eligible[idx].0;
+        let repo = eligible_repos[idx];
         code |= report_result(repo, res);
     }
     Ok(code)
@@ -726,7 +720,9 @@ pub fn llm_review(
                 "every incoming commit is reviewed already",
             ));
         }
-        if status.llm.state.as_deref() == Some("running") && pid_alive(status.llm.pid) {
+        if status.llm.state.as_deref() == Some("running")
+            && pid_alive(status.llm.pid, status.llm.pid_start)
+        {
             let tid = status.llm.thread_id.as_deref().unwrap_or("unknown");
             return Err(GuardError::refused(format!(
                 "a review is already running (thread {tid})"
@@ -739,11 +735,13 @@ pub fn llm_review(
             short(status.reviewed.as_deref(), 7),
             short(status.remote.as_deref(), 7)
         );
+        let my_pid = std::process::id();
         let rec = LlmState {
             state: Some("running".to_owned()),
             old: status.reviewed.clone(),
             new: status.remote.clone(),
-            pid: Some(std::process::id()),
+            pid: Some(my_pid),
+            pid_start: process_start_time(my_pid),
             started: Some(now_unix()),
             ..LlmState::default()
         };
@@ -755,11 +753,15 @@ pub fn llm_review(
     {
         Ok(res) => res,
         Err(err) => {
+            let was_interrupted = matches!(err, GuardError::Interrupted);
             if let Ok(_lock) = repo.lock() {
                 record.state = Some("done".to_owned());
                 record.finished = Some(now_unix());
                 record.verdict = Some("invalid".to_owned());
                 record.model_verdict = Some("invalid".to_owned());
+                if was_interrupted {
+                    record.interrupted_pid = Some(true);
+                }
                 record.prechecks = Some(pre);
                 record.note = Some(err.detail());
                 let _ = repo.write_state("llm-review.json", &record);
@@ -767,6 +769,7 @@ pub fn llm_review(
             return Err(err);
         }
     };
+    let ended_interrupted = problem.as_deref() == Some("the review run ended as interrupted");
     let parsed = match problem {
         Some(err) => Err(err),
         None => review_prompt::parse_verdict(reply.as_deref(), &nonce),
@@ -797,6 +800,9 @@ pub fn llm_review(
                 .to_owned(),
         );
         record.model_verdict = Some(model_verdict_str.to_owned());
+        if ended_interrupted {
+            record.interrupted_pid = Some(true);
+        }
         record.prechecks = Some(pre.clone());
         record.summary = Some(summary);
         match parsed {
@@ -820,6 +826,32 @@ pub fn llm_review(
     Ok(record)
 }
 
+/// Unregisters temporary `signal-hook` handlers on scope exit so repeated runs never accumulate
+/// handlers or interfere with subsequent commands.
+struct SignalGuard {
+    ids: Vec<SigId>,
+}
+
+impl SignalGuard {
+    fn register(signals: &[i32], flag: &Arc<AtomicBool>) -> Self {
+        let mut ids = Vec::with_capacity(signals.len());
+        for &sig in signals {
+            if let Ok(id) = signal_hook::flag::register(sig, Arc::clone(flag)) {
+                ids.push(id);
+            }
+        }
+        Self { ids }
+    }
+}
+
+impl Drop for SignalGuard {
+    fn drop(&mut self) {
+        for id in self.ids.drain(..) {
+            signal_hook::low_level::unregister(id);
+        }
+    }
+}
+
 /// Ensures a spawned reviewer subprocess (and its process group) is terminated and reaped on
 /// early return or panic.
 struct ChildGuard {
@@ -835,10 +867,11 @@ impl ChildGuard {
         let mut child = self.child.take().expect("child already waited");
         child.wait()
     }
-}
 
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
+    /// Gracefully terminates the child's process group with `SIGTERM`, waiting up to 20 s for
+    /// cleanup (`t3-review` wait slice + thread interrupt + session revoke) unless `force_flag`
+    /// fires on a second signal, then escalates to `SIGKILL` and reaps the child.
+    fn terminate(&mut self, force_flag: Option<&AtomicBool>) {
         let Some(mut child) = self.child.take() else {
             return;
         };
@@ -849,10 +882,13 @@ impl Drop for ChildGuard {
         if let Some(pg) = pgid {
             let _ = kill_process_group(pg, Signal::TERM);
         }
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(20);
         while Instant::now() < deadline {
             if child.try_wait().ok().flatten().is_some() {
                 return;
+            }
+            if force_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                break;
             }
             thread::sleep(Duration::from_millis(25));
         }
@@ -861,6 +897,12 @@ impl Drop for ChildGuard {
         }
         let _ = child.kill();
         let _ = child.wait();
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.terminate(None);
     }
 }
 
@@ -887,22 +929,20 @@ fn run_reviewer(
         .process_group(0);
 
     let stop_flag = Arc::new(AtomicBool::new(false));
-    for sig in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
-        let _ = signal_hook::flag::register_conditional_shutdown(
-            sig,
-            128 + sig,
-            Arc::clone(&stop_flag),
-        );
-        let _ = signal_hook::flag::register(sig, Arc::clone(&stop_flag));
-    }
+    let _signal_guard = SignalGuard::register(
+        &[
+            signal_hook::consts::SIGTERM,
+            signal_hook::consts::SIGINT,
+            signal_hook::consts::SIGHUP,
+        ],
+        &stop_flag,
+    );
 
     let mut child = cmd.spawn()?;
     let mut stdin = child.stdin.take().expect("stdin piped");
     let mut stdout = child.stdout.take().expect("stdout piped");
     let mut stderr = child.stderr.take().expect("stderr piped");
-    if let Ok(flags) = fcntl_getfl(&stdout) {
-        let _ = fcntl_setfl(&stdout, flags | OFlags::NONBLOCK);
-    }
+    set_nonblocking(&stdout);
     let mut guard = ChildGuard::new(child);
 
     let prompt_bytes = prompt.as_bytes().to_vec();
@@ -1015,10 +1055,13 @@ fn run_reviewer(
     }
 
     if interrupted {
-        drop(guard);
+        // Reset the flag so a second signal during the 20 s grace window immediately escalates
+        // to SIGKILL without leaving the child process group orphaned.
+        stop_flag.store(false, Ordering::Relaxed);
+        guard.terminate(Some(&stop_flag));
         let _ = writer.join();
         let _ = err_reader.join();
-        return Ok((None, Some("interrupted".to_owned())));
+        return Err(GuardError::Interrupted);
     }
 
     let _ = writer.join();
@@ -1136,11 +1179,13 @@ pub fn llm_prompt(
         .ok_or_else(|| GuardError::refused("missing remote commit"))?;
     let range = format!("{old}..{new}");
 
-    let log_text = repo
-        .run_checked(&[
+    let mut truncated_findings = Vec::new();
+    let log_out = repo.run_raw(
+        &[
             "-c",
             "core.quotePath=false",
             "log",
+            "--no-color",
             "--no-ext-diff",
             "--no-textconv",
             "--reverse",
@@ -1148,10 +1193,28 @@ pub fn llm_prompt(
             "--format=%H %an <%ae> %ad%n    %s%n%b",
             "--stat",
             &range,
-        ])?
-        .stdout;
-    let diff_text = repo
-        .run_checked(&[
+        ],
+        None,
+        &[],
+    )?;
+    if !log_out.success() {
+        return Err(GuardError::CommandFailed {
+            command: format!("git -C {} log {range}", repo.path_str()),
+            code: log_out.code,
+            stderr_tail: log_out.stderr_tail(),
+        });
+    }
+    if log_out.truncated {
+        truncated_findings.push(PrecheckFinding {
+            path: "(commit log)".to_owned(),
+            concern: "commit log exceeded capture limit and was truncated; inspect by hand"
+                .to_owned(),
+        });
+    }
+    let log_text = log_out.stdout;
+
+    let diff_out = repo.run_raw(
+        &[
             "-c",
             "core.quotePath=false",
             "diff",
@@ -1159,10 +1222,41 @@ pub fn llm_prompt(
             "--no-ext-diff",
             "--no-textconv",
             &range,
-        ])?
-        .stdout;
-    let raw_paths: Vec<String> = repo
-        .run_checked(&["diff", "-z", "--name-only", &range])?
+        ],
+        None,
+        &[],
+    )?;
+    if !diff_out.success() {
+        return Err(GuardError::CommandFailed {
+            command: format!("git -C {} diff {range}", repo.path_str()),
+            code: diff_out.code,
+            stderr_tail: diff_out.stderr_tail(),
+        });
+    }
+    if diff_out.truncated {
+        truncated_findings.push(PrecheckFinding {
+            path: "(diff)".to_owned(),
+            concern: "diff exceeded capture limit and was truncated; inspect by hand".to_owned(),
+        });
+    }
+    let diff_text = diff_out.stdout;
+
+    let paths_out = repo.run_raw(&["diff", "-z", "--name-only", &range], None, &[])?;
+    if !paths_out.success() {
+        return Err(GuardError::CommandFailed {
+            command: format!("git -C {} diff -z --name-only {range}", repo.path_str()),
+            code: paths_out.code,
+            stderr_tail: paths_out.stderr_tail(),
+        });
+    }
+    if paths_out.truncated {
+        truncated_findings.push(PrecheckFinding {
+            path: "(changed paths)".to_owned(),
+            concern: "changed path list exceeded capture limit and was truncated; inspect by hand"
+                .to_owned(),
+        });
+    }
+    let raw_paths: Vec<String> = paths_out
         .stdout
         .split('\0')
         .filter(|p| !p.is_empty())
@@ -1177,6 +1271,7 @@ pub fn llm_prompt(
     } else {
         Vec::new()
     };
+    pre.extend(truncated_findings);
     pre.extend(unseen_in_diff(repo, old, new)?);
 
     let mut seen_flags = HashSet::new();
@@ -1196,7 +1291,7 @@ pub fn llm_prompt(
         flagged.push(format!("pre-check {}: {}", finding.path, finding.concern));
     }
 
-    let remote_url = repo.remote_url(&tracking.remote);
+    let remote_url = sanitize_remote_url(&repo.remote_url(&tracking.remote));
     let (prompt, nonce) = review_prompt::build(&PromptInput {
         repo_name: &repo.name,
         path: repo.path_str(),

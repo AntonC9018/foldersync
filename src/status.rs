@@ -62,6 +62,8 @@ pub struct LlmState {
     pub new: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
+    #[serde(rename = "pidStart", skip_serializing_if = "Option::is_none")]
+    pub pid_start: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub started: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -163,6 +165,7 @@ impl LlmState {
                 "old" => out.old = val.as_str().map(ToOwned::to_owned),
                 "new" => out.new = val.as_str().map(ToOwned::to_owned),
                 "pid" => out.pid = val.as_u64().and_then(|n| u32::try_from(n).ok()),
+                "pidStart" => out.pid_start = val.as_u64(),
                 "started" => out.started = val.as_u64(),
                 "finished" => out.finished = val.as_u64(),
                 "verdict" => out.verdict = val.as_str().map(ToOwned::to_owned),
@@ -256,9 +259,21 @@ struct TagsSnapshot {
     tags: BTreeMap<String, String>,
 }
 
-/// Returns true if a process with `pid` currently exists.
+/// Reads the Linux `/proc/<pid>/stat` process start time (field 22, clock ticks since boot)
+/// to distinguish a live process from a recycled PID.
 #[must_use]
-pub fn pid_alive(pid: Option<u32>) -> bool {
+pub fn process_start_time(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // `comm` (field 2) is enclosed in parentheses and may contain spaces or `)`; find the last `)`.
+    let after_comm = stat.rsplit_once(')')?.1;
+    // Field 3 (`state`) is index 0 after `)`; field 22 (`starttime`) is index 19.
+    after_comm.split_whitespace().nth(19)?.parse::<u64>().ok()
+}
+
+/// Returns true if a process with `pid` currently exists (treating `EPERM` as alive) and, when
+/// `expected_start` is known and `/proc/<pid>/stat` is readable, has not been recycled.
+#[must_use]
+pub fn pid_alive(pid: Option<u32>, expected_start: Option<u64>) -> bool {
     let Some(raw) = pid else {
         return false;
     };
@@ -268,7 +283,19 @@ pub fn pid_alive(pid: Option<u32>) -> bool {
     let Some(typed_pid) = Pid::from_raw(raw_i32) else {
         return false;
     };
-    test_kill_process(typed_pid).is_ok()
+    let exists = matches!(
+        test_kill_process(typed_pid),
+        Ok(()) | Err(rustix::io::Errno::PERM)
+    );
+    if !exists {
+        return false;
+    }
+    if let Some(exp) = expected_start
+        && let Some(actual) = process_start_time(raw)
+    {
+        return actual == exp;
+    }
+    true
 }
 
 /// Reads `llm-review.json` leniently so a single unexpected field type never clears the record.
@@ -286,7 +313,7 @@ pub fn read_llm_state(repo: &Repo) -> LlmState {
 #[must_use]
 pub fn read_status(repo: &Repo) -> Status {
     let mut llm = read_llm_state(repo);
-    if llm.state.as_deref() == Some("running") && !pid_alive(llm.pid) {
+    if llm.state.as_deref() == Some("running") && !pid_alive(llm.pid, llm.pid_start) {
         llm.state = Some("done".to_owned());
         llm.verdict = Some("invalid".to_owned());
         llm.note = Some("review process exited".to_owned());
@@ -621,4 +648,19 @@ pub fn accept_tags(repo: &Repo, everything: bool) -> Result<(), GuardError> {
     }
     repo.write_state("tags.json", &TagsSnapshot { tags: kept })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pid_alive_checks_start_time_against_pid_reuse() {
+        let me = std::process::id();
+        let start = process_start_time(me).expect("current process has /proc/<pid>/stat");
+        assert!(pid_alive(Some(me), Some(start)));
+        assert!(pid_alive(Some(me), None));
+        assert!(!pid_alive(Some(me), Some(start.wrapping_add(1))));
+        assert!(!pid_alive(None, None));
+    }
 }

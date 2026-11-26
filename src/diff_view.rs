@@ -11,6 +11,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 use rustix::process::geteuid;
+use sha2::{Digest, Sha256};
 
 use crate::error::GuardError;
 use crate::git::{Repo, write_private_file};
@@ -49,12 +50,55 @@ pub fn paint(text: &str, styles: &[&str]) -> String {
 }
 
 #[must_use]
-pub fn plural(count: usize, noun: &str) -> String {
+pub fn plural_with(count: usize, noun: &str, nouns: Option<&str>) -> String {
     if count == 1 {
         format!("{count} {noun}")
+    } else if let Some(p) = nouns {
+        format!("{count} {p}")
     } else {
         format!("{count} {noun}s")
     }
+}
+
+#[must_use]
+pub fn plural(count: usize, noun: &str) -> String {
+    plural_with(count, noun, None)
+}
+
+/// Shared incoming/tags/held status summary lines used by CLI `describe`, diff headers, and tray.
+#[must_use]
+pub fn status_summary_lines(status: &Status) -> Vec<String> {
+    let mut lines = Vec::new();
+    if !status.incoming.is_empty() {
+        let flagged = status
+            .incoming
+            .iter()
+            .filter(|c| !c.flags.is_empty())
+            .count();
+        let suffix = if flagged > 0 {
+            format!(", {flagged} flagged")
+        } else {
+            String::new()
+        };
+        lines.push(format!(
+            "{}{suffix}",
+            plural(status.incoming.len(), "incoming commit")
+        ));
+    }
+    if !status.tags.is_empty() {
+        lines.push(format!(
+            "{} on unreviewed commits",
+            plural(status.tags.len(), "new tag")
+        ));
+    }
+    if status.held > 0 {
+        let prefix = if status.behind > 0 { "Diverged: " } else { "" };
+        lines.push(format!(
+            "{prefix}{} not on the upstream",
+            plural(status.held, "local commit")
+        ));
+    }
+    lines
 }
 
 #[must_use]
@@ -90,35 +134,7 @@ pub fn describe(status: &Status) -> Vec<String> {
             &[RED, BOLD],
         ));
     }
-    if !status.incoming.is_empty() {
-        let flagged = status
-            .incoming
-            .iter()
-            .filter(|c| !c.flags.is_empty())
-            .count();
-        let suffix = if flagged > 0 {
-            format!(", {flagged} flagged")
-        } else {
-            String::new()
-        };
-        lines.push(format!(
-            "{}{suffix}",
-            plural(status.incoming.len(), "incoming commit")
-        ));
-    }
-    if !status.tags.is_empty() {
-        lines.push(format!(
-            "{} on unreviewed commits",
-            plural(status.tags.len(), "new tag")
-        ));
-    }
-    if status.held > 0 {
-        let prefix = if status.behind > 0 { "Diverged: " } else { "" };
-        lines.push(format!(
-            "{prefix}{} not on the upstream",
-            plural(status.held, "local commit")
-        ));
-    }
+    lines.extend(status_summary_lines(status));
     if status.t3_auto_pull {
         lines.push("T3 auto-pull is on for this project and bypasses the guard".to_owned());
     }
@@ -229,6 +245,8 @@ pub fn show_review(repo: &Repo, status: &Status) {
 fn print_log(repo: &Repo, revisions: &str) {
     let Ok(out) = repo.run_raw(
         &[
+            "-c",
+            "color.ui=never",
             "log",
             "--no-ext-diff",
             "--no-textconv",
@@ -250,7 +268,8 @@ fn print_log(repo: &Repo, revisions: &str) {
     }
 }
 
-/// Pages git output with every terminal control sequence escaped (`less -FX`, without `-R`).
+/// Pages git output with every terminal control sequence escaped (`less -FX`, without `-R`),
+/// falling back to stdout if `less` is unavailable.
 pub fn page(repo: &Repo, git_args: &[&str]) {
     let mut args = vec!["--no-pager", "-c", "color.ui=never"];
     args.extend_from_slice(git_args);
@@ -258,21 +277,20 @@ pub fn page(repo: &Repo, git_args: &[&str]) {
         return;
     };
     let cleaned = sanitize_text(&result.stdout);
-    if io::stdout().is_terminal() {
-        if let Ok(mut child) = Command::new("less")
+    if io::stdout().is_terminal()
+        && let Ok(mut child) = Command::new("less")
             .arg("-FX")
             .stdin(Stdio::piped())
             .spawn()
-        {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(cleaned.as_bytes());
-            }
-            let _ = child.wait();
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(cleaned.as_bytes());
         }
-    } else {
-        let _ = io::stdout().write_all(cleaned.as_bytes());
-        let _ = io::stdout().flush();
+        let _ = child.wait();
+        return;
     }
+    let _ = io::stdout().write_all(cleaned.as_bytes());
+    let _ = io::stdout().flush();
 }
 
 #[must_use]
@@ -356,35 +374,7 @@ pub fn review_header(repo: &Repo, status: &Status) -> String {
             short(status.remote.as_deref(), 10),
         ));
     }
-    if !status.incoming.is_empty() {
-        let flagged = status
-            .incoming
-            .iter()
-            .filter(|c| !c.flags.is_empty())
-            .count();
-        let suffix = if flagged > 0 {
-            format!(", {flagged} flagged")
-        } else {
-            String::new()
-        };
-        lines.push(format!(
-            "{}{suffix}",
-            plural(status.incoming.len(), "incoming commit")
-        ));
-    }
-    if !status.tags.is_empty() {
-        lines.push(format!(
-            "{} on unreviewed commits",
-            plural(status.tags.len(), "new tag")
-        ));
-    }
-    if status.held > 0 {
-        let prefix = if status.behind > 0 { "Diverged: " } else { "" };
-        lines.push(format!(
-            "{prefix}{} not on the upstream",
-            plural(status.held, "local commit")
-        ));
-    }
+    lines.extend(status_summary_lines(status));
     if status.dirty {
         lines.push("Uncommitted changes block merging".to_owned());
     }
@@ -531,6 +521,8 @@ fn append_short_log(repo: &Repo, range: &str, lines: &mut Vec<String>) {
     let out = repo
         .run_raw(
             &[
+                "-c",
+                "color.ui=never",
                 "log",
                 "--no-ext-diff",
                 "--no-textconv",
@@ -605,7 +597,13 @@ pub fn review_file_prefix(repo: &Repo, remote: Option<&str>) -> String {
     let replaced = SAFE_STEM.replace_all(&base, "_");
     let stem = replaced.trim_matches(['.', '_', '-']);
     let stem = if stem.is_empty() { "repo" } else { stem };
-    format!("{stem}-{}", short(remote, 10))
+    let digest = Sha256::digest(repo.path_str().as_bytes());
+    let mut path_hash = String::with_capacity(8);
+    for b in &digest[..4] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut path_hash, "{b:02x}");
+    }
+    format!("{stem}-{path_hash}-{}", short(remote, 10))
 }
 
 /// If the user already opened review `.diff` file(s) for this remote, refresh them in place.
@@ -822,5 +820,17 @@ mod tests {
     fn short_handles_non_ascii_without_panicking() {
         assert_eq!(short(Some("🚀✨🔥🎉🌟"), 3), "🚀✨🔥");
         assert_eq!(short(None, 10), "none");
+    }
+
+    #[test]
+    fn review_file_prefix_disambiguates_same_basename_clones() {
+        use crate::config::RepoSettings;
+        let a = Repo::new(PathBuf::from("/tmp/work-a/app"), RepoSettings::default());
+        let b = Repo::new(PathBuf::from("/tmp/work-b/app"), RepoSettings::default());
+        let pa = review_file_prefix(&a, Some("abcdef123456"));
+        let pb = review_file_prefix(&b, Some("abcdef123456"));
+        assert!(pa.starts_with("app-"));
+        assert!(pa.ends_with("-abcdef1234"));
+        assert_ne!(pa, pb);
     }
 }

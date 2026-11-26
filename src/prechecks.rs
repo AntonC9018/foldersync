@@ -181,7 +181,8 @@ pub fn added_lines(diff_text: &str) -> Vec<(Option<String>, String)> {
             hunk.clear();
         };
 
-    for line in diff_text.split('\n') {
+    for raw_line in diff_text.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         if let Some(rest) = line.strip_prefix("diff --git ") {
             flush_hunk(&mut hunk, &path, &mut out);
             in_hunk = false;
@@ -545,5 +546,19 @@ mod tests {
             &[],
         );
         assert!(found.is_empty());
+    }
+
+    #[test]
+    fn crlf_added_lines_are_clean_while_embedded_cr_is_flagged() {
+        let crlf_diff = "diff --git a/a.cs b/a.cs\r\n--- a/a.cs\r\n+++ b/a.cs\r\n@@ -0,0 +1,2 @@\r\n+using System;\r\n+Console.WriteLine(1);\r\n";
+        assert!(kinds(crlf_diff, "", &[]).is_empty());
+
+        let embedded_cr =
+            "diff --git a/a.cs b/a.cs\n--- a/a.cs\n+++ b/a.cs\n@@ -0,0 +1 @@\n+safe\revil\n";
+        assert!(
+            kinds(embedded_cr, "", &[])
+                .iter()
+                .any(|k| k.contains("hidden or reordering"))
+        );
     }
 }

@@ -430,8 +430,17 @@ fn review_editor_writes_sanitized_full_and_flagged_diffs() {
         .map(ToOwned::to_owned)
         .collect();
     assert_eq!(opened.len(), 2);
-    assert!(opened[0].ends_with(&format!("project-{}-flagged.diff", &remote[..10])));
-    assert!(opened[1].ends_with(&format!("project-{}.diff", &remote[..10])));
+    assert!(
+        opened[0].contains("project-")
+            && opened[0].ends_with(&format!("-{}-flagged.diff", &remote[..10])),
+        "{}",
+        opened[0]
+    );
+    assert!(
+        opened[1].contains("project-") && opened[1].ends_with(&format!("-{}.diff", &remote[..10])),
+        "{}",
+        opened[1]
+    );
     let flagged_text = fs::read_to_string(&opened[0]).unwrap();
     let full_text = fs::read_to_string(&opened[1]).unwrap();
     assert!(full_text.contains("# project"));
@@ -1673,7 +1682,12 @@ fn pathspec_magic_filename_does_not_bypass_flagged_diff() {
         .map(ToOwned::to_owned)
         .collect();
     assert_eq!(opened.len(), 2);
-    assert!(opened[0].ends_with(&format!("project-{}-flagged.diff", &remote2[..10])));
+    assert!(
+        opened[0].contains("project-")
+            && opened[0].ends_with(&format!("-{}-flagged.diff", &remote2[..10])),
+        "{}",
+        opened[0]
+    );
     let flagged_text = fs::read_to_string(&opened[0]).unwrap();
     assert!(flagged_text.contains("diff --git a/package.json b/package.json"));
     assert!(!flagged_text.contains("diff --git a/src/plain.py"));
@@ -1846,5 +1860,150 @@ fn linked_worktree_fetch_does_not_delete_legacy_ref_before_main_migrates() {
             &["rev-parse", "refs/nix-config-updates/reviewed"]
         ),
         base
+    );
+}
+
+#[test]
+fn trust_confirm_does_not_block_concurrent_fetch() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let e = Env::new();
+    let (_, remote) = e.flagged_push();
+
+    let mut trust_cmd = Command::new(env!("CARGO_BIN_EXE_fetch-guard"));
+    trust_cmd
+        .args([
+            "--config",
+            e.config.to_str().unwrap(),
+            "trust",
+            e.project.laptop.to_str().unwrap(),
+            &remote,
+            "--confirm",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    apply_git_env(&mut trust_cmd);
+    let mut child = trust_cmd.spawn().unwrap();
+    // Wait briefly so `trust --confirm` reaches the interactive prompt.
+    std::thread::sleep(Duration::from_millis(250));
+
+    // Concurrent `fetch` must complete promptly without blocking on the confirm prompt.
+    let start = Instant::now();
+    e.cli(&["fetch", e.project.laptop.to_str().unwrap()]);
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "fetch blocked on trust --confirm prompt: {:?}",
+        start.elapsed()
+    );
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(b"y\n");
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "trust --confirm failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn interrupted_llm_review_marks_interrupted_pid_and_stops_flagged_loop() {
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let e = Env::new();
+    e.flagged_push();
+    commit_str(&e.nix.server, "configuration.nix", "# edit\n", None);
+    git(&e.nix.server, &["push", "-q", "origin", "master"]);
+    e.cli(&["fetch"]);
+
+    let marker = e.dir.path().join("reviewer_started");
+    let slow = e.dir.path().join("slow_reviewer.sh");
+    write_exec(
+        &slow,
+        &format!(
+            "#!/bin/sh\nset -eu\ncat >/dev/null\ntouch {}\nexec sleep 30\n",
+            marker.display()
+        ),
+    );
+    let mut cfg: Value = serde_json::from_str(&fs::read_to_string(&e.config).unwrap()).unwrap();
+    cfg["reviewer"]["command"] = json!([slow.to_str().unwrap()]);
+    fs::write(&e.config, cfg.to_string()).unwrap();
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_fetch-guard"));
+    cmd.args([
+        "--config",
+        e.config.to_str().unwrap(),
+        "review-llm",
+        "--flagged",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    apply_git_env(&mut cmd);
+    let child = cmd.spawn().unwrap();
+    let pid = child.id();
+    for _ in 0..50 {
+        if marker.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(marker.exists(), "slow reviewer never started");
+
+    // Send SIGTERM to fetch-guard review-llm --flagged.
+    let kill_status = Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(kill_status.success());
+
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(130));
+
+    // Whichever repo was started must have interrupted_pid=true (so --flagged can retry it),
+    // and the second repo must NOT have been started at all.
+    let st_proj = e.status(&e.project);
+    let st_nix = e.status(&e.nix);
+    let interrupted_count = [&st_proj, &st_nix]
+        .iter()
+        .filter(|s| s.status.llm.interrupted_pid == Some(true))
+        .count();
+    let untouched_count = [&st_proj, &st_nix]
+        .iter()
+        .filter(|s| s.status.llm.state.is_none())
+        .count();
+    assert_eq!(interrupted_count, 1);
+    assert_eq!(untouched_count, 1);
+}
+
+#[test]
+fn dump_prompt_sanitizes_remote_credentials() {
+    let e = Env::new();
+    e.flagged_push();
+    git(
+        &e.project.laptop,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://alice:ghp_supersecret@github.com/org/project.git?token=leak",
+        ],
+    );
+    let prompt = e
+        .cli(&["dump-prompt", e.project.laptop.to_str().unwrap()])
+        .stdout;
+    assert!(
+        !prompt.contains("ghp_supersecret"),
+        "secret leaked: {prompt}"
+    );
+    assert!(!prompt.contains("token=leak"), "query leaked: {prompt}");
+    assert!(
+        prompt.contains("https://github.com/org/project.git"),
+        "{prompt}"
     );
 }

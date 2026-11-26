@@ -27,6 +27,8 @@ use crate::tray::icon::render_badge;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(60);
 const STATUS_TIMEOUT: Duration = Duration::from_secs(50);
+const PUSH_TIMEOUT: Duration = Duration::from_secs(300);
+const NOTIFY_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 struct TrayConfig {
@@ -536,7 +538,9 @@ fn start_notifier() -> Sender<NotifyMessage> {
             let empty_actions: Vec<&str> = Vec::new();
 
             if conn.is_none() {
-                conn = zbus::blocking::Connection::session().ok();
+                conn = zbus::blocking::connection::Builder::session()
+                    .and_then(|b| b.method_timeout(NOTIFY_TIMEOUT).build())
+                    .ok();
             }
             if let Some(c) = &conn
                 && c.call_method(
@@ -650,6 +654,20 @@ fn spawn_reaped(program: &str, args: &[String]) -> bool {
     true
 }
 
+fn systemd_run_base_args() -> Vec<String> {
+    let mut args = vec![
+        "--user".to_owned(),
+        "--quiet".to_owned(),
+        "--collect".to_owned(),
+    ];
+    if let Ok(path) = env::var("PATH")
+        && !path.is_empty()
+    {
+        args.push(format!("--setenv=PATH={path}"));
+    }
+    args
+}
+
 /// Launches an interactive terminal in its own systemd transient unit so restarting the tray unit
 /// does not kill a running `apply` or `trust` session; waits on `systemd-run`'s exit status in a
 /// helper thread and falls back to launching the terminal directly if `systemd-run` fails.
@@ -657,14 +675,8 @@ fn spawn_terminal(terminal: &str, command: &[String]) {
     let terminal_owned = terminal.to_owned();
     let command_owned = command.to_vec();
     thread::spawn(move || {
-        let mut unit_args = vec![
-            "--user".to_owned(),
-            "--quiet".to_owned(),
-            "--collect".to_owned(),
-            "--".to_owned(),
-            terminal_owned.clone(),
-            "-e".to_owned(),
-        ];
+        let mut unit_args = systemd_run_base_args();
+        unit_args.extend(["--".to_owned(), terminal_owned.clone(), "-e".to_owned()]);
         unit_args.extend(command_owned.iter().cloned());
         let systemd_ok = Command::new("systemd-run")
             .args(&unit_args)
@@ -712,7 +724,7 @@ pub fn run() -> Result<(), GuardError> {
     let handle = tray
         .assume_sni_available(true)
         .spawn()
-        .map_err(|e| GuardError::refused(format!("failed to start system tray: {e}")))?;
+        .map_err(|e| GuardError::internal(format!("failed to start system tray: {e}")))?;
 
     let mut polling = false;
     let mut poll_queued = false;
@@ -814,8 +826,11 @@ pub fn run() -> Result<(), GuardError> {
                     } else {
                         cmd.arg("--all");
                     }
-                    let failed_msg = match run_command_captured(&mut cmd, None) {
+                    let failed_msg = match run_command_captured(&mut cmd, Some(PUSH_TIMEOUT)) {
                         Ok(out) if out.success() => None,
+                        Ok(out) if out.timed_out => {
+                            Some("Push timed out; check the tray menu.".to_owned())
+                        }
                         Ok(_) => Some("One or more pushes failed; check the tray menu.".to_owned()),
                         Err(_) => Some(format!("Failed to start {cli_c}")),
                     };
@@ -866,19 +881,16 @@ pub fn run() -> Result<(), GuardError> {
             }
             Ok(TrayEvent::ReviewWithLlm { path }) => {
                 let unit = format!("fetch-guard-llm-{}", unit_hash_12(&path));
-                let _ = spawn_reaped(
-                    "systemd-run",
-                    &[
-                        "--user".to_owned(),
-                        "--quiet".to_owned(),
-                        "--collect".to_owned(),
-                        format!("--unit={unit}"),
-                        cfg.cli.clone(),
-                        "review-llm".to_owned(),
-                        path,
-                        "--open".to_owned(),
-                    ],
-                );
+                let mut args = systemd_run_base_args();
+                args.extend([
+                    format!("--unit={unit}"),
+                    "--".to_owned(),
+                    cfg.cli.clone(),
+                    "review-llm".to_owned(),
+                    path,
+                    "--open".to_owned(),
+                ]);
+                let _ = spawn_reaped("systemd-run", &args);
                 schedule_delayed_poll(tx.clone(), Duration::from_secs(5));
             }
             Ok(TrayEvent::Fetch) => {

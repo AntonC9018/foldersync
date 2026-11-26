@@ -3,8 +3,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
+use crate::diff_view::{plural_with, short as short_len, status_summary_lines};
 use crate::review_prompt::sanitize_line;
-use crate::status::{StatusWire, prefix_chars};
+use crate::status::StatusWire;
 
 pub const TITLE: &str = "Fetch guard";
 pub const MAX_LINE_WIDTH: usize = 64;
@@ -36,13 +37,7 @@ impl BadgeColor {
 
 #[must_use]
 pub fn plural(count: usize, noun: &str, nouns: Option<&str>) -> String {
-    if count == 1 {
-        format!("{count} {noun}")
-    } else if let Some(p) = nouns {
-        format!("{count} {p}")
-    } else {
-        format!("{count} {noun}s")
-    }
+    plural_with(count, noun, nouns)
 }
 
 #[must_use]
@@ -58,10 +53,7 @@ pub fn clip(text: &str, length: usize) -> String {
 
 #[must_use]
 pub fn short(sha: Option<&str>) -> &str {
-    match sha {
-        Some(s) if !s.is_empty() => prefix_chars(s, 10),
-        _ => "none",
-    }
+    short_len(sha, 10)
 }
 
 /// Sanitizes untrusted text and escapes `_` as `__` so `DBusMenu` does not turn underscores into
@@ -122,31 +114,7 @@ pub fn repo_lines(repo: &StatusWire) -> Vec<String> {
             s.upstream.as_deref().unwrap_or("")
         ));
     }
-    if !s.incoming.is_empty() {
-        let flagged = s.incoming.iter().filter(|c| !c.flags.is_empty()).count();
-        let suffix = if flagged > 0 {
-            format!(", {flagged} flagged")
-        } else {
-            String::new()
-        };
-        lines.push(format!(
-            "{}{suffix}",
-            plural(s.incoming.len(), "incoming commit", None)
-        ));
-    }
-    if !s.tags.is_empty() {
-        lines.push(format!(
-            "{} on unreviewed commits",
-            plural(s.tags.len(), "new tag", None)
-        ));
-    }
-    if s.held > 0 {
-        let prefix = if s.behind > 0 { "Diverged: " } else { "" };
-        lines.push(format!(
-            "{prefix}{} not on the upstream",
-            plural(s.held, "local commit", None)
-        ));
-    }
+    lines.extend(status_summary_lines(s));
     if s.dirty && !s.incoming.is_empty() {
         lines.push("Uncommitted changes block merging".to_owned());
     }

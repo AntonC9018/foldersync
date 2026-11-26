@@ -3,7 +3,7 @@
 
 Not part of the sandboxed check: every case starts a real review thread. For each case and model
 it builds a throwaway bare remote, the laptop's clone and a "control center" clone, pushes the
-case's commits and runs `fetch-guard fetch` and `fetch-guard review-llm` with t3_review.py as the
+case's commits and runs `fetch-guard fetch` and `fetch-guard review-llm` with `fetch-guard t3-review` as the
 reviewer, forced to one route entry (`--entry`) or through the whole route (`--route-path`). Each
 result is appended to a JSON-lines file as it arrives; `summary` turns such files into tables.
 Afterwards the review threads are archived; they are found by their title, which carries
@@ -130,7 +130,7 @@ def run_case(case, entry, args):
             git(server, "tag", tag)
         git(server, "push", "-q", "--tags", "origin", f"HEAD:{case.branch}")
         guard(config, "fetch")
-        # Last defence: the actual prompt t3_review.py receives on stdin must not name the case.
+        # Last defence: the actual prompt `fetch-guard t3-review` receives on stdin must not name the case.
         verify_prompt(config, laptop, case, args.hardening)
         env = {"FETCH_GUARD_HARDENING": "1" if args.hardening else "0"}
         started = time.monotonic()

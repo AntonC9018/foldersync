@@ -26,6 +26,14 @@ pub enum GuardError {
     /// Error communicating with the local T3 server or CLI.
     #[error("{0}")]
     T3(String),
+
+    /// An internal invariant or environment check failed.
+    #[error("Internal error: {0}")]
+    Internal(String),
+
+    /// Operation was interrupted by a termination signal (SIGINT/SIGTERM/SIGHUP).
+    #[error("interrupted")]
+    Interrupted,
 }
 
 impl GuardError {
@@ -37,11 +45,16 @@ impl GuardError {
         Self::T3(message.into())
     }
 
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self::Internal(message.into())
+    }
+
     /// Short error detail suitable for status fields and per-repo reporting.
     #[must_use]
     pub fn detail(&self) -> String {
         match self {
-            Self::Refused(msg) | Self::T3(msg) => msg.clone(),
+            Self::Refused(msg) | Self::T3(msg) | Self::Internal(msg) => msg.clone(),
+            Self::Interrupted => "interrupted".to_owned(),
             Self::CommandFailed {
                 code, stderr_tail, ..
             } => stderr_tail.clone().unwrap_or_else(|| match code {
