@@ -1135,17 +1135,19 @@ pub fn execute(args: &T3ReviewArgs) -> Result<(), GuardError> {
     io::stdin().read_to_string(&mut prompt)?;
 
     let stop_flag = Arc::new(AtomicBool::new(false));
+    // Second interactive Ctrl-C terminates immediately if the first is blocked inside I/O;
+    // SIGTERM/SIGHUP stay cooperative so a duplicate SIGTERM from a supervisor + parent cannot
+    // skip thread interruption and session revocation.
+    let _ = signal_hook::flag::register_conditional_shutdown(
+        signal_hook::consts::SIGINT,
+        128 + signal_hook::consts::SIGINT,
+        Arc::clone(&stop_flag),
+    );
     for sig in [
         signal_hook::consts::SIGTERM,
         signal_hook::consts::SIGHUP,
         signal_hook::consts::SIGINT,
     ] {
-        // Second signal terminates immediately if the first is blocked inside I/O.
-        let _ = signal_hook::flag::register_conditional_shutdown(
-            sig,
-            128 + sig,
-            Arc::clone(&stop_flag),
-        );
         let _ = signal_hook::flag::register(sig, Arc::clone(&stop_flag));
     }
     run_review(args, &prompt, &stop_flag)

@@ -527,6 +527,21 @@ impl Repo {
         Ok(RepoLock { _file: file })
     }
 
+    /// Non-blocking variant of [`Self::lock`]; returns `Ok(None)` if another operation holds it.
+    pub fn try_lock(&self) -> Result<Option<RepoLock>, GuardError> {
+        let lock_path = self.state_path("lock")?;
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(lock_path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(RepoLock { _file: file })),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(err)) => Err(GuardError::Io(err)),
+        }
+    }
+
     /// `{tag: commit}` for every tag that points at a commit.
     pub fn tags(&self) -> Result<BTreeMap<String, String>, GuardError> {
         let output = self

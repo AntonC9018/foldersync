@@ -1,19 +1,18 @@
 //! Mutating repository operations: fetch, apply, trust, push, LLM review, and interactive review.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::io::{self, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::process::{Pid, Signal, kill_process_group};
 use serde_json::Value;
-use signal_hook::SigId;
 
 use crate::config::ReviewerConfig;
 use crate::diff_view::{
@@ -268,6 +267,15 @@ pub fn apply(
     target: &str,
     reviewer: Option<&ReviewerConfig>,
 ) -> Result<(), GuardError> {
+    apply_checked(repo, target, None, reviewer)
+}
+
+fn apply_checked(
+    repo: &Repo,
+    target: &str,
+    expected_tags: Option<&BTreeMap<String, String>>,
+    reviewer: Option<&ReviewerConfig>,
+) -> Result<(), GuardError> {
     {
         let _common_lock = repo.common_lock()?;
         let _lock = repo.lock()?;
@@ -283,6 +291,13 @@ pub fn apply(
                 "{} moved since the review; review it again",
                 tracking.upstream
             )));
+        }
+        if let Some(exp_tags) = expected_tags
+            && repo.tags()? != *exp_tags
+        {
+            return Err(GuardError::refused(
+                "tags changed since the review; review again",
+            ));
         }
         let mut new_reviewed = remote.to_owned();
         if status.held > 0 && repo.settings.rebase_held {
@@ -396,10 +411,23 @@ pub fn trust(
     confirm: bool,
     reviewer: Option<&ReviewerConfig>,
 ) -> Result<(), GuardError> {
+    trust_checked(repo, commit, confirm, None, reviewer)
+}
+
+fn trust_checked(
+    repo: &Repo,
+    commit: &str,
+    confirm: bool,
+    expected_tags: Option<&BTreeMap<String, String>>,
+    reviewer: Option<&ReviewerConfig>,
+) -> Result<(), GuardError> {
     // Resolve the target commit, tracking branch, and tag snapshot without holding any lock so
     // an unanswered terminal prompt cannot stall background fetches, pushes, or sibling worktrees.
     let tracking_before = repo.tracking()?;
-    let tags_before = repo.tags()?;
+    let tags_before = match expected_tags {
+        Some(tags) => tags.clone(),
+        None => repo.tags()?,
+    };
     let Some(sha) = repo.rev(commit) else {
         return Err(GuardError::refused(format!(
             "{commit} is not a commit in {}",
@@ -442,7 +470,7 @@ pub fn trust(
                 tracking.upstream
             )));
         }
-        if confirm && repo.tags()? != tags_before {
+        if (confirm || expected_tags.is_some()) && repo.tags()? != tags_before {
             return Err(GuardError::refused(
                 "tags changed while waiting for confirmation; inspect and try again",
             ));
@@ -840,29 +868,60 @@ pub fn llm_review(
     Ok(record)
 }
 
-/// Unregisters temporary `signal-hook` handlers on scope exit so repeated runs never accumulate
-/// handlers or interfere with subsequent commands.
+/// Process-wide signal handlers for `run_reviewer`.
+///
+/// `signal-hook` does not restore the OS default disposition on `unregister` (leaving unregistered
+/// signals permanently ignored). Instead we register once per process with
+/// `register_conditional_default(sig, idle)` followed by `register(sig, stop)`: outside a reviewer
+/// run (`idle == true`) termination signals execute the OS default immediately; inside a reviewer
+/// run (`idle == false`) they set `stop = true` so `run_reviewer` can gracefully terminate its
+/// child process group.
+struct ReviewerSignals {
+    stop: Arc<AtomicBool>,
+    idle: Arc<AtomicBool>,
+}
+
+impl ReviewerSignals {
+    fn get() -> &'static Self {
+        static SIGNALS: OnceLock<ReviewerSignals> = OnceLock::new();
+        SIGNALS.get_or_init(|| {
+            let stop = Arc::new(AtomicBool::new(false));
+            let idle = Arc::new(AtomicBool::new(true));
+            for sig in [
+                signal_hook::consts::SIGTERM,
+                signal_hook::consts::SIGINT,
+                signal_hook::consts::SIGHUP,
+            ] {
+                let _ = signal_hook::flag::register_conditional_default(sig, Arc::clone(&idle));
+                let _ = signal_hook::flag::register(sig, Arc::clone(&stop));
+            }
+            Self { stop, idle }
+        })
+    }
+}
+
+/// Switches process-wide reviewer signal handling from default-termination (`idle = true`) into
+/// cooperative child-termination (`idle = false`) for the lifetime of one `run_reviewer` call.
 struct SignalGuard {
-    ids: Vec<SigId>,
+    sigs: &'static ReviewerSignals,
 }
 
 impl SignalGuard {
-    fn register(signals: &[i32], flag: &Arc<AtomicBool>) -> Self {
-        let mut ids = Vec::with_capacity(signals.len());
-        for &sig in signals {
-            if let Ok(id) = signal_hook::flag::register(sig, Arc::clone(flag)) {
-                ids.push(id);
-            }
-        }
-        Self { ids }
+    fn enter() -> Self {
+        let sigs = ReviewerSignals::get();
+        sigs.stop.store(false, Ordering::SeqCst);
+        sigs.idle.store(false, Ordering::SeqCst);
+        Self { sigs }
+    }
+
+    fn stop_flag(&self) -> &AtomicBool {
+        &self.sigs.stop
     }
 }
 
 impl Drop for SignalGuard {
     fn drop(&mut self) {
-        for id in self.ids.drain(..) {
-            signal_hook::low_level::unregister(id);
-        }
+        self.sigs.idle.store(true, Ordering::SeqCst);
     }
 }
 
@@ -921,7 +980,9 @@ impl Drop for ChildGuard {
 }
 
 fn persist_reviewer_progress(repo: &Repo, record: &mut LlmState) {
-    if let Ok(_lock) = repo.lock() {
+    // Non-blocking lock so a concurrent slow fetch can never stall the reviewer's stdout loop or
+    // delay Ctrl-C handling; the final write in `llm_review` always persists the complete record.
+    if let Ok(Some(_lock)) = repo.try_lock() {
         let on_disk = read_llm_state(repo);
         if on_disk.settled == Some(true)
             && on_disk.thread_id.is_some()
@@ -955,15 +1016,8 @@ fn run_reviewer(
         .stderr(Stdio::piped())
         .process_group(0);
 
-    let stop_flag = Arc::new(AtomicBool::new(false));
-    let _signal_guard = SignalGuard::register(
-        &[
-            signal_hook::consts::SIGTERM,
-            signal_hook::consts::SIGINT,
-            signal_hook::consts::SIGHUP,
-        ],
-        &stop_flag,
-    );
+    let signal_guard = SignalGuard::enter();
+    let stop_flag = signal_guard.stop_flag();
 
     let mut child = cmd.spawn()?;
     let mut stdin = child.stdin.take().expect("stdin piped");
@@ -1085,7 +1139,7 @@ fn run_reviewer(
         // Reset the flag so a second signal during the 20 s grace window immediately escalates
         // to SIGKILL without leaving the child process group orphaned.
         stop_flag.store(false, Ordering::Relaxed);
-        guard.terminate(Some(&stop_flag));
+        guard.terminate(Some(stop_flag));
         let _ = writer.join();
         let _ = err_reader.join();
         return Err(GuardError::Interrupted);
@@ -1272,8 +1326,9 @@ pub fn llm_prompt(
     }
     let diff_text = diff_out.stdout;
 
-    // Also scan per-commit patches so prompt injections added in an intermediate commit and
-    // reverted in a later commit cannot bypass pre-checks while still being visible to `git show`.
+    // Also scan per-commit patches (including side-branch commits of merges) so prompt injections
+    // added in an intermediate commit and reverted before HEAD cannot bypass pre-checks while
+    // still being visible to `git show`.
     let per_commit_out = repo.run_raw(
         &[
             "-c",
@@ -1286,8 +1341,7 @@ pub fn llm_prompt(
             "--no-color",
             "--no-ext-diff",
             "--no-textconv",
-            "--first-parent",
-            "-m",
+            "--diff-merges=first-parent",
             "-p",
             "--reverse",
             &range,
@@ -1339,8 +1393,7 @@ pub fn llm_prompt(
             "--format=",
             "--name-only",
             "-z",
-            "--first-parent",
-            "-m",
+            "--diff-merges=first-parent",
             &range,
         ],
         None,
@@ -1465,6 +1518,7 @@ pub fn review(
         return Ok(if status.rewritten { 2 } else { 0 });
     }
 
+    let tags_before = repo.tags()?;
     show_review(repo, &status);
     if status.error.is_some() || !(status.pending() || status.behind > 0) {
         return Ok(0);
@@ -1539,11 +1593,11 @@ pub fn review(
             }
             "f" => println!("No incoming commit is flagged."),
             "a" => {
-                apply(repo, remote, reviewer)?;
+                apply_checked(repo, remote, Some(&tags_before), reviewer)?;
                 return Ok(0);
             }
             "t" => {
-                trust(repo, remote, false, reviewer)?;
+                trust_checked(repo, remote, false, Some(&tags_before), reviewer)?;
                 return Ok(0);
             }
             "q" => return Ok(if status.rewritten { 2 } else { 0 }),

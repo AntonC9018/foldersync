@@ -685,6 +685,9 @@ fn spawn_editor_isolated(editor_cmd: &str, files: &[String]) -> Result<(), Strin
         return Err("empty editor command".to_owned());
     };
     let mut unit_args = systemd_run_base_args();
+    // `code` forks Electron into the background and exits immediately; ExitType=cgroup keeps
+    // the transient service alive until all editor processes in the cgroup exit.
+    unit_args.push("--property=ExitType=cgroup".to_owned());
     unit_args.push("--".to_owned());
     unit_args.push(program.clone());
     unit_args.extend(rest.iter().cloned());
@@ -716,6 +719,7 @@ fn spawn_terminal(terminal: &str, command: &[String]) {
     let command_owned = command.to_vec();
     thread::spawn(move || {
         let mut unit_args = systemd_run_base_args();
+        unit_args.push("--property=ExitType=cgroup".to_owned());
         unit_args.extend(["--".to_owned(), terminal_owned.clone(), "-e".to_owned()]);
         unit_args.extend(command_owned.iter().cloned());
         let systemd_ok = Command::new("systemd-run")
@@ -927,8 +931,11 @@ pub fn run() -> Result<(), GuardError> {
             Ok(TrayEvent::ReviewWithLlm { path }) => {
                 let unit = format!("fetch-guard-llm-{}", unit_hash_12(&path));
                 let mut args = systemd_run_base_args();
+                // KillMode=mixed sends SIGTERM only to `fetch-guard review-llm` so it can
+                // gracefully terminate `t3-review` and let it interrupt the thread / revoke auth.
                 args.extend([
                     format!("--unit={unit}"),
+                    "--property=KillMode=mixed".to_owned(),
                     "--".to_owned(),
                     cfg.cli.clone(),
                     "review-llm".to_owned(),
