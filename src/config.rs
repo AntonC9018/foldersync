@@ -105,6 +105,12 @@ pub struct ReviewerConfig {
     pub command: Vec<String>,
     #[serde(default)]
     pub settle_command: Vec<String>,
+    /// `fetch-guard-review-git`, the read-only git the reviewer may run without approval.
+    #[serde(default)]
+    pub git_wrapper: Option<String>,
+    /// How long one review may run; a review grant outlives it by a few minutes.
+    #[serde(default)]
+    pub timeout_minutes: Option<u64>,
 }
 
 /// Top-level JSON configuration file.

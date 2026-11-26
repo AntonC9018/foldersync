@@ -389,7 +389,12 @@ fn dispatch(cli: Cli) -> Result<i32, GuardError> {
             let repos = discover(&config);
             let chosen = select(&repos, &[repo])?;
             let status = read_status(chosen[0]);
-            let (prompt, _nonce, _pre) = llm_prompt(chosen[0], &status, hardening_enabled())?;
+            let (prompt, _nonce, _pre) = llm_prompt(
+                chosen[0],
+                &status,
+                hardening_enabled(),
+                config.reviewer.git_wrapper.as_deref(),
+            )?;
             print!("{prompt}");
             Ok(0)
         }

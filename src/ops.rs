@@ -26,6 +26,7 @@ use crate::git::{
     set_nonblocking,
 };
 use crate::prechecks::{self, PrecheckFinding};
+use crate::review_grant::ReviewGrant;
 use crate::review_prompt::{self, PromptInput, VerdictDecision};
 use crate::status::{
     FetchState, LlmState, PushState, Status, accept_tags, accept_tags_approved, baseline,
@@ -794,7 +795,12 @@ pub fn llm_review(
                 "a review is already running (thread {tid})"
             )));
         }
-        let (prompt, nonce, pre) = llm_prompt(repo, &status, hardening_enabled())?;
+        let (prompt, nonce, pre) = llm_prompt(
+            repo,
+            &status,
+            hardening_enabled(),
+            reviewer.git_wrapper.as_deref(),
+        )?;
         let title = format!(
             "Fetch guard: review {} {}..{}",
             repo.name,
@@ -1070,6 +1076,16 @@ fn run_reviewer(
     let signal_guard = SignalGuard::enter();
     let stop_flag = signal_guard.stop_flag();
 
+    // Lets the reviewer run the pre-approved read-only git wrapper in this repository, and only
+    // while this review runs; dropped (removed) when this function returns.
+    let _grant = match reviewer.git_wrapper {
+        Some(_) => Some(ReviewGrant::for_review(
+            &repo.path,
+            reviewer.timeout_minutes,
+        )?),
+        None => None,
+    };
+
     let mut child = cmd.spawn()?;
     let mut stdin = child.stdin.take().expect("stdin piped");
     let mut stdout = child.stdout.take().expect("stdout piped");
@@ -1326,6 +1342,7 @@ pub fn llm_prompt(
     repo: &Repo,
     status: &Status,
     hardened: bool,
+    git_wrapper: Option<&str>,
 ) -> Result<(String, String, Vec<PrecheckFinding>), GuardError> {
     let tracking = repo.tracking()?;
     let old = status
@@ -1551,6 +1568,7 @@ pub fn llm_prompt(
         flagged: &flagged,
         commit_count: status.incoming.len(),
         hardened,
+        git_wrapper,
     });
     Ok((prompt, nonce, pre))
 }

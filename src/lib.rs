@@ -5,6 +5,7 @@ pub mod error;
 pub mod git;
 pub mod ops;
 pub mod prechecks;
+pub mod review_grant;
 pub mod review_prompt;
 pub mod rules;
 pub mod status;

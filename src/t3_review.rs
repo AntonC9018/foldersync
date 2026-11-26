@@ -33,6 +33,12 @@ pub const TERMINAL_STATUSES: &[&str] = &[
     "rolled_back",
 ];
 pub const PRIVATE_ONLY_SKIP: &str = "third-party model; needs privacy 'public'";
+/// Provider drivers whose user allow rules T3 applies in approval-required mode, so the reviewer can
+/// run the pre-approved read-only git wrapper. T3 replaces the `opencode` shell rules with its own and
+/// runs Antigravity in a private home, so their every command waits for an approval.
+pub const PREAPPROVING_DRIVERS: &[&str] = &["codex", "claudeAgent"];
+pub const NO_PREAPPROVAL_SKIP: &str =
+    "the provider cannot pre-approve the reviewer's read-only git, so every command would wait";
 
 /// CLI/options passed to `t3_review`.
 #[derive(Debug, Clone)]
@@ -548,6 +554,13 @@ fn skip_reason(
     let Some(provider) = provider else {
         return Some("provider instance is not registered".to_owned());
     };
+    if !provider
+        .get("driverKind")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| PREAPPROVING_DRIVERS.contains(&kind))
+    {
+        return Some(NO_PREAPPROVAL_SKIP.to_owned());
+    }
     if let Some(constraints) = provider.get("constraints").and_then(Value::as_array)
         && !constraints.is_empty()
     {
@@ -773,11 +786,25 @@ pub fn run_once(
                 }
             }
         }
+        // A run waiting on an approval still reports "running"; nobody approves a reviewer's
+        // request, so stop now instead of at the deadline.
+        if has_pending_request(guard.mcp, &thread) {
+            guard.interrupt_and_disarm("fetch guard: the reviewer asked for approval");
+            return ("asked for approval".to_owned(), None);
+        }
         if Instant::now() >= deadline {
             guard.interrupt_and_disarm("fetch guard: the review timed out");
             return ("timed-out".to_owned(), None);
         }
     }
+}
+
+/// Whether `thread` waits on an approval or another request; `false` when it cannot be read.
+fn has_pending_request(mcp: &mut dyn McpClient, thread: &str) -> bool {
+    mcp.call("t3_thread_read", json!({"threadId": thread, "limit": 1}))
+        .ok()
+        .and_then(|page| page.pointer("/thread/pendingRequestCount")?.as_u64())
+        .is_some_and(|count| count > 0)
 }
 
 /// The text of `run`'s assistant messages, in order; `None` without any.
@@ -1170,20 +1197,25 @@ mod tests {
     fn capabilities() -> Value {
         json!({
             "providers": [
-                {"providerInstanceId": "opencode", "constraints": [],
+                {"providerInstanceId": "opencode", "driverKind": "opencode", "constraints": [],
                  "runtimeModes": ["approval-required", "full-access"]},
-                {"providerInstanceId": "toma", "constraints": [],
+                {"providerInstanceId": "toma", "driverKind": "antigravity", "constraints": [],
                  "runtimeModes": ["approval-required", "full-access"]},
-                {"providerInstanceId": "codex", "constraints": []},
-                {"providerInstanceId": "claudeAgent", "constraints": []},
-                {"providerInstanceId": "grok", "constraints": [], "runtimeModes": ["full-access"]},
-                {"providerInstanceId": "off", "constraints": ["Provider instance is disabled."]}
+                {"providerInstanceId": "agy", "driverKind": "antigravity", "constraints": [],
+                 "runtimeModes": ["approval-required", "full-access"]},
+                {"providerInstanceId": "codex", "driverKind": "codex", "constraints": []},
+                {"providerInstanceId": "claudeAgent", "driverKind": "claudeAgent", "constraints": []},
+                {"providerInstanceId": "grok", "driverKind": "grok", "constraints": [],
+                 "runtimeModes": ["full-access"]},
+                {"providerInstanceId": "off", "driverKind": "codex",
+                 "constraints": ["Provider instance is disabled."]}
             ],
             "routes": [{
                 "name": "cheap-work",
                 "entries": [
                     sample_entry("opencode", "free", false),
                     sample_entry("toma", "hydrogen", true),
+                    sample_entry("agy", "neon", true),
                     sample_entry("codex", "luna", true),
                     sample_entry("grok", "fast", true),
                     sample_entry("off", "model", true),
@@ -1214,17 +1246,20 @@ mod tests {
         let (candidates, skipped) = plan("private", None).unwrap();
         assert_eq!(candidates, vec!["luna", "haiku"]);
         let keys: HashSet<&str> = skipped.keys().map(String::as_str).collect();
-        assert_eq!(keys, HashSet::from(["free", "hydrogen", "fast", "model"]));
+        assert_eq!(
+            keys,
+            HashSet::from(["free", "hydrogen", "neon", "fast", "model"])
+        );
         assert!(skipped["hydrogen"].contains("usage 99%"));
-        assert!(skipped["fast"].contains("approval-required"));
+        assert_eq!(skipped["neon"], NO_PREAPPROVAL_SKIP);
+        assert_eq!(skipped["fast"], NO_PREAPPROVAL_SKIP);
     }
 
     #[test]
-    fn public_allows_third_party_entries() {
-        assert_eq!(
-            plan("public", None).unwrap().0,
-            vec!["free", "luna", "haiku"]
-        );
+    fn public_still_skips_drivers_that_cannot_preapprove() {
+        let (candidates, skipped) = plan("public", None).unwrap();
+        assert_eq!(candidates, vec!["luna", "haiku"]);
+        assert_eq!(skipped["free"], NO_PREAPPROVAL_SKIP);
     }
 
     #[test]
@@ -1243,7 +1278,8 @@ mod tests {
     fn route_entries_accept_json_null_options_and_allow_private() {
         let caps = json!({
             "providers": [
-                {"providerInstanceId": "codex", "constraints": [], "runtimeModes": ["approval-required"]}
+                {"providerInstanceId": "codex", "driverKind": "codex", "constraints": [],
+                 "runtimeModes": ["approval-required"]}
             ],
             "routes": [{
                 "name": "cheap-work",
@@ -1438,6 +1474,35 @@ mod tests {
         // Must have launched ONLY the first candidate (codex/luna), NOT fallen back to claudeAgent/haiku.
         assert_eq!(launches.len(), 1);
         assert_eq!(launches[0]["modelSelection"]["instanceId"], "codex");
+    }
+
+    #[test]
+    fn pending_approval_interrupts_at_once_without_fallback() {
+        let mut mcp = FakeMcp {
+            calls: Vec::new(),
+            handler: Box::new(|tool, _| match tool {
+                "orchestrator_capabilities" => Ok(capabilities()),
+                "t3_project_list" => Ok(json!({"projects": [], "nextCursor": null})),
+                "t3_thread_launch" => Ok(json!({"threadId": "t-ask", "runId": "r-ask"})),
+                "t3_thread_wait" => Ok(json!({"timedOut": true, "status": "running"})),
+                "t3_thread_read" => Ok(json!({"thread": {"pendingRequestCount": 1}, "items": []})),
+                _ => Ok(json!({})),
+            }),
+        };
+        let stop = AtomicBool::new(false);
+        let started = Instant::now();
+        run_review_with_mcp(
+            &mut mcp,
+            &dummy_args(),
+            "prompt",
+            Instant::now() + Duration::from_secs(60),
+            &stop,
+        )
+        .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let count = |tool: &str| mcp.calls.iter().filter(|(t, _)| t == tool).count();
+        assert_eq!(count("t3_thread_launch"), 1);
+        assert_eq!(count("t3_thread_interrupt"), 1);
     }
 
     #[test]

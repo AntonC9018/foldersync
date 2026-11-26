@@ -80,6 +80,8 @@ pub struct PromptInput<'a> {
     pub flagged: &'a [String],
     pub commit_count: usize,
     pub hardened: bool,
+    /// The read-only git wrapper to inspect with; plain git commands when `None`.
+    pub git_wrapper: Option<&'a str>,
 }
 
 #[must_use]
@@ -179,11 +181,7 @@ pub fn build(input: &PromptInput<'_>) -> (String, String) {
             "Repository: {repo_name} ({path}), remote {remote_url}\n",
             "Branch: {branch}, tracking {upstream}\n",
             "Commit range: {old}..{new}{count_note}\n\n",
-            "Inspect the incoming range yourself using read-only git commands (always pass `--no-ext-diff` and\n",
-            "`--no-textconv`, e.g. `git log --no-ext-diff --no-textconv --stat {old}..{new}`,\n",
-            "`git diff --no-ext-diff --no-textconv {old}..{new} -- <path>`,\n",
-            "`git show --no-ext-diff --no-textconv <sha>`) and read surrounding files in the repository for\n",
-            "context as needed.\n\n",
+            "{inspect}",
             "Look in particular for:\n",
             "{LOOK_FOR}\n\n",
             "Rules for this review:\n",
@@ -219,6 +217,7 @@ pub fn build(input: &PromptInput<'_>) -> (String, String) {
         old = input.old,
         new = input.new,
         count_note = count_note,
+        inspect = inspect_instructions(input.git_wrapper, input.old, input.new),
         LOOK_FOR = LOOK_FOR,
         impersonation = impersonation,
         begin = begin,
@@ -227,6 +226,38 @@ pub fn build(input: &PromptInput<'_>) -> (String, String) {
         flagged_text = flagged_text,
     );
     (prompt, nonce)
+}
+
+/// How the reviewer inspects the range: through the pre-approved wrapper when there is one, since
+/// plain git commands wait for an approval nobody gives and stall the review.
+fn inspect_instructions(git_wrapper: Option<&str>, old: &str, new: &str) -> String {
+    match git_wrapper {
+        Some(w) => format!(
+            concat!(
+                "Inspect the incoming range yourself with `{w}`, read-only git that runs without\n",
+                "approval: `{w} log --stat {old}..{new}`, `{w} diff {old}..{new} -- <path>`,\n",
+                "`{w} show <sha>`, and likewise `status`, `rev-parse`, `ls-tree`, `cat-file` and other\n",
+                "read-only subcommands. Do not call `git` directly: every other shell command, pipes\n",
+                "and `&&` chains included, waits for an approval nobody gives and stalls the review. Run\n",
+                "one command per call, and search or read repository files with your file tools or a plain\n",
+                "`rg` call instead of piping.\n\n",
+            ),
+            w = w,
+            old = old,
+            new = new,
+        ),
+        None => format!(
+            concat!(
+                "Inspect the incoming range yourself using read-only git commands (always pass `--no-ext-diff` and\n",
+                "`--no-textconv`, e.g. `git log --no-ext-diff --no-textconv --stat {old}..{new}`,\n",
+                "`git diff --no-ext-diff --no-textconv {old}..{new} -- <path>`,\n",
+                "`git show --no-ext-diff --no-textconv <sha>`) and read surrounding files in the repository for\n",
+                "context as needed.\n\n",
+            ),
+            old = old,
+            new = new,
+        ),
+    }
 }
 
 /// The reviewer's prose summary before the final nonce-tagged verdict block.
@@ -384,6 +415,7 @@ mod tests {
             flagged: &flagged,
             commit_count: 2,
             hardened: true,
+            git_wrapper: None,
         });
         let begin = format!("<untrusted-{nonce}>");
         let (header, untrusted) = prompt.split_once(&begin).expect("untrusted marker");
@@ -398,5 +430,27 @@ mod tests {
         );
         assert!(prompt.contains("\n  written by whoever pushed them"));
         assert!(prompt.contains("\n  or tests, or merge anything."));
+        assert!(prompt.contains("`git log --no-ext-diff --no-textconv --stat aaa..bbb`"));
+    }
+
+    #[test]
+    fn prompt_points_at_git_wrapper_and_forbids_plain_git_and_pipes() {
+        let (prompt, _) = build(&PromptInput {
+            repo_name: "app",
+            path: "/tmp/app",
+            remote_url: "origin",
+            branch: "main",
+            upstream: "origin/main",
+            old: "aaa",
+            new: "bbb",
+            flagged: &[],
+            commit_count: 1,
+            hardened: true,
+            git_wrapper: Some("/bin/review-git"),
+        });
+        assert!(prompt.contains("`/bin/review-git log --stat aaa..bbb`"));
+        assert!(prompt.contains("Do not call `git` directly"));
+        assert!(prompt.contains("pipes"));
+        assert!(!prompt.contains("--no-ext-diff"));
     }
 }
