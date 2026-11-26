@@ -28,8 +28,8 @@ use crate::git::{
 use crate::prechecks::{self, PrecheckFinding};
 use crate::review_prompt::{self, PromptInput, VerdictDecision};
 use crate::status::{
-    FetchState, LlmState, PushState, Status, accept_tags, baseline, pid_alive, process_start_time,
-    read_llm_state, read_status,
+    FetchState, LlmState, PushState, Status, accept_tags, accept_tags_approved, baseline,
+    pid_alive, process_start_time, read_llm_state, read_status,
 };
 
 #[must_use]
@@ -341,7 +341,11 @@ fn apply_checked(
             }
         }
         repo.set_reviewed(&tracking, &new_reviewed, "applied")?;
-        accept_tags(repo, true)?;
+        if let Some(snap) = snapshot {
+            accept_tags_approved(repo, &snap.tags)?;
+        } else {
+            accept_tags(repo, true)?;
+        }
     }
     settle_if_pulled(repo, reviewer);
     for command in &repo.settings.after_apply {
@@ -493,7 +497,11 @@ fn trust_checked(
             ));
         }
         repo.set_reviewed(&tracking, &sha, "trusted by a person")?;
-        accept_tags(repo, true)?;
+        if confirm || snapshot.is_some() {
+            accept_tags_approved(repo, &tags_before)?;
+        } else {
+            accept_tags(repo, true)?;
+        }
     }
     settle_if_pulled(repo, reviewer);
     println!(
@@ -1113,6 +1121,7 @@ fn run_reviewer(
                         .get("model")
                         .and_then(Value::as_str)
                         .map(ToOwned::to_owned);
+                    rec.settled = None;
                     *dirty = !persist_reviewer_progress(repo, rec);
                     *last_attempt = Instant::now();
                 }

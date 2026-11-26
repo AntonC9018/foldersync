@@ -653,6 +653,23 @@ fn pending_tags(repo: &Repo, status: &Status) -> Result<Vec<Tag>, GuardError> {
 /// Records the current tags as known: all of them after a person's review, otherwise those
 /// already accepted or pointing into reviewed history.
 pub fn accept_tags(repo: &Repo, everything: bool) -> Result<(), GuardError> {
+    accept_tags_inner(repo, everything, None)
+}
+
+/// Records tags as known, accepting only tags matching `approved` (exact name -> commit), those
+/// already accepted, or those pointing into reviewed history.
+pub fn accept_tags_approved(
+    repo: &Repo,
+    approved: &BTreeMap<String, String>,
+) -> Result<(), GuardError> {
+    accept_tags_inner(repo, false, Some(approved))
+}
+
+fn accept_tags_inner(
+    repo: &Repo,
+    everything: bool,
+    approved: Option<&BTreeMap<String, String>>,
+) -> Result<(), GuardError> {
     let snapshot: TagsSnapshot = repo.read_state("tags.json");
     let tracking = repo.tracking()?;
     let reviewed = repo.rev(&tracking.reviewed_ref());
@@ -662,7 +679,9 @@ pub fn accept_tags(repo: &Repo, everything: bool) -> Result<(), GuardError> {
         let in_reviewed = reviewed
             .as_deref()
             .is_some_and(|rev| repo.is_ancestor(&commit, rev));
-        if everything || already || in_reviewed {
+        let in_approved =
+            approved.is_some_and(|map| map.get(&name).map(String::as_str) == Some(commit.as_str()));
+        if everything || already || in_reviewed || in_approved {
             kept.insert(name, commit);
         }
     }
