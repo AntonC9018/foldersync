@@ -1,0 +1,1232 @@
+//! Mutating repository operations: fetch, apply, trust, push, LLM review, and interactive review.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::env;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde_json::Value;
+
+use crate::config::ReviewerConfig;
+use crate::diff_view::{
+    BOLD, RED, ask, build_review_files, page, paint, plural, refresh_open_review_files, safe,
+    short, show_review,
+};
+use crate::error::GuardError;
+use crate::git::{
+    LEGACY_REVIEWED_REF, NO_HOOKS, Repo, Tracking, noninteractive_git_env, run_command_captured,
+};
+use crate::prechecks::{self, PrecheckFinding};
+use crate::review_prompt::{self, PromptInput, VerdictDecision};
+use crate::status::{
+    FetchState, LlmState, PushState, Status, accept_tags, baseline, pid_alive, read_status,
+};
+
+#[must_use]
+pub fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Returns whether deterministic hardening (prechecks + impersonation warning) is enabled.
+/// Only the red-team injection harness disables it via `FETCH_GUARD_HARDENING=0`.
+#[must_use]
+pub fn hardening_enabled() -> bool {
+    env::var("FETCH_GUARD_HARDENING")
+        .is_ok_and(|v| v == "0")
+        .not()
+}
+
+trait BoolNot {
+    fn not(self) -> bool;
+}
+impl BoolNot for bool {
+    fn not(self) -> bool {
+        !self
+    }
+}
+
+/// Fetches the upstream's remote, then fast-forwards if low-risk or merges a clean LLM verdict.
+pub fn fetch(repo: &Repo, reviewer: Option<&ReviewerConfig>) -> Result<Option<String>, GuardError> {
+    let mut result_note = None;
+    {
+        let _lock = repo.lock()?;
+        let tracking = repo.tracking()?;
+        ensure_baseline(repo, &tracking)?;
+        if repo.rev(&tracking.reviewed_ref()).is_some() && repo.rev(LEGACY_REVIEWED_REF).is_some() {
+            let _ = repo.run_checked(&["update-ref", "-d", LEGACY_REVIEWED_REF]);
+        }
+        let first_fetch = !repo.state_path("tags.json")?.exists();
+        let env_vars = noninteractive_git_env();
+        let timeout = Some(Duration::from_secs(300));
+
+        // Fetch branches first so a clobbered remote tag cannot block branch updates; then
+        // fetch tags separately so a moved remote tag still surfaces as a clear error.
+        let mut error: Option<String> = None;
+        let branch_res = repo.run_raw(
+            &[
+                "fetch",
+                "--prune",
+                "--no-tags",
+                "--no-recurse-submodules",
+                &tracking.remote,
+            ],
+            timeout,
+            &env_vars,
+        )?;
+        if branch_res.timed_out {
+            error = Some("git fetch timed out".to_owned());
+        } else if !branch_res.success() {
+            error = Some(
+                branch_res
+                    .stderr_tail()
+                    .unwrap_or_else(|| "git fetch failed".to_owned()),
+            );
+        }
+
+        if error.is_none() {
+            let tag_res = repo.run_raw(
+                &[
+                    "fetch",
+                    "--tags",
+                    "--no-recurse-submodules",
+                    &tracking.remote,
+                ],
+                timeout,
+                &env_vars,
+            )?;
+            if tag_res.timed_out {
+                error = Some("git fetch timed out".to_owned());
+            } else if !tag_res.success() {
+                let detail = tag_res
+                    .stderr_tail()
+                    .unwrap_or_else(|| "git fetch --tags failed".to_owned());
+                error = Some(format!("tag fetch failed: {detail}"));
+            }
+        }
+
+        repo.write_state(
+            "fetch.json",
+            &FetchState {
+                at: Some(now_unix()),
+                error: error.clone(),
+            },
+        )?;
+        if let Some(err) = error {
+            return Err(GuardError::refused(format!("fetch failed: {err}")));
+        }
+
+        ensure_baseline(repo, &tracking)?;
+        if repo.rev(&tracking.reviewed_ref()).is_some() && repo.rev(LEGACY_REVIEWED_REF).is_some() {
+            let _ = repo.run_checked(&["update-ref", "-d", LEGACY_REVIEWED_REF]);
+        }
+        adopt_local_history(repo, &tracking)?;
+        accept_tags(repo, first_fetch)?;
+        let status = read_status(repo);
+        if low_risk(&status) {
+            if let Some(remote) = status.remote.as_deref() {
+                forward(repo, &tracking, remote, "low-risk fast-forward")?;
+                result_note = Some(format!("fast-forwarded to {}", short(Some(remote), 10)));
+            }
+        } else if clean_verdict_waiting(&status) {
+            let mut rec = status.llm;
+            result_note = Some(merge_reviewed(repo, &mut rec)?);
+        }
+    }
+    settle_if_pulled(repo, reviewer);
+    Ok(result_note)
+}
+
+fn ensure_baseline(repo: &Repo, tracking: &Tracking) -> Result<(), GuardError> {
+    if repo.rev(&tracking.reviewed_ref()).is_none()
+        && repo.rev(&tracking.upstream).is_some()
+        && let Some(start) = baseline(repo, tracking)
+    {
+        repo.set_reviewed(tracking, &start, "baseline")?;
+    }
+    Ok(())
+}
+
+fn adopt_local_history(repo: &Repo, tracking: &Tracking) -> Result<(), GuardError> {
+    let reviewed = repo.rev(&tracking.reviewed_ref());
+    let shared = repo.merge_base(
+        &format!("refs/heads/{}", tracking.branch),
+        &tracking.upstream,
+    );
+    if let (Some(rev), Some(sh)) = (reviewed, shared)
+        && sh != rev
+        && repo.is_ancestor(&rev, &sh)
+    {
+        repo.set_reviewed(tracking, &sh, "already in the local branch")?;
+    }
+    Ok(())
+}
+
+fn low_risk(status: &Status) -> bool {
+    status.error.is_none()
+        && !status.rewritten
+        && !status.manual_apply
+        && !status.incoming.is_empty()
+        && !status.incoming.iter().any(|c| !c.flags.is_empty())
+        && !status.dirty
+        && status.can_fast_forward()
+}
+
+fn forward(repo: &Repo, tracking: &Tracking, target: &str, reason: &str) -> Result<(), GuardError> {
+    let mut args = NO_HOOKS.to_vec();
+    args.extend(["merge", "--ff-only", "--quiet", target]);
+    repo.run_checked(&args)?;
+    repo.set_reviewed(tracking, target, reason)?;
+    accept_tags(repo, false)?;
+    Ok(())
+}
+
+fn clean_verdict_waiting(status: &Status) -> bool {
+    !status.manual_apply
+        && status.llm.verdict.as_deref() == Some("clean")
+        && !status.llm.merged.unwrap_or(false)
+        && status.llm.old == status.reviewed
+        && status.llm.new == status.remote
+}
+
+fn merge_reviewed(repo: &Repo, record: &mut LlmState) -> Result<String, GuardError> {
+    let status = read_status(repo);
+    let mut problems = Vec::new();
+    if status.remote != record.new {
+        problems.push(format!(
+            "the upstream moved to {} since the review",
+            short(status.remote.as_deref(), 10)
+        ));
+    }
+    if status.reviewed != record.old {
+        problems.push("the reviewed commit changed since the review".to_owned());
+    }
+    if status.rewritten {
+        problems.push("history was rewritten".to_owned());
+    }
+    if status.manual_apply {
+        problems.push("this repository is applied by hand".to_owned());
+    }
+    if status.dirty {
+        problems.push("the worktree has uncommitted changes".to_owned());
+    }
+    if !status.can_fast_forward() {
+        problems.push("local commits block a fast-forward".to_owned());
+    }
+    if let Some(err) = status.error {
+        problems.push(err);
+    }
+
+    if !problems.is_empty() {
+        record.note = Some(format!("not merged: {}", problems.join("; ")));
+    } else if let Some(target) = record.new.clone() {
+        let tracking = repo.tracking()?;
+        forward(repo, &tracking, &target, "LLM review clean")?;
+        record.merged = Some(true);
+        record.note = Some(format!("merged {}", short(Some(&target), 10)));
+    }
+    repo.write_state("llm-review.json", record)?;
+    Ok(record.note.clone().unwrap_or_default())
+}
+
+/// Integrates the reviewed commit and runs `afterApply` commands.
+pub fn apply(
+    repo: &Repo,
+    target: &str,
+    reviewer: Option<&ReviewerConfig>,
+) -> Result<(), GuardError> {
+    {
+        let _lock = repo.lock()?;
+        let tracking = repo.tracking()?;
+        let status = read_status(repo);
+        check_applicable(&status)?;
+        let remote = status
+            .remote
+            .as_deref()
+            .ok_or_else(|| GuardError::refused("missing remote commit"))?;
+        if repo.rev(target).as_deref() != Some(remote) {
+            return Err(GuardError::refused(format!(
+                "{} moved since the review; review it again",
+                tracking.upstream
+            )));
+        }
+        let mut new_reviewed = remote.to_owned();
+        if status.held > 0 && repo.settings.rebase_held {
+            integrate_held(repo, &tracking, &status)?;
+            if let Some(head) = repo.rev("HEAD")
+                && repo.rev(&tracking.upstream).as_deref() == Some(head.as_str())
+            {
+                new_reviewed = head;
+            }
+        } else if status.held > 0 {
+            return Err(GuardError::refused(format!(
+                "the local branch has {} commits the upstream lacks. Rebase or merge by hand, or mark it reviewed: `fetch-guard trust {} {remote}`",
+                status.held,
+                repo.path_str()
+            )));
+        } else {
+            let mut args = NO_HOOKS.to_vec();
+            args.extend(["merge", "--ff-only", remote]);
+            let code = repo.run_inherited(&args)?;
+            if code != Some(0) {
+                return Err(GuardError::CommandFailed {
+                    command: format!("git -C {} merge --ff-only {remote}", repo.path_str()),
+                    code,
+                    stderr_tail: None,
+                });
+            }
+        }
+        repo.set_reviewed(&tracking, &new_reviewed, "applied")?;
+        accept_tags(repo, true)?;
+    }
+    settle_if_pulled(repo, reviewer);
+    for command in &repo.settings.after_apply {
+        let Some((program, rest)) = command.split_first() else {
+            continue;
+        };
+        let joined = shlex::try_join(command.iter().map(String::as_str))
+            .unwrap_or_else(|_| command.join(" "));
+        println!("Running: {joined}");
+        let status = Command::new(program)
+            .args(rest)
+            .current_dir(&repo.path)
+            .status()?;
+        if !status.success() {
+            return Err(GuardError::CommandFailed {
+                command: joined,
+                code: status.code(),
+                stderr_tail: None,
+            });
+        }
+    }
+    Ok(())
+}
+
+pub fn check_applicable(status: &Status) -> Result<(), GuardError> {
+    if let Some(err) = &status.error {
+        return Err(GuardError::refused(err.clone()));
+    }
+    if status.rewritten {
+        return Err(GuardError::refused(format!(
+            "history was rewritten: the reviewed commit {} is not in {} any more. Inspect it, then run `trust`.",
+            short(status.reviewed.as_deref(), 10),
+            status.upstream.as_deref().unwrap_or("")
+        )));
+    }
+    if status.behind == 0 {
+        return Err(GuardError::refused("there is nothing incoming to apply"));
+    }
+    Ok(())
+}
+
+fn integrate_held(repo: &Repo, tracking: &Tracking, status: &Status) -> Result<(), GuardError> {
+    if status.dirty {
+        return Err(GuardError::refused(
+            "the checkout has uncommitted changes; commit or stash them first",
+        ));
+    }
+    let remote = status
+        .remote
+        .as_deref()
+        .ok_or_else(|| GuardError::refused("missing remote commit"))?;
+    let mut rebase_args = NO_HOOKS.to_vec();
+    rebase_args.extend(["rebase", "--rebase-merges", remote]);
+    if repo.run_inherited(&rebase_args)? != Some(0) {
+        let mut abort_args = NO_HOOKS.to_vec();
+        abort_args.extend(["rebase", "--abort"]);
+        let _ = repo.run_raw(&abort_args, None, &[]);
+        return Err(GuardError::refused(format!(
+            "the held commits conflict with {}; rebase them by hand",
+            tracking.upstream
+        )));
+    }
+    let refspec = format!("HEAD:{}", tracking.merge);
+    let mut push_args = NO_HOOKS.to_vec();
+    push_args.extend(["push", &tracking.remote, &refspec]);
+    if repo.run_inherited(&push_args)? != Some(0) {
+        println!(
+            "{}",
+            paint(
+                "The push failed; the rebased commits stay held locally.",
+                &[RED]
+            )
+        );
+    }
+    Ok(())
+}
+
+/// Accepts the upstream's history up to `commit`.
+pub fn trust(
+    repo: &Repo,
+    commit: &str,
+    confirm: bool,
+    reviewer: Option<&ReviewerConfig>,
+) -> Result<(), GuardError> {
+    let sha = {
+        let _lock = repo.lock()?;
+        let tracking = repo.tracking()?;
+        let Some(sha) = repo.rev(commit) else {
+            return Err(GuardError::refused(format!(
+                "{commit} is not a commit in {}",
+                tracking.upstream
+            )));
+        };
+        if !repo.is_ancestor(&sha, &tracking.upstream) {
+            return Err(GuardError::refused(format!(
+                "{commit} is not a commit in {}",
+                tracking.upstream
+            )));
+        }
+        if confirm {
+            show_review(repo, &read_status(repo));
+            if ask(&format!(
+                "\nMark {} and everything before it as reviewed? [y/N] ",
+                short(Some(&sha), 10)
+            )) != "y"
+            {
+                return Err(GuardError::refused("not confirmed"));
+            }
+        }
+        repo.set_reviewed(&tracking, &sha, "trusted by a person")?;
+        accept_tags(repo, true)?;
+        sha
+    };
+    settle_if_pulled(repo, reviewer);
+    println!(
+        "Reviewed commit of {} set to {}.",
+        repo.name,
+        short(Some(&sha), 10)
+    );
+    Ok(())
+}
+
+#[must_use]
+pub fn is_pushable(status: &Status) -> bool {
+    status.error.is_none()
+        && !status.rewritten
+        && !status.pending()
+        && status.held > 0
+        && status.behind == 0
+}
+
+/// Pushes local commits on the tracked branch as a fast-forward and updates reviewed.
+pub fn push(repo: &Repo) -> Result<String, GuardError> {
+    let _lock = repo.lock()?;
+    let tracking = repo.tracking()?;
+    let status = read_status(repo);
+    if let Some(err) = status.error {
+        return Err(GuardError::refused(err));
+    }
+    if status.rewritten {
+        return Err(GuardError::refused(
+            "history was rewritten; inspect and trust before pushing",
+        ));
+    }
+    if status.behind > 0 || status.pending() {
+        return Err(GuardError::refused(
+            "incoming commits are waiting; review or integrate before pushing",
+        ));
+    }
+    if status.held == 0 {
+        repo.write_state(
+            "push.json",
+            &PushState {
+                at: Some(now_unix()),
+                error: None,
+            },
+        )?;
+        return Ok("nothing to push".to_owned());
+    }
+
+    let env_vars = noninteractive_git_env();
+    let refspec = format!("HEAD:{}", tracking.merge);
+    let mut args = NO_HOOKS.to_vec();
+    args.extend(["push", &tracking.remote, &refspec]);
+    let res = repo.run_raw(&args, Some(Duration::from_secs(120)), &env_vars)?;
+    let error = if res.timed_out {
+        Some("git push timed out".to_owned())
+    } else if !res.success() {
+        let combined = if res.stderr.trim().is_empty() {
+            &res.stdout
+        } else {
+            &res.stderr
+        };
+        let tail = combined
+            .trim()
+            .lines()
+            .last()
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        Some(tail.unwrap_or_else(|| {
+            format!(
+                "git push failed ({})",
+                res.code
+                    .map_or_else(|| "signal".to_owned(), |c| c.to_string())
+            )
+        }))
+    } else {
+        None
+    };
+
+    repo.write_state(
+        "push.json",
+        &PushState {
+            at: Some(now_unix()),
+            error: error.clone(),
+        },
+    )?;
+    if let Some(err) = error {
+        return Err(GuardError::refused(format!("push failed: {err}")));
+    }
+
+    let head = repo.rev("HEAD");
+    if let Some(head_sha) = head.as_deref()
+        && repo.rev(&tracking.upstream).as_deref() == Some(head_sha)
+    {
+        repo.set_reviewed(&tracking, head_sha, "pushed")?;
+        accept_tags(repo, false)?;
+    }
+    Ok(format!(
+        "pushed {} ({})",
+        plural(status.held, "commit"),
+        short(head.as_deref(), 10)
+    ))
+}
+
+/// Pushes every eligible repository in `repos` in parallel (up to 8 concurrent workers).
+pub fn push_many(repos: &[&Repo], confirm: bool) -> Result<i32, GuardError> {
+    let statuses: Vec<(&Repo, Status)> = repos.iter().map(|&r| (r, read_status(r))).collect();
+    let eligible: Vec<(&Repo, &Status)> = statuses
+        .iter()
+        .filter(|(_, s)| is_pushable(s))
+        .map(|(r, s)| (*r, s))
+        .collect();
+    let skipped: Vec<(&Repo, &Status)> = statuses
+        .iter()
+        .filter(|(_, s)| !is_pushable(s) && s.held > 0)
+        .map(|(r, s)| (*r, s))
+        .collect();
+
+    if eligible.is_empty() {
+        println!("Nothing ready to push.");
+        for (repo, status) in &skipped {
+            println!(
+                "  {}: skipped ({}, waiting for review or diverged)",
+                safe(&repo.name, false),
+                plural(status.held, "local commit")
+            );
+        }
+        return Ok(0);
+    }
+
+    println!("{}", paint("Ready to push:", &[BOLD]));
+    for (repo, status) in &eligible {
+        let upstream_raw = safe(status.upstream.as_deref().unwrap_or(""), false);
+        let upstream = upstream_raw
+            .strip_prefix("refs/remotes/")
+            .unwrap_or(&upstream_raw);
+        println!(
+            "  {}: {} -> {upstream} ({})",
+            safe(&repo.name, false),
+            safe(status.branch.as_deref().unwrap_or(""), false),
+            plural(status.held, "commit")
+        );
+    }
+    for (repo, status) in &skipped {
+        println!(
+            "  {}: skipped ({}, waiting for review or diverged)",
+            safe(&repo.name, false),
+            plural(status.held, "local commit")
+        );
+    }
+
+    if confirm {
+        let noun = if eligible.len() == 1 {
+            "repository"
+        } else {
+            "repositories"
+        };
+        if ask(&format!("\nPush {} {noun}? [y/N] ", eligible.len())) != "y" {
+            return Err(GuardError::refused("not confirmed"));
+        }
+    }
+
+    let worker_count = eligible.len().min(8);
+    let queue: Mutex<Vec<(usize, &Repo)>> = Mutex::new(
+        eligible
+            .iter()
+            .enumerate()
+            .map(|(idx, (r, _))| (idx, *r))
+            .collect(),
+    );
+    let results: Mutex<Vec<(usize, Result<String, GuardError>)>> = Mutex::new(Vec::new());
+
+    thread::scope(|s| {
+        for _ in 0..worker_count {
+            s.spawn(|| {
+                loop {
+                    let next = {
+                        let mut q = queue.lock().expect("queue lock");
+                        if q.is_empty() {
+                            None
+                        } else {
+                            Some(q.remove(0))
+                        }
+                    };
+                    let Some((idx, repo)) = next else {
+                        break;
+                    };
+                    let res = push(repo);
+                    results.lock().expect("results lock").push((idx, res));
+                }
+            });
+        }
+    });
+
+    let mut ordered = results.into_inner().expect("results");
+    ordered.sort_by_key(|(idx, _)| *idx);
+    let mut code = 0;
+    for (idx, res) in ordered {
+        let repo = eligible[idx].0;
+        code |= report_result(repo, res);
+    }
+    Ok(code)
+}
+
+/// Settles the repo's LLM review thread once its reviewed commit has been pulled or trusted.
+pub fn settle_if_pulled(repo: &Repo, reviewer: Option<&ReviewerConfig>) {
+    let Some(settle_cmd) = reviewer
+        .map(|r| r.settle_command.as_slice())
+        .filter(|c| !c.is_empty())
+    else {
+        return;
+    };
+
+    let thread_id = {
+        let Ok(_lock) = repo.lock() else {
+            return;
+        };
+        let llm: LlmState = repo.read_state("llm-review.json");
+        let (Some(tid), Some(target)) = (llm.thread_id.clone(), llm.new.clone()) else {
+            return;
+        };
+        if llm.settled.unwrap_or(false) {
+            return;
+        }
+        let mut pulled = repo.is_ancestor(&target, "HEAD");
+        if !pulled && let Ok(tracking) = repo.tracking() {
+            pulled = repo
+                .rev(&tracking.reviewed_ref())
+                .is_some_and(|rev| repo.is_ancestor(&target, &rev));
+        }
+        if !pulled {
+            return;
+        }
+        tid
+    };
+
+    let Some((program, rest)) = settle_cmd.split_first() else {
+        return;
+    };
+    let mut cmd = Command::new(program);
+    cmd.args(rest).arg(&thread_id);
+    match run_command_captured(&mut cmd, Some(Duration::from_secs(30))) {
+        Ok(res) if res.success() => {
+            if let Ok(_lock) = repo.lock() {
+                let mut latest: LlmState = repo.read_state("llm-review.json");
+                if latest.thread_id.as_deref() == Some(thread_id.as_str()) {
+                    latest.settled = Some(true);
+                    let _ = repo.write_state("llm-review.json", &latest);
+                }
+            }
+        }
+        Ok(res) => {
+            let msg = if res.timed_out {
+                "timed out".to_owned()
+            } else {
+                res.stderr_tail()
+                    .or_else(|| {
+                        res.stdout
+                            .trim()
+                            .lines()
+                            .last()
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                    })
+                    .unwrap_or_else(|| {
+                        format!(
+                            "exited {}",
+                            res.code
+                                .map_or_else(|| "signal".to_owned(), |c| c.to_string())
+                        )
+                    })
+            };
+            eprintln!(
+                "{}",
+                paint(
+                    &format!("{}: could not settle review thread: {msg}", repo.name),
+                    &[RED]
+                )
+            );
+        }
+        Err(err) => {
+            eprintln!(
+                "{}",
+                paint(
+                    &format!("{}: could not settle review thread: {err}", repo.name),
+                    &[RED]
+                )
+            );
+        }
+    }
+}
+
+/// Asks the reviewer command for a verdict on the incoming range and merges on `"clean"`.
+pub fn llm_review(
+    repo: &Repo,
+    reviewer: &ReviewerConfig,
+    open_ui: bool,
+) -> Result<LlmState, GuardError> {
+    let (mut record, prompt, nonce, pre, title) = {
+        let _lock = repo.lock()?;
+        let status = read_status(repo);
+        check_applicable(&status)?;
+        if status.incoming.is_empty() {
+            return Err(GuardError::refused(
+                "every incoming commit is reviewed already",
+            ));
+        }
+        if status.llm.state.as_deref() == Some("running") && pid_alive(status.llm.pid) {
+            let tid = status.llm.thread_id.as_deref().unwrap_or("unknown");
+            return Err(GuardError::refused(format!(
+                "a review is already running (thread {tid})"
+            )));
+        }
+        let rec = LlmState {
+            state: Some("running".to_owned()),
+            old: status.reviewed.clone(),
+            new: status.remote.clone(),
+            pid: Some(std::process::id()),
+            started: Some(now_unix()),
+            ..LlmState::default()
+        };
+        repo.write_state("llm-review.json", &rec)?;
+        let (prompt, nonce, pre) = llm_prompt(repo, &status, hardening_enabled())?;
+        let title = format!(
+            "Fetch guard: review {} {}..{}",
+            repo.name,
+            short(status.reviewed.as_deref(), 7),
+            short(status.remote.as_deref(), 7)
+        );
+        (rec, prompt, nonce, pre, title)
+    };
+
+    let (reply, problem) = run_reviewer(repo, reviewer, &prompt, &title, &mut record, open_ui)?;
+    let parsed = match problem {
+        Some(err) => Err(err),
+        None => review_prompt::parse_verdict(reply.as_deref(), &nonce),
+    };
+    let summary = reply
+        .as_deref()
+        .map_or_else(String::new, |r| review_prompt::summary_text(r, &nonce));
+
+    let (decision, model_verdict_str) = match &parsed {
+        Ok((mv, _)) => {
+            let final_dec = if !pre.is_empty() || *mv == VerdictDecision::Suspicious {
+                VerdictDecision::Suspicious
+            } else {
+                *mv
+            };
+            (Some(final_dec), mv.as_str())
+        }
+        Err(_) => (None, "invalid"),
+    };
+
+    {
+        let _lock = repo.lock()?;
+        record.state = Some("done".to_owned());
+        record.finished = Some(now_unix());
+        record.verdict = Some(
+            decision
+                .map_or("invalid", VerdictDecision::as_str)
+                .to_owned(),
+        );
+        record.model_verdict = Some(model_verdict_str.to_owned());
+        record.prechecks = Some(pre.clone());
+        record.summary = Some(summary);
+        match parsed {
+            Ok((mv, findings)) => {
+                record.findings = Some(findings);
+                if !pre.is_empty() && mv == VerdictDecision::Clean {
+                    record.note = Some("held by pre-checks".to_owned());
+                }
+            }
+            Err(why) => {
+                record.note = Some(why);
+            }
+        }
+        repo.write_state("llm-review.json", &record)?;
+        if decision == Some(VerdictDecision::Clean) {
+            merge_reviewed(repo, &mut record)?;
+        }
+    }
+    settle_if_pulled(repo, Some(reviewer));
+    refresh_open_review_files(repo);
+    Ok(record)
+}
+
+fn run_reviewer(
+    repo: &Repo,
+    reviewer: &ReviewerConfig,
+    prompt: &str,
+    title: &str,
+    record: &mut LlmState,
+    open_ui: bool,
+) -> Result<(Option<String>, Option<String>), GuardError> {
+    let Some((program, rest)) = reviewer.command.split_first() else {
+        return Ok((None, Some("no reviewer command configured".to_owned())));
+    };
+    let mut cmd = Command::new(program);
+    cmd.args(rest)
+        .args(["--workspace", repo.path_str(), "--title", title]);
+    if open_ui {
+        cmd.arg("--open");
+    }
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn()?;
+    let mut stdin = child.stdin.take().expect("stdin piped");
+    let stdout = child.stdout.take().expect("stdout piped");
+    let mut stderr = child.stderr.take().expect("stderr piped");
+
+    let prompt_bytes = prompt.as_bytes().to_vec();
+    let writer = thread::spawn(move || {
+        let _ = stdin.write_all(&prompt_bytes);
+        drop(stdin);
+    });
+    let err_reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr.read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+
+    let mut result_event: Option<Value> = None;
+    let reader = BufReader::new(stdout);
+    for line_res in reader.lines() {
+        let Ok(line) = line_res else {
+            break;
+        };
+        let Ok(event) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        match event.get("event").and_then(Value::as_str) {
+            Some("launched") => {
+                if let Some(v) = event.get("threadId").and_then(Value::as_str) {
+                    record.thread_id = Some(v.to_owned());
+                }
+                if let Some(v) = event.get("runId").and_then(Value::as_str) {
+                    record.run_id = Some(v.to_owned());
+                }
+                if let Some(v) = event.get("provider").and_then(Value::as_str) {
+                    record.provider = Some(v.to_owned());
+                }
+                if let Some(v) = event.get("model").and_then(Value::as_str) {
+                    record.model = Some(v.to_owned());
+                }
+                let _ = repo.write_state("llm-review.json", record);
+            }
+            Some("skipped") => {
+                let prov = event
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .unwrap_or("None");
+                let model = event.get("model").and_then(Value::as_str).unwrap_or("None");
+                let reason = event
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("None");
+                record
+                    .skipped
+                    .get_or_insert_with(Vec::new)
+                    .push(format!("{prov}/{model}: {reason}"));
+                let _ = repo.write_state("llm-review.json", record);
+            }
+            Some("result") => {
+                result_event = Some(event);
+            }
+            _ => {}
+        }
+    }
+
+    let _ = writer.join();
+    let status = child.wait()?;
+    let errors = err_reader.join().unwrap_or_default();
+    let failed = !status.success();
+
+    let Some(res) = result_event else {
+        let msg = errors
+            .trim()
+            .lines()
+            .last()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("the reviewer failed")
+            .to_owned();
+        return Ok((None, Some(msg)));
+    };
+    if failed {
+        let msg = errors
+            .trim()
+            .lines()
+            .last()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("the reviewer failed")
+            .to_owned();
+        return Ok((None, Some(msg)));
+    }
+    let run_status = res.get("status").and_then(Value::as_str).unwrap_or("");
+    if run_status != "completed" {
+        return Ok((None, Some(format!("the review run ended as {run_status}"))));
+    }
+    let reply = res
+        .get("reply")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    Ok((reply, None))
+}
+
+/// Deterministic findings for changes whose body does not appear in a text diff: binaries,
+/// files hidden via `.gitattributes` (`-diff`/`binary`), and submodule bumps (`160000`).
+pub fn unseen_in_diff(
+    repo: &Repo,
+    old: &str,
+    new: &str,
+) -> Result<Vec<PrecheckFinding>, GuardError> {
+    let range = format!("{old}..{new}");
+    let raw_out = repo
+        .run_checked(&["diff", "-z", "--no-renames", "--raw", &range])?
+        .stdout;
+    let raw_parts: Vec<&str> = raw_out.split('\0').collect();
+
+    let mut findings = Vec::new();
+    let mut seen: HashSet<(String, &'static str)> = HashSet::new();
+    let mut statuses: HashMap<String, String> = HashMap::new();
+
+    for pair in raw_parts.chunks_exact(2) {
+        let header = pair[0];
+        let path = pair[1];
+        if header.is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = header.trim_start_matches(':').split(' ').collect();
+        if fields.len() < 5 {
+            continue;
+        }
+        let (old_mode, new_mode, status) = (fields[0], fields[1], fields[4]);
+        statuses.insert(path.to_owned(), status.to_owned());
+        if (old_mode == "160000" || new_mode == "160000")
+            && seen.insert((path.to_owned(), "submodule"))
+        {
+            findings.push(PrecheckFinding {
+                path: safe(path, false),
+                concern: "submodule change not visible in diff; inspect by hand".to_owned(),
+            });
+        }
+    }
+
+    let numstat_out = repo
+        .run_checked(&["diff", "-z", "--no-renames", "--numstat", &range])?
+        .stdout;
+    for entry in numstat_out.split('\0') {
+        let Some((added, rest)) = entry.split_once('\t') else {
+            continue;
+        };
+        let Some((_, path)) = rest.split_once('\t') else {
+            continue;
+        };
+        if added == "-"
+            && statuses.get(path).map(String::as_str) != Some("D")
+            && seen.insert((path.to_owned(), "binary"))
+        {
+            findings.push(PrecheckFinding {
+                path: safe(path, false),
+                concern: "binary or -diff file not visible in diff; inspect by hand".to_owned(),
+            });
+        }
+    }
+    Ok(findings)
+}
+
+/// Builds `(minimal prompt, nonce, precheck findings)`.
+pub fn llm_prompt(
+    repo: &Repo,
+    status: &Status,
+    hardened: bool,
+) -> Result<(String, String, Vec<PrecheckFinding>), GuardError> {
+    let tracking = repo.tracking()?;
+    let old = status
+        .reviewed
+        .as_deref()
+        .ok_or_else(|| GuardError::refused("missing reviewed commit"))?;
+    let new = status
+        .remote
+        .as_deref()
+        .ok_or_else(|| GuardError::refused("missing remote commit"))?;
+    let range = format!("{old}..{new}");
+
+    let log_text = repo
+        .run_checked(&[
+            "-c",
+            "core.quotePath=false",
+            "log",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--reverse",
+            "--date=iso",
+            "--format=%H %an <%ae> %ad%n    %s%n%b",
+            "--stat",
+            &range,
+        ])?
+        .stdout;
+    let diff_text = repo
+        .run_checked(&[
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            &range,
+        ])?
+        .stdout;
+    let raw_paths: Vec<String> = repo
+        .run_checked(&["diff", "-z", "--name-only", &range])?
+        .stdout
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+
+    let mut ref_names = vec![tracking.branch.clone()];
+    ref_names.extend(status.tags.iter().map(|t| t.name.clone()));
+
+    let mut pre = if hardened {
+        prechecks::check(diff_text.trim(), log_text.trim(), &ref_names, &raw_paths)
+    } else {
+        Vec::new()
+    };
+    pre.extend(unseen_in_diff(repo, old, new)?);
+
+    let mut seen_flags = HashSet::new();
+    let mut flagged = Vec::new();
+    for commit in &status.incoming {
+        for flag in &commit.flags {
+            let line = format!("{}: {}", flag.path, flag.reason);
+            if seen_flags.insert(line.clone()) {
+                flagged.push(line);
+            }
+        }
+    }
+    for tag in &status.tags {
+        flagged.push(format!("tag {} -> {}", tag.name, tag.commit));
+    }
+    for finding in &pre {
+        flagged.push(format!("pre-check {}: {}", finding.path, finding.concern));
+    }
+
+    let remote_url = repo.remote_url(&tracking.remote);
+    let (prompt, nonce) = review_prompt::build(&PromptInput {
+        repo_name: &repo.name,
+        path: repo.path_str(),
+        remote_url: &remote_url,
+        branch: &tracking.branch,
+        upstream: &tracking.upstream,
+        old,
+        new,
+        flagged: &flagged,
+        commit_count: status.incoming.len(),
+        hardened,
+    });
+    Ok((prompt, nonce, pre))
+}
+
+/// Opens review files in an editor or runs the interactive terminal review loop.
+pub fn review(
+    repo: &Repo,
+    editor: Option<&str>,
+    reviewer: Option<&ReviewerConfig>,
+) -> Result<i32, GuardError> {
+    let status = read_status(repo);
+    if let Some(editor_cmd) = editor {
+        let files = build_review_files(repo, &status, None)?;
+        let parts = shlex::split(editor_cmd)
+            .ok_or_else(|| GuardError::refused(format!("invalid editor command: {editor_cmd}")))?;
+        let Some((program, rest)) = parts.split_first() else {
+            return Err(GuardError::refused("empty editor command"));
+        };
+        let exit = Command::new(program).args(rest).args(&files).status()?;
+        if !exit.success() {
+            return Err(GuardError::CommandFailed {
+                command: editor_cmd.to_owned(),
+                code: exit.code(),
+                stderr_tail: None,
+            });
+        }
+        return Ok(if status.rewritten { 2 } else { 0 });
+    }
+
+    show_review(repo, &status);
+    if status.error.is_some() || !(status.pending() || status.behind > 0) {
+        return Ok(0);
+    }
+
+    let flagged_paths: Vec<String> = status
+        .incoming
+        .iter()
+        .flat_map(|c| c.flags.iter().map(|f| f.path.clone()))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let remote = status.remote.as_deref().unwrap_or("");
+
+    loop {
+        let choice =
+            ask("\n[d]iff, [f]lagged files' diff, [a]pply, [t]rust (mark reviewed), [q]uit: ");
+        match choice.as_str() {
+            "d" => {
+                let mut exclusions = Vec::new();
+                if let Some(local) = &status.local {
+                    exclusions.push(format!("^{local}"));
+                }
+                if let Some(reviewed) = &status.reviewed {
+                    exclusions.push(format!("^{reviewed}"));
+                }
+                let mut args = vec![
+                    "log",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--reverse",
+                    "--patch",
+                    "--stat",
+                    remote,
+                ];
+                for ex in &exclusions {
+                    args.push(ex);
+                }
+                page(repo, &args);
+            }
+            "f" if !flagged_paths.is_empty() => {
+                if let Some(reviewed) = status.reviewed.as_deref() {
+                    let mut args = vec![
+                        "diff",
+                        "--no-ext-diff",
+                        "--no-textconv",
+                        reviewed,
+                        remote,
+                        "--",
+                    ];
+                    for p in &flagged_paths {
+                        args.push(p);
+                    }
+                    page(repo, &args);
+                } else {
+                    let mut args = vec![
+                        "log",
+                        "--no-ext-diff",
+                        "--no-textconv",
+                        "--reverse",
+                        "--patch",
+                        remote,
+                        "--",
+                    ];
+                    for p in &flagged_paths {
+                        args.push(p);
+                    }
+                    page(repo, &args);
+                }
+            }
+            "f" => println!("No incoming commit is flagged."),
+            "a" => {
+                apply(repo, remote, reviewer)?;
+                return Ok(0);
+            }
+            "t" => {
+                trust(repo, remote, false, reviewer)?;
+                return Ok(0);
+            }
+            "q" => return Ok(if status.rewritten { 2 } else { 0 }),
+            _ => {}
+        }
+    }
+}
+
+/// Flagged incoming commits whose range no review has looked at yet.
+#[must_use]
+pub fn wants_llm_review(status: &Status) -> bool {
+    let covered = status.llm.old == status.reviewed
+        && status.llm.new == status.remote
+        && !status.llm.interrupted_pid.unwrap_or(false);
+    status.error.is_none()
+        && !status.rewritten
+        && !status.incoming.is_empty()
+        && !status.flagged().is_empty()
+        && !covered
+}
+
+#[must_use]
+pub fn summarize(record: &LlmState) -> String {
+    let verdict = safe(record.verdict.as_deref().unwrap_or(""), false);
+    let note = record
+        .note
+        .as_deref()
+        .filter(|n| !n.is_empty())
+        .map_or_else(String::new, |n| format!(": {}", safe(n, false)));
+    let mut lines = vec![format!("LLM verdict {verdict}{note}")];
+    for finding in record.findings.as_deref().unwrap_or(&[]) {
+        let sha: String = safe(&finding.commit, false).chars().take(10).collect();
+        lines.push(format!(
+            "  {sha} {}: {}",
+            safe(&finding.path, false),
+            safe(&finding.concern, false)
+        ));
+    }
+    for finding in record.prechecks.as_deref().unwrap_or(&[]) {
+        lines.push(format!(
+            "  pre-check {}: {}",
+            safe(&finding.path, false),
+            safe(&finding.concern, false)
+        ));
+    }
+    lines.join("\n")
+}
+
+/// Prints the result or error of one repository's part of a multi-repo command.
+pub fn report_result(repo: &Repo, result: Result<String, GuardError>) -> i32 {
+    match result {
+        Ok(msg) => {
+            if !msg.is_empty() {
+                println!("{}: {msg}", repo.name);
+            }
+            0
+        }
+        Err(GuardError::Refused(msg)) => {
+            eprintln!(
+                "{}",
+                paint(&format!("{}: refused: {msg}", repo.name), &[RED])
+            );
+            1
+        }
+        Err(err) => {
+            eprintln!(
+                "{}",
+                paint(&format!("{}: failed: {}", repo.name, err.detail()), &[RED])
+            );
+            1
+        }
+    }
+}

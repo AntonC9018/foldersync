@@ -1,0 +1,564 @@
+//! Reading repository state: incoming commits, flags, tags, and persisted LLM/fetch/push records.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+
+use rustix::process::{Pid, test_kill_process};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::error::GuardError;
+use crate::git::{LEGACY_REVIEWED_REF, Repo, Tracking, is_linked_worktree};
+use crate::prechecks::PrecheckFinding;
+use crate::review_prompt::LlmFinding;
+use crate::rules::{self, Rule};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Flag {
+    pub path: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Commit {
+    pub sha: String,
+    pub subject: String,
+    pub author: String,
+    #[serde(default)]
+    pub flags: Vec<Flag>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tag {
+    pub name: String,
+    pub commit: String,
+    pub on_upstream: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FetchState {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PushState {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Persisted LLM review record (`llm-review.json`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LlmState {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finished: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<String>,
+    #[serde(rename = "modelVerdict", skip_serializing_if = "Option::is_none")]
+    pub model_verdict: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub findings: Option<Vec<LlmFinding>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prechecks: Option<Vec<PrecheckFinding>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merged: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settled: Option<bool>,
+    #[serde(rename = "threadId", skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(rename = "runId", skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interrupted_pid: Option<bool>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// Complete status snapshot for one guarded repository.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Status {
+    pub path: String,
+    pub name: String,
+    pub manual_apply: bool,
+    pub rebase_held: bool,
+    pub t3_auto_pull: bool,
+    pub branch: Option<String>,
+    pub upstream: Option<String>,
+    pub local: Option<String>,
+    pub remote: Option<String>,
+    pub reviewed: Option<String>,
+    pub rewritten: bool,
+    pub incoming: Vec<Commit>,
+    pub tags: Vec<Tag>,
+    pub behind: usize,
+    pub held: usize,
+    pub dirty: bool,
+    pub fetch: FetchState,
+    pub push: PushState,
+    pub llm: LlmState,
+    pub error: Option<String>,
+}
+
+/// JSON wire format emitted by `fetch-guard status --json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatusWire {
+    #[serde(flatten)]
+    pub status: Status,
+    pub flagged: Vec<String>,
+    pub can_fast_forward: bool,
+    pub can_apply: bool,
+    pub pending: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatusReport {
+    pub repos: Vec<StatusWire>,
+}
+
+impl Status {
+    /// Flags of incoming commits, and tags pointing at commits off the upstream.
+    #[must_use]
+    pub fn flagged(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for commit in &self.incoming {
+            let short_sha = &commit.sha[..commit.sha.len().min(10)];
+            for flag in &commit.flags {
+                out.push(format!("{short_sha} {}: {}", flag.path, flag.reason));
+            }
+        }
+        let upstream = self.upstream.as_deref().unwrap_or("");
+        for tag in &self.tags {
+            if !tag.on_upstream {
+                let short_sha = &tag.commit[..tag.commit.len().min(10)];
+                out.push(format!(
+                    "tag {} -> {short_sha}: not on {upstream}",
+                    tag.name
+                ));
+            }
+        }
+        out
+    }
+
+    #[must_use]
+    pub const fn can_fast_forward(&self) -> bool {
+        self.behind > 0 && self.held == 0
+    }
+
+    #[must_use]
+    pub fn can_apply(&self) -> bool {
+        self.behind > 0
+            && !self.rewritten
+            && self.error.is_none()
+            && (self.held == 0 || self.rebase_held)
+    }
+
+    #[must_use]
+    pub fn pending(&self) -> bool {
+        self.rewritten || !self.incoming.is_empty() || !self.tags.is_empty()
+    }
+
+    #[must_use]
+    pub fn to_wire(&self) -> StatusWire {
+        StatusWire {
+            flagged: self.flagged(),
+            can_fast_forward: self.can_fast_forward(),
+            can_apply: self.can_apply(),
+            pending: self.pending(),
+            status: self.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct FlagsCache {
+    #[serde(default)]
+    rules: String,
+    #[serde(default)]
+    commits: BTreeMap<String, Vec<Flag>>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct TagsSnapshot {
+    #[serde(default)]
+    tags: BTreeMap<String, String>,
+}
+
+/// Returns true if a process with `pid` currently exists.
+#[must_use]
+pub fn pid_alive(pid: Option<u32>) -> bool {
+    let Some(raw) = pid else {
+        return false;
+    };
+    let Ok(raw_i32) = i32::try_from(raw) else {
+        return false;
+    };
+    let Some(typed_pid) = Pid::from_raw(raw_i32) else {
+        return false;
+    };
+    test_kill_process(typed_pid).is_ok()
+}
+
+/// Reads the full local status of a guarded repository (no network access).
+#[must_use]
+pub fn read_status(repo: &Repo) -> Status {
+    let mut llm: LlmState = repo.read_state("llm-review.json");
+    if llm.state.as_deref() == Some("running") && !pid_alive(llm.pid) {
+        llm.state = Some("done".to_owned());
+        llm.verdict = Some("invalid".to_owned());
+        llm.note = Some("review process exited".to_owned());
+        llm.interrupted_pid = Some(true);
+    }
+
+    let mut status = Status {
+        path: repo.path_str().to_owned(),
+        name: repo.name.clone(),
+        manual_apply: repo.settings.manual_apply,
+        rebase_held: repo.settings.rebase_held,
+        t3_auto_pull: repo.t3_auto_pull,
+        branch: None,
+        upstream: None,
+        local: None,
+        remote: None,
+        reviewed: None,
+        rewritten: false,
+        incoming: Vec::new(),
+        tags: Vec::new(),
+        behind: 0,
+        held: 0,
+        dirty: false,
+        fetch: repo.read_state("fetch.json"),
+        push: repo.read_state("push.json"),
+        llm,
+        error: None,
+    };
+
+    if let Err(err) = populate_git_status(repo, &mut status) {
+        status.error = Some(err.detail());
+    }
+    status
+}
+
+fn populate_git_status(repo: &Repo, status: &mut Status) -> Result<(), GuardError> {
+    let tracking = repo.tracking()?;
+    status.branch = Some(tracking.branch.clone());
+    status.upstream = Some(tracking.upstream.clone());
+    status.local = repo.rev(&format!("refs/heads/{}", tracking.branch));
+    status.remote = repo.rev(&tracking.upstream);
+
+    let (Some(local), Some(remote)) = (status.local.clone(), status.remote.clone()) else {
+        status.error = Some(format!("{} has not been fetched", tracking.upstream));
+        return Ok(());
+    };
+
+    status.reviewed = repo
+        .rev(&tracking.reviewed_ref())
+        .or_else(|| baseline(repo, &tracking));
+    status.rewritten = status
+        .reviewed
+        .as_deref()
+        .is_none_or(|rev| !repo.is_ancestor(rev, &remote));
+    status.behind = repo.count(&[&format!("{local}..{remote}")])?;
+    status.held = repo.count(&[&format!("{remote}..{local}")])?;
+    if status.held == 0 && status.push.error.is_some() {
+        status.push.error = None;
+    }
+    status.dirty = !repo.is_clean()?;
+
+    let mut excluded = vec![format!("^{local}")];
+    if let Some(rev) = &status.reviewed {
+        excluded.push(format!("^{rev}"));
+    }
+    status.incoming = incoming_commits(repo, &remote, &excluded)?;
+    if status.reviewed.is_some() && !status.incoming.is_empty() && !status.rewritten {
+        add_net_range_flags(repo, status)?;
+    }
+    status.tags = pending_tags(repo, status)?;
+    Ok(())
+}
+
+/// Also classifies the net diff `reviewed..remote` so a revert-merge cannot hide changes.
+fn add_net_range_flags(repo: &Repo, status: &mut Status) -> Result<(), GuardError> {
+    let (Some(reviewed), Some(remote)) = (status.reviewed.as_deref(), status.remote.as_deref())
+    else {
+        return Ok(());
+    };
+    let existing: HashSet<(String, String)> = status
+        .incoming
+        .iter()
+        .flat_map(|c| c.flags.iter().map(|f| (f.path.clone(), f.reason.clone())))
+        .collect();
+    let rule_set = repo.settings.rules();
+    let net_flags = classify_diff(repo, &rule_set, &[reviewed, remote])?;
+    let missing: Vec<Flag> = net_flags
+        .into_iter()
+        .filter(|flag| !existing.contains(&(flag.path.clone(), flag.reason.clone())))
+        .map(|flag| Flag {
+            path: flag.path,
+            reason: format!("{} (net range)", flag.reason),
+        })
+        .collect();
+    if !missing.is_empty()
+        && let Some(last) = status.incoming.last_mut()
+    {
+        last.flags.extend(missing);
+    }
+    Ok(())
+}
+
+/// The commit to treat as reviewed before anything was: the predecessor tool's record, else
+/// a prior shared ref on a main checkout, else what the local branch shares with the upstream.
+#[must_use]
+pub fn baseline(repo: &Repo, tracking: &Tracking) -> Option<String> {
+    if !is_linked_worktree(Path::new(&repo.path)) {
+        let migrated = repo
+            .rev(LEGACY_REVIEWED_REF)
+            .or_else(|| repo.rev(&tracking.shared_reviewed_ref()));
+        if migrated.is_some() {
+            return migrated;
+        }
+    }
+    repo.merge_base(
+        &format!("refs/heads/{}", tracking.branch),
+        &tracking.upstream,
+    )
+}
+
+fn incoming_commits(
+    repo: &Repo,
+    tip: &str,
+    excluded: &[String],
+) -> Result<Vec<Commit>, GuardError> {
+    let mut args = vec![
+        "rev-list",
+        "--reverse",
+        "--format=%H%x00%s%x00%an <%ae>",
+        "--no-commit-header",
+        tip,
+    ];
+    for ex in excluded {
+        args.push(ex);
+    }
+    let output = repo.run_checked(&args)?.stdout;
+    let mut commits = Vec::new();
+    for line in output.split('\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.splitn(3, '\0');
+        let sha = parts.next().unwrap_or("").to_owned();
+        let subject = parts.next().unwrap_or("").to_owned();
+        let author = parts.next().unwrap_or("").to_owned();
+        commits.push(Commit {
+            sha,
+            subject,
+            author,
+            flags: Vec::new(),
+        });
+    }
+    let shas: Vec<String> = commits.iter().map(|c| c.sha.clone()).collect();
+    let flags_map = classified(repo, &shas)?;
+    for commit in &mut commits {
+        if let Some(flags) = flags_map.get(&commit.sha) {
+            commit.flags.clone_from(flags);
+        }
+    }
+    Ok(commits)
+}
+
+/// `{sha: [Flag]}`, cached in the git directory per rule set, since commits never change.
+fn classified(repo: &Repo, shas: &[String]) -> Result<HashMap<String, Vec<Flag>>, GuardError> {
+    let rule_set = repo.settings.rules();
+    let fingerprint = rules::classifier_fingerprint(&rule_set);
+    let cache: FlagsCache = repo.read_state("flags.json");
+    let cache_valid = cache.rules == fingerprint;
+    let mut known: BTreeMap<String, Vec<Flag>> = if cache_valid {
+        cache.commits.clone()
+    } else {
+        BTreeMap::new()
+    };
+
+    let mut result = HashMap::with_capacity(shas.len());
+    for sha in shas {
+        if !known.contains_key(sha) {
+            let flags = classify(repo, sha, &rule_set)?;
+            known.insert(sha.clone(), flags);
+        }
+        result.insert(sha.clone(), known.get(sha).cloned().unwrap_or_default());
+    }
+
+    let wanted_keys: HashSet<&String> = shas.iter().collect();
+    let cached_keys: HashSet<&String> = cache.commits.keys().collect();
+    if !shas.is_empty() && (!cache_valid || wanted_keys != cached_keys) {
+        let mut next_commits = BTreeMap::new();
+        for sha in shas {
+            if let Some(flags) = known.get(sha) {
+                next_commits.insert(sha.clone(), flags.clone());
+            }
+        }
+        let _ = repo.write_state(
+            "flags.json",
+            &FlagsCache {
+                rules: fingerprint,
+                commits: next_commits,
+            },
+        );
+    }
+    Ok(result)
+}
+
+/// Flags for a `git diff-tree` invocation: matching paths, modes and binary files, deduped.
+pub fn classify_diff(
+    repo: &Repo,
+    rule_set: &[Rule],
+    diff_tree_args: &[&str],
+) -> Result<Vec<Flag>, GuardError> {
+    let mut raw_args = vec!["diff-tree", "-r", "-z", "--no-commit-id", "--no-renames"];
+    raw_args.extend_from_slice(diff_tree_args);
+    raw_args.push("--raw");
+    let raw_out = repo.run_checked(&raw_args)?.stdout;
+    let raw_parts: Vec<&str> = raw_out.split('\0').collect();
+
+    let mut flags = Vec::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut statuses: HashMap<String, String> = HashMap::new();
+
+    for pair in raw_parts.chunks_exact(2) {
+        let header = pair[0];
+        let path = pair[1];
+        if header.is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = header.trim_start_matches(':').split(' ').collect();
+        if fields.len() < 5 {
+            continue;
+        }
+        let (old_mode, new_mode, status) = (fields[0], fields[1], fields[4]);
+        statuses.insert(path.to_owned(), status.to_owned());
+
+        for reason in rules::path_reasons(path, rule_set) {
+            if seen.insert((path.to_owned(), reason.clone())) {
+                flags.push(Flag {
+                    path: path.to_owned(),
+                    reason,
+                });
+            }
+        }
+        for reason in rules::mode_reasons(old_mode, new_mode, status) {
+            let reason_str = reason.to_owned();
+            if seen.insert((path.to_owned(), reason_str.clone())) {
+                flags.push(Flag {
+                    path: path.to_owned(),
+                    reason: reason_str,
+                });
+            }
+        }
+    }
+
+    let mut numstat_args = vec!["diff-tree", "-r", "-z", "--no-commit-id", "--no-renames"];
+    numstat_args.extend_from_slice(diff_tree_args);
+    numstat_args.push("--numstat");
+    let numstat_out = repo.run_checked(&numstat_args)?.stdout;
+    for entry in numstat_out.split('\0') {
+        let Some((added, rest)) = entry.split_once('\t') else {
+            continue;
+        };
+        let Some((_, path)) = rest.split_once('\t') else {
+            continue;
+        };
+        if added == "-"
+            && statuses.get(path).map(String::as_str) != Some("D")
+            && seen.insert((path.to_owned(), rules::BINARY.to_owned()))
+        {
+            flags.push(Flag {
+                path: path.to_owned(),
+                reason: rules::BINARY.to_owned(),
+            });
+        }
+    }
+    Ok(flags)
+}
+
+/// Classifies one commit (merges compared with their first parent).
+fn classify(repo: &Repo, sha: &str, rule_set: &[Rule]) -> Result<Vec<Flag>, GuardError> {
+    classify_diff(
+        repo,
+        rule_set,
+        &["--root", "--diff-merges=first-parent", sha],
+    )
+}
+
+/// Tags that are new since the last accepted snapshot and point at unreviewed commits.
+fn pending_tags(repo: &Repo, status: &Status) -> Result<Vec<Tag>, GuardError> {
+    let tags_path = repo.state_path("tags.json")?;
+    if !tags_path.exists() {
+        return Ok(Vec::new());
+    }
+    let snapshot: TagsSnapshot = repo.read_state("tags.json");
+    let Some(remote) = status.remote.as_deref() else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for (name, commit) in repo.tags()? {
+        if snapshot.tags.get(&name).map(String::as_str) == Some(commit.as_str()) {
+            continue;
+        }
+        if status
+            .reviewed
+            .as_deref()
+            .is_some_and(|rev| repo.is_ancestor(&commit, rev))
+        {
+            continue;
+        }
+        let on_upstream = repo.is_ancestor(&commit, remote);
+        out.push(Tag {
+            name,
+            commit,
+            on_upstream,
+        });
+    }
+    Ok(out)
+}
+
+/// Records the current tags as known: all of them after a person's review, otherwise those
+/// already accepted or pointing into reviewed history.
+pub fn accept_tags(repo: &Repo, everything: bool) -> Result<(), GuardError> {
+    let snapshot: TagsSnapshot = repo.read_state("tags.json");
+    let tracking = repo.tracking()?;
+    let reviewed = repo.rev(&tracking.reviewed_ref());
+    let mut kept = BTreeMap::new();
+    for (name, commit) in repo.tags()? {
+        let already = snapshot.tags.get(&name).map(String::as_str) == Some(commit.as_str());
+        let in_reviewed = reviewed
+            .as_deref()
+            .is_some_and(|rev| repo.is_ancestor(&commit, rev));
+        if everything || already || in_reviewed {
+            kept.insert(name, commit);
+        }
+    }
+    repo.write_state("tags.json", &TagsSnapshot { tags: kept })?;
+    Ok(())
+}
