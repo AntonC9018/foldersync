@@ -9,7 +9,7 @@ use std::thread;
 use clap::{Parser, Subcommand};
 
 use crate::config::{discover, expand_tilde, load_config, select};
-use crate::diff_view::{BOLD, RED, ask, describe, paint};
+use crate::diff_view::{BOLD, RED, ask, describe, paint, safe};
 use crate::error::GuardError;
 use crate::ops::{
     apply, fetch, hardening_enabled, llm_prompt, llm_review, push_many, report_result, review,
@@ -28,7 +28,7 @@ type FetchOutcome = (usize, Result<Option<String>, GuardError>, Vec<String>);
 )]
 pub struct Cli {
     /// JSON configuration written by modules/home/fetch-guard.nix
-    #[arg(long, global = true)]
+    #[arg(long, global = true, overrides_with = "config")]
     pub config: Option<PathBuf>,
 
     #[command(subcommand)]
@@ -179,15 +179,18 @@ pub fn run() -> ExitCode {
     let code = match dispatch(cli) {
         Ok(c) => c,
         Err(GuardError::Refused(msg)) => {
-            eprintln!("{}", paint(&format!("Refused: {msg}"), &[RED, BOLD]));
+            eprintln!(
+                "{}",
+                paint(&format!("Refused: {}", safe(&msg, false)), &[RED, BOLD])
+            );
             1
         }
         Err(GuardError::T3(msg)) if is_t3_review => {
-            eprintln!("t3 review failed: {msg}");
+            eprintln!("t3 review failed: {}", safe(&msg, false));
             1
         }
         Err(err) => {
-            eprintln!("{}", paint(&err.to_string(), &[RED, BOLD]));
+            eprintln!("{}", paint(&safe(&err.to_string(), false), &[RED, BOLD]));
             1
         }
     };

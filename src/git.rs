@@ -3,20 +3,22 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io::Read;
+use std::io::{self, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
-use std::sync::mpsc;
-use std::thread;
 use std::time::{Duration, Instant};
 
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use rustix::process::{Pid, Signal, kill_process_group};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tempfile::NamedTempFile;
+
+const MAX_CAPTURE_BYTES: usize = 64 * 1024 * 1024;
 
 use crate::config::{RepoSettings, expand_path, expand_tilde};
 use crate::error::GuardError;
@@ -57,12 +59,39 @@ impl CmdOutput {
     }
 }
 
+fn set_nonblocking<Fd: std::os::fd::AsFd>(fd: &Fd) {
+    if let Ok(flags) = fcntl_getfl(fd) {
+        let _ = fcntl_setfl(fd, flags | OFlags::NONBLOCK);
+    }
+}
+
+/// Drains available bytes from a non-blocking pipe into `dest` (capping retained bytes at
+/// `MAX_CAPTURE_BYTES` while still discarding overflow to prevent pipe deadlocks).
+/// Returns `true` when EOF or a fatal read error is reached.
+fn drain_nonblocking<R: Read>(pipe: &mut R, dest: &mut Vec<u8>) -> bool {
+    let mut chunk = [0u8; 8192];
+    loop {
+        match pipe.read(&mut chunk) {
+            Ok(0) => return true,
+            Ok(n) => {
+                if dest.len() < MAX_CAPTURE_BYTES {
+                    let keep = (MAX_CAPTURE_BYTES - dest.len()).min(n);
+                    dest.extend_from_slice(&chunk[..keep]);
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => return false,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return true,
+        }
+    }
+}
+
 /// Runs a command with captured stdout/stderr and an optional wall-clock timeout.
 ///
 /// Spawns the child in its own process group (`process_group(0)`) so a timeout kills the entire
-/// process tree (including ssh / git credential helpers / remote helpers), and bounds pipe-reader
-/// waits after child exit so a daemonizing grandchild keeping stdout/stderr open cannot hang the
-/// caller indefinitely.
+/// process tree (including ssh / git credential helpers / remote helpers), and drains stdout/stderr
+/// synchronously via non-blocking `poll` with bounded memory and a bounded post-exit drain window
+/// so zero helper threads or FDs can ever leak when a grandchild keeps stdio open.
 pub fn run_command_captured(
     cmd: &mut Command,
     timeout: Option<Duration>,
@@ -73,29 +102,41 @@ pub fn run_command_captured(
         .process_group(0);
     let mut child = cmd.spawn()?;
     let child_pid = child.id();
-    let mut stdout_pipe = child.stdout.take().expect("stdout piped");
-    let mut stderr_pipe = child.stderr.take().expect("stderr piped");
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    if let Some(p) = &stdout_pipe {
+        set_nonblocking(p);
+    }
+    if let Some(p) = &stderr_pipe {
+        set_nonblocking(p);
+    }
 
-    let (out_tx, out_rx) = mpsc::channel();
-    thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout_pipe.read_to_end(&mut buf);
-        let _ = out_tx.send(buf);
-    });
-    let (err_tx, err_rx) = mpsc::channel();
-    thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stderr_pipe.read_to_end(&mut buf);
-        let _ = err_tx.send(buf);
-    });
+    let mut stdout_bytes = Vec::new();
+    let mut stderr_bytes = Vec::new();
+    let deadline = timeout.map(|limit| Instant::now() + limit);
+    let mut status = None;
+    let mut timed_out = false;
+    let mut drain_deadline: Option<Instant> = None;
 
-    let (status, timed_out) = if let Some(limit) = timeout {
-        let deadline = Instant::now() + limit;
-        loop {
+    loop {
+        if let Some(p) = stdout_pipe.as_mut()
+            && drain_nonblocking(p, &mut stdout_bytes)
+        {
+            stdout_pipe = None;
+        }
+        if let Some(p) = stderr_pipe.as_mut()
+            && drain_nonblocking(p, &mut stderr_bytes)
+        {
+            stderr_pipe = None;
+        }
+
+        if status.is_none() && !timed_out {
             if let Some(st) = child.try_wait()? {
-                break (Some(st), false);
-            }
-            if Instant::now() >= deadline {
+                status = Some(st);
+                drain_deadline = Some(Instant::now() + Duration::from_millis(200));
+            } else if let Some(dl) = deadline
+                && Instant::now() >= dl
+            {
                 if let Ok(raw) = i32::try_from(child_pid)
                     && let Some(pgid) = Pid::from_raw(raw)
                 {
@@ -103,23 +144,40 @@ pub fn run_command_captured(
                 }
                 let _ = child.kill();
                 let _ = child.wait();
-                break (None, true);
+                timed_out = true;
+                drain_deadline = Some(Instant::now() + Duration::from_millis(200));
             }
-            thread::sleep(Duration::from_millis(25));
         }
-    } else {
-        (Some(child.wait()?), false)
-    };
 
-    // Bound pipe collection after exit/kill so an orphaned grandchild keeping stdio open cannot
-    // stall the caller forever.
-    let drain_wait = if timed_out {
-        Duration::from_millis(250)
-    } else {
-        Duration::from_secs(2)
-    };
-    let stdout_bytes = out_rx.recv_timeout(drain_wait).unwrap_or_default();
-    let stderr_bytes = err_rx.recv_timeout(drain_wait).unwrap_or_default();
+        if (status.is_some() || timed_out) && (stdout_pipe.is_none() && stderr_pipe.is_none()) {
+            break;
+        }
+        if let Some(dd) = drain_deadline
+            && Instant::now() >= dd
+        {
+            break;
+        }
+
+        let mut poll_fds = Vec::with_capacity(2);
+        if let Some(p) = &stdout_pipe {
+            poll_fds.push(PollFd::new(p, PollFlags::IN));
+        }
+        if let Some(p) = &stderr_pipe {
+            poll_fds.push(PollFd::new(p, PollFlags::IN));
+        }
+        let slice = Timespec {
+            tv_sec: 0,
+            tv_nsec: 25_000_000,
+        };
+        if poll_fds.is_empty() {
+            std::thread::sleep(Duration::from_millis(25));
+        } else {
+            let _ = poll(&mut poll_fds, Some(&slice));
+        }
+    }
+
+    drop(stdout_pipe);
+    drop(stderr_pipe);
 
     Ok(CmdOutput {
         code: status.and_then(|s| s.code()),
@@ -384,17 +442,27 @@ impl Repo {
         Ok(())
     }
 
-    /// Returns the canonical `git-common-dir` shared by all worktrees of this repository.
+    /// Returns the canonical `git-common-dir` shared by all worktrees of this repository, or an
+    /// error if git cannot resolve it (never falling back to the working tree).
+    pub fn common_dir_checked(&self) -> Result<PathBuf, GuardError> {
+        let raw = self.git(&["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+        if raw.is_empty() {
+            return Err(GuardError::refused("could not determine git common dir"));
+        }
+        Ok(expand_path(&raw))
+    }
+
+    /// Best-effort canonical `git-common-dir` for grouping worktrees in parallel batches.
     #[must_use]
     pub fn common_dir(&self) -> PathBuf {
-        self.git(&["rev-parse", "--path-format=absolute", "--git-common-dir"])
-            .map_or_else(|_| self.path.clone(), |s| expand_path(&s))
+        self.common_dir_checked()
+            .unwrap_or_else(|_| self.path.clone())
     }
 
     /// Serializes operations across sibling worktrees sharing the same `git-common-dir`.
     /// Always acquire this BEFORE `self.lock()` to maintain a strict lock order.
     pub fn common_lock(&self) -> Result<RepoLock, GuardError> {
-        let dir = self.common_dir().join(STATE_DIR);
+        let dir = self.common_dir_checked()?.join(STATE_DIR);
         fs::create_dir_all(&dir)?;
         let file = OpenOptions::new()
             .create(true)
@@ -511,11 +579,12 @@ pub fn noninteractive_git_env() -> Vec<(&'static str, String)> {
     ]
 }
 
-/// Atomically writes `content` to `path` with mode `0600`.
+/// Atomically writes `content` to `path` with mode `0600` (FD-based permissions before persist).
 pub fn write_private_file(path: &Path, content: &str) -> Result<(), GuardError> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let mut temp = NamedTempFile::new_in(dir)?;
-    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o600))?;
+    temp.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o600))?;
     std::io::Write::write_all(&mut temp, content.as_bytes())?;
     temp.persist(path).map_err(|e| GuardError::Io(e.error))?;
     Ok(())

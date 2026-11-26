@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 use std::sync::LazyLock;
 
 use regex::Regex;
-use rustix::process::{geteuid, getuid};
+use rustix::process::geteuid;
 
 use crate::error::GuardError;
 use crate::git::{Repo, write_private_file};
@@ -311,7 +311,11 @@ pub fn ensure_private_dir(path: &Path) -> Result<(), GuardError> {
     if (meta.mode() & 0o077) != 0 {
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
         let recheck = fs::symlink_metadata(path)?;
-        if recheck.file_type().is_symlink() || !recheck.is_dir() || (recheck.mode() & 0o077) != 0 {
+        if recheck.file_type().is_symlink()
+            || !recheck.is_dir()
+            || recheck.uid() != euid
+            || (recheck.mode() & 0o077) != 0
+        {
             return Err(GuardError::refused(format!(
                 "refusing review directory with unsafe permissions: {}",
                 path.display()
@@ -325,7 +329,7 @@ pub fn review_dir() -> Result<PathBuf, GuardError> {
     let path = if let Some(base) = env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
         PathBuf::from(base).join("fetch-guard")
     } else {
-        env::temp_dir().join(format!("fetch-guard-{}", getuid().as_raw()))
+        env::temp_dir().join(format!("fetch-guard-{}", geteuid().as_raw()))
     };
     ensure_private_dir(&path)?;
     Ok(path)

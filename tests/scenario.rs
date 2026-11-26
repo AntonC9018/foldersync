@@ -1744,3 +1744,107 @@ fn lenient_llm_state_preserves_pid_and_thread_on_bad_field() {
         None,
     );
 }
+
+#[test]
+fn repeated_config_flag_uses_last_value() {
+    let e = Env::new();
+    let alt_config = e.dir.path().join("alt-config.json");
+    fs::write(
+        &alt_config,
+        json!({
+            "repos": {
+                e.project.laptop.to_str().unwrap(): {}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut cmd = Command::new(cli_bin());
+    cmd.args([
+        "--config",
+        e.config.to_str().unwrap(),
+        "--config",
+        alt_config.to_str().unwrap(),
+        "repos",
+    ]);
+    apply_git_env(&mut cmd);
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "repeated --config failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .map(ToOwned::to_owned)
+        .collect();
+    assert_eq!(lines, vec![e.project.laptop.to_str().unwrap().to_owned()]);
+}
+
+#[test]
+fn reviewer_spawn_failure_marks_llm_state_done_invalid() {
+    let e = Env::new();
+    e.flagged_push();
+    let mut cfg: Value = serde_json::from_str(&fs::read_to_string(&e.config).unwrap()).unwrap();
+    cfg["reviewer"]["command"] = json!(["/nonexistent/fetch-guard-missing-reviewer"]);
+    fs::write(&e.config, cfg.to_string()).unwrap();
+
+    e.cli_full(
+        &["review-llm", e.project.laptop.to_str().unwrap()],
+        1,
+        &[],
+        None,
+    );
+    let status = e.status(&e.project);
+    assert_eq!(status.status.llm.state.as_deref(), Some("done"));
+    assert_eq!(status.status.llm.verdict.as_deref(), Some("invalid"));
+    assert!(
+        status
+            .status
+            .llm
+            .note
+            .as_deref()
+            .is_some_and(|n| !n.is_empty())
+    );
+}
+
+#[test]
+fn linked_worktree_fetch_does_not_delete_legacy_ref_before_main_migrates() {
+    let e = Env::new();
+    let base = e.nix.head();
+    git(
+        &e.nix.laptop,
+        &["update-ref", "refs/nix-config-updates/reviewed", &base],
+    );
+    let wt = e.dir.path().join("nix-wt");
+    git(&e.nix.server, &["checkout", "-q", "-b", "side-wt"]);
+    commit_str(&e.nix.server, "README", "side\n", None);
+    git(&e.nix.server, &["push", "-q", "origin", "side-wt"]);
+    git(&e.nix.server, &["checkout", "-q", "master"]);
+    git(&e.nix.laptop, &["fetch", "-q", "origin"]);
+    git(
+        &e.nix.laptop,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "side-wt",
+            wt.to_str().unwrap(),
+            "origin/side-wt",
+        ],
+    );
+    let mut cfg: Value = serde_json::from_str(&fs::read_to_string(&e.config).unwrap()).unwrap();
+    cfg["repos"][wt.to_str().unwrap()] = json!({});
+    fs::write(&e.config, cfg.to_string()).unwrap();
+
+    // Fetch ONLY the linked worktree; LEGACY_REVIEWED_REF must still survive for the main checkout.
+    e.cli(&["fetch", wt.to_str().unwrap()]);
+    assert_eq!(
+        git(
+            &e.nix.laptop,
+            &["rev-parse", "refs/nix-config-updates/reviewed"]
+        ),
+        base
+    );
+}

@@ -107,6 +107,7 @@ pub struct McpSession {
 
 const MAX_MCP_BODY_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_READ_PAGES: usize = 500;
+const MAX_PROJECT_PAGES: usize = 200;
 const MAX_ARCHIVE_PAGES: usize = 200;
 
 /// Extracts JSON-RPC payloads from an SSE body (joining multi-line `data:` blocks per event)
@@ -187,6 +188,12 @@ impl McpSession {
         let mut response = req
             .send(&body_bytes[..])
             .map_err(|e| GuardError::t3(format!("MCP HTTP error: {e}")))?;
+        if !response.status().is_success() {
+            return Err(GuardError::t3(format!(
+                "MCP HTTP status {}",
+                response.status()
+            )));
+        }
 
         if let Some(sid) = response
             .headers()
@@ -243,7 +250,7 @@ impl McpSession {
         let Some(reply) = reply else {
             return Err(GuardError::t3(format!("MCP {method} failed: no reply")));
         };
-        if let Some(err) = reply.get("error") {
+        if let Some(err) = reply.get("error").filter(|v| !v.is_null()) {
             return Err(GuardError::t3(format!("MCP {method} failed: {err}")));
         }
         let result = reply.get("result").cloned().unwrap_or(Value::Null);
@@ -288,7 +295,7 @@ impl McpClient for McpSession {
         {
             return Err(GuardError::t3(format!("{tool} failed: {text}")));
         }
-        if let Some(structured) = result.get("structuredContent") {
+        if let Some(structured) = result.get("structuredContent").filter(|v| !v.is_null()) {
             return Ok(structured.clone());
         }
         serde_json::from_str(text)
@@ -391,19 +398,41 @@ pub fn server_origin(t3_home: &str) -> Result<String, GuardError> {
         Some(Host::Ipv6(ip)) => ip.is_loopback(),
         None => false,
     };
-    if !scheme_ok || !host_ok {
+    let clean_origin = url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && matches!(url.path(), "" | "/");
+    if !scheme_ok || !host_ok || !clean_origin {
         return Err(GuardError::t3(format!(
             "refusing non-loopback T3 server origin {origin:?}"
         )));
     }
-    Ok(origin.to_owned())
+    Ok(origin.trim_end_matches('/').to_owned())
 }
 
 /// Returns the T3 project ID whose workspace root matches `workspace`, if any.
-pub fn project_for(mcp: &mut dyn McpClient, workspace: &str) -> Result<Option<String>, GuardError> {
+pub fn project_for(
+    mcp: &mut dyn McpClient,
+    workspace: &str,
+    deadline: Instant,
+    stop_flag: &AtomicBool,
+) -> Result<Option<String>, GuardError> {
     let wanted = expand_path(workspace);
     let mut cursor: Option<Value> = Some(json!(0));
+    let mut seen_cursors: HashSet<String> = HashSet::new();
+    let mut pages = 0usize;
     while let Some(c) = cursor {
+        if stop_flag.load(Ordering::Relaxed)
+            || Instant::now() >= deadline
+            || pages >= MAX_PROJECT_PAGES
+        {
+            break;
+        }
+        if !seen_cursors.insert(c.to_string()) {
+            break;
+        }
+        pages += 1;
         let page = mcp.call("t3_project_list", json!({"cursor": c, "limit": 100}))?;
         if let Some(projects) = page.get("projects").and_then(Value::as_array) {
             for project in projects {
@@ -730,7 +759,15 @@ pub fn run_once(
             guard.disarm();
             match final_reply(guard.mcp, &thread, run.as_deref(), deadline, stop_flag) {
                 Ok(reply) => return (status, reply),
-                Err(problem) => return (format!("wait failed: {problem}"), None),
+                Err(problem) => {
+                    if stop_flag.load(Ordering::Relaxed) {
+                        return ("interrupted".to_owned(), None);
+                    }
+                    if Instant::now() >= deadline {
+                        return ("timed-out".to_owned(), None);
+                    }
+                    return (format!("wait failed: {problem}"), None);
+                }
             }
         }
         if Instant::now() >= deadline {
@@ -741,6 +778,7 @@ pub fn run_once(
 }
 
 /// The text of `run`'s assistant messages, in order; `None` without any.
+/// Fails closed with `Err` if a truncated assistant message cannot be read to completion.
 pub fn final_reply(
     mcp: &mut dyn McpClient,
     thread: &str,
@@ -786,24 +824,31 @@ pub fn final_reply(
             .and_then(Value::as_bool)
             .unwrap_or(false)
         {
-            if stop_flag.load(Ordering::Relaxed)
-                || Instant::now() >= deadline
-                || pages_read >= MAX_READ_PAGES
-            {
-                break;
+            if stop_flag.load(Ordering::Relaxed) {
+                return Err(GuardError::t3("interrupted while reading truncated reply"));
+            }
+            if Instant::now() >= deadline {
+                return Err(GuardError::t3("timed out while reading truncated reply"));
+            }
+            if pages_read >= MAX_READ_PAGES {
+                return Err(GuardError::t3(
+                    "truncated reply exceeded maximum page count",
+                ));
             }
             let Some(item_id) = item
                 .get("itemId")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned)
             else {
-                break;
+                return Err(GuardError::t3("truncated reply missing itemId"));
             };
             let Some(next_offset) = item.get("nextTextOffset").and_then(Value::as_u64) else {
-                break;
+                return Err(GuardError::t3("truncated reply missing nextTextOffset"));
             };
             if next_offset <= prev_offset {
-                break;
+                return Err(GuardError::t3(format!(
+                    "truncated reply nextTextOffset did not advance ({next_offset} <= {prev_offset})"
+                )));
             }
             prev_offset = next_offset;
             pages_read += 1;
@@ -826,7 +871,7 @@ pub fn final_reply(
                 })
                 .cloned()
             else {
-                break;
+                return Err(GuardError::t3("truncated reply page missing item"));
             };
             if let Some(chunk) = next_item.get("text").and_then(Value::as_str) {
                 text.push_str(chunk);
@@ -848,6 +893,23 @@ pub fn run_review(
     prompt: &str,
     stop_flag: &AtomicBool,
 ) -> Result<(), GuardError> {
+    let timeout_secs = args.timeout_minutes.saturating_mul(60);
+    let ttl_minutes = args.timeout_minutes.saturating_add(5);
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let client = ClientSession::issue(&args.t3, ttl_minutes)?;
+    let endpoint = format!("{}/mcp", server_origin(&args.t3_home)?);
+    let mut mcp = McpSession::connect(endpoint, client.token.clone())?;
+    run_review_with_mcp(&mut mcp, args, prompt, deadline, stop_flag)
+}
+
+/// Core route-walking review loop against any `McpClient` (extracted for unit testing).
+pub fn run_review_with_mcp(
+    mcp: &mut dyn McpClient,
+    args: &T3ReviewArgs,
+    prompt: &str,
+    deadline: Instant,
+    stop_flag: &AtomicBool,
+) -> Result<(), GuardError> {
     let route = args
         .route
         .as_deref()
@@ -856,10 +918,6 @@ pub fn run_review(
         .workspace
         .as_deref()
         .ok_or_else(|| GuardError::t3("--workspace is required"))?;
-    let deadline = Instant::now() + Duration::from_secs(args.timeout_minutes * 60);
-    let client = ClientSession::issue(&args.t3, args.timeout_minutes + 5)?;
-    let endpoint = format!("{}/mcp", server_origin(&args.t3_home)?);
-    let mut mcp = McpSession::connect(endpoint, client.token.clone())?;
 
     let caps = mcp.call("orchestrator_capabilities", json!({}))?;
     let (mut candidates, skipped) = plan_route(&caps, route, &args.privacy, args.entry.as_deref())?;
@@ -878,7 +936,7 @@ pub fn run_review(
         }));
     }
 
-    let project = project_for(&mut mcp, workspace)?;
+    let project = project_for(mcp, workspace, deadline, stop_flag)?;
     let mut failures: Vec<String> = skipped
         .iter()
         .map(|(e, r)| format!("{}: {r}", e.describe()))
@@ -890,7 +948,7 @@ pub fn run_review(
             return Ok(());
         }
         let (status, reply) = run_once(
-            &mut mcp,
+            mcp,
             args,
             project.as_deref(),
             prompt,
@@ -898,10 +956,13 @@ pub fn run_review(
             deadline,
             stop_flag,
         );
+        // Stop falling back on completion with reply, timeout, user interrupt/cancel, or an
+        // approval-wait ("waiting" / "asked for approval") so an untrusted prompt that triggered
+        // a gated tool request never retries on another model.
         let stop_trying = (status == "completed" && reply.is_some())
             || matches!(
                 status.as_str(),
-                "timed-out" | "interrupted" | "cancelled" | "asked for approval"
+                "timed-out" | "interrupted" | "cancelled" | "waiting" | "asked for approval"
             )
             || Instant::now() >= deadline;
         if stop_trying {
@@ -1157,7 +1218,7 @@ mod tests {
     }
 
     #[test]
-    fn final_reply_breaks_on_non_advancing_offset() {
+    fn final_reply_fails_closed_on_non_advancing_offset() {
         let mut mcp = FakeMcp {
             calls: Vec::new(),
             handler: Box::new(|tool, args| {
@@ -1190,16 +1251,213 @@ mod tests {
             }),
         };
         let stop = AtomicBool::new(false);
-        let reply = final_reply(
+        let err = final_reply(
             &mut mcp,
             "t-1",
             Some("r-1"),
             Instant::now() + Duration::from_secs(30),
             &stop,
         )
-        .unwrap();
-        assert_eq!(reply.as_deref(), Some("part1part2"));
+        .unwrap_err();
+        assert!(err.to_string().contains("did not advance"), "{err}");
         assert_eq!(mcp.calls.len(), 2);
+    }
+
+    #[test]
+    fn run_review_stops_on_waiting_without_fallback_to_next_model() {
+        let mut mcp = FakeMcp {
+            calls: Vec::new(),
+            handler: Box::new(|tool, _| match tool {
+                "orchestrator_capabilities" => Ok(capabilities()),
+                "t3_project_list" => Ok(json!({"projects": [], "nextCursor": null})),
+                "t3_thread_launch" => Ok(json!({"threadId": "t-wait", "runId": "r-wait"})),
+                "t3_thread_wait" => Ok(json!({"timedOut": false, "status": "waiting"})),
+                _ => Ok(json!({})),
+            }),
+        };
+        let stop = AtomicBool::new(false);
+        run_review_with_mcp(
+            &mut mcp,
+            &dummy_args(),
+            "prompt",
+            Instant::now() + Duration::from_secs(60),
+            &stop,
+        )
+        .unwrap();
+        let launches: Vec<&Value> = mcp
+            .calls
+            .iter()
+            .filter(|(t, _)| t == "t3_thread_launch")
+            .map(|(_, a)| a)
+            .collect();
+        // Must have launched ONLY the first candidate (codex/luna), NOT fallen back to claudeAgent/haiku.
+        assert_eq!(launches.len(), 1);
+        assert_eq!(launches[0]["modelSelection"]["instanceId"], "codex");
+    }
+
+    #[test]
+    fn run_review_falls_back_on_launch_error_to_next_model() {
+        let mut launch_attempt = 0usize;
+        let mut mcp = FakeMcp {
+            calls: Vec::new(),
+            handler: Box::new(move |tool, _| match tool {
+                "orchestrator_capabilities" => Ok(capabilities()),
+                "t3_project_list" => Ok(json!({"projects": [], "nextCursor": null})),
+                "t3_thread_launch" => {
+                    launch_attempt += 1;
+                    if launch_attempt == 1 {
+                        Err(GuardError::t3("provider busy"))
+                    } else {
+                        Ok(json!({"threadId": "t-ok", "runId": "r-ok"}))
+                    }
+                }
+                "t3_thread_wait" => Ok(json!({"timedOut": false, "status": "completed"})),
+                "t3_thread_read" => Ok(json!({
+                    "items": [{"position": 1, "type": "assistant_message", "runId": "r-ok", "text": "ok"}]
+                })),
+                _ => Ok(json!({})),
+            }),
+        };
+        let stop = AtomicBool::new(false);
+        run_review_with_mcp(
+            &mut mcp,
+            &dummy_args(),
+            "prompt",
+            Instant::now() + Duration::from_secs(60),
+            &stop,
+        )
+        .unwrap();
+        let launches: Vec<&Value> = mcp
+            .calls
+            .iter()
+            .filter(|(t, _)| t == "t3_thread_launch")
+            .map(|(_, a)| a)
+            .collect();
+        assert_eq!(launches.len(), 2);
+        assert_eq!(launches[0]["modelSelection"]["instanceId"], "codex");
+        assert_eq!(launches[1]["modelSelection"]["instanceId"], "claudeAgent");
+    }
+
+    #[test]
+    fn mcp_session_rejects_redirects_and_handles_202_ping_and_null_structured_content() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+
+        fn read_http_req(stream: &mut std::net::TcpStream) -> (String, String) {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut req_line = String::new();
+            reader.read_line(&mut req_line).unwrap();
+            let mut content_len = 0usize;
+            loop {
+                let mut hdr = String::new();
+                reader.read_line(&mut hdr).unwrap();
+                if hdr == "\r\n" || hdr.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = hdr.split_once(':')
+                    && k.eq_ignore_ascii_case("content-length")
+                {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            if content_len > 0 {
+                reader.read_exact(&mut body).unwrap();
+            }
+            (req_line, String::from_utf8_lossy(&body).into_owned())
+        }
+
+        // 1) Redirect response must be rejected cleanly.
+        let redir_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let redir_addr = redir_listener.local_addr().unwrap();
+        let redir_srv = thread::spawn(move || {
+            let (mut s, _) = redir_listener.accept().unwrap();
+            let _ = read_http_req(&mut s);
+            let _ = s.write_all(
+                b"HTTP/1.1 302 Found\r\nLocation: http://evil.example/mcp\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        });
+        let err = McpSession::connect(format!("http://{redir_addr}/mcp"), "tok".to_owned())
+            .err()
+            .expect("302 redirect must fail");
+        assert!(err.to_string().contains("302"), "{err}");
+        redir_srv.join().unwrap();
+
+        // 2) Full MCP flow: initialize -> 202 notifications/initialized -> SSE ping + null structuredContent -> DELETE.
+        let mcp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mcp_addr = mcp_listener.local_addr().unwrap();
+        let mcp_srv = thread::spawn(move || {
+            let mut saw_ping_reply = false;
+            let mut saw_delete = false;
+            for _ in 0..5 {
+                let (mut s, _) = mcp_listener.accept().unwrap();
+                let (line, body) = read_http_req(&mut s);
+                if line.starts_with("DELETE ") {
+                    saw_delete = true;
+                    let _ = s.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    break;
+                }
+                let msg: Value = serde_json::from_str(&body).unwrap();
+                match msg.get("method").and_then(Value::as_str) {
+                    Some("initialize") => {
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": msg["id"],
+                            "result": {"protocolVersion": PROTOCOL_VERSION}
+                        })
+                        .to_string();
+                        let http = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nmcp-session-id: s-1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                            resp.len()
+                        );
+                        let _ = s.write_all(http.as_bytes());
+                    }
+                    Some("notifications/initialized") => {
+                        let _ = s.write_all(
+                            b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                    Some("tools/call") => {
+                        let ping = json!({"jsonrpc": "2.0", "id": "srv-ping", "method": "ping"})
+                            .to_string();
+                        let reply = json!({
+                            "jsonrpc": "2.0",
+                            "id": msg["id"],
+                            "result": {
+                                "structuredContent": null,
+                                "content": [{"type": "text", "text": "{\"answer\":42}"}]
+                            }
+                        })
+                        .to_string();
+                        let sse = format!("data: {ping}\n\ndata: {reply}\n\n");
+                        let http = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                            sse.len()
+                        );
+                        let _ = s.write_all(http.as_bytes());
+                    }
+                    None if msg.get("id").and_then(Value::as_str) == Some("srv-ping") => {
+                        saw_ping_reply = true;
+                        let _ = s.write_all(
+                            b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            (saw_ping_reply, saw_delete)
+        });
+
+        let mut session =
+            McpSession::connect(format!("http://{mcp_addr}/mcp"), "tok".to_owned()).unwrap();
+        let val = session.call("test_tool", json!({})).unwrap();
+        assert_eq!(val["answer"], json!(42));
+        drop(session);
+        let (saw_ping_reply, saw_delete) = mcp_srv.join().unwrap();
+        assert!(saw_ping_reply, "expected pong reply to server ping");
+        assert!(saw_delete, "expected session DELETE on drop");
     }
 
     #[test]
@@ -1377,6 +1635,10 @@ mod tests {
             "http://192.168.1.5:3773",
             "https://evil.example",
             "file:///etc/passwd",
+            "http://user:pass@127.0.0.1:3773",
+            "http://127.0.0.1:3773/extra",
+            "http://127.0.0.1:3773/?q=1",
+            "http://127.0.0.1:3773/#frag",
         ] {
             fs::write(&runtime, json!({"origin": bad}).to_string()).unwrap();
             assert!(
@@ -1386,7 +1648,7 @@ mod tests {
         }
         fs::write(
             &runtime,
-            json!({"origin": "http://127.0.0.1:3773"}).to_string(),
+            json!({"origin": "http://127.0.0.1:3773/"}).to_string(),
         )
         .unwrap();
         assert_eq!(

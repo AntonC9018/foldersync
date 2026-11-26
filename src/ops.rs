@@ -2,25 +2,29 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::env;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use rustix::process::{Pid, Signal, kill_process_group};
 use serde_json::Value;
 
 use crate::config::ReviewerConfig;
 use crate::diff_view::{
     BOLD, RED, ask, build_review_files, page, paint, plural, refresh_open_review_files, safe,
-    short, show_review,
+    sanitize_text, short, show_review,
 };
 use crate::error::GuardError;
 use crate::git::{
-    LEGACY_REVIEWED_REF, NO_HOOKS, Repo, Tracking, noninteractive_git_env, run_command_captured,
+    LEGACY_REVIEWED_REF, NO_HOOKS, Repo, Tracking, is_linked_worktree, noninteractive_git_env,
+    run_command_captured,
 };
 use crate::prechecks::{self, PrecheckFinding};
 use crate::review_prompt::{self, PromptInput, VerdictDecision};
@@ -51,7 +55,10 @@ pub fn fetch(repo: &Repo, reviewer: Option<&ReviewerConfig>) -> Result<Option<St
         let _lock = repo.lock()?;
         let tracking = repo.tracking()?;
         ensure_baseline(repo, &tracking)?;
-        if repo.rev(&tracking.reviewed_ref()).is_some() && repo.rev(LEGACY_REVIEWED_REF).is_some() {
+        if !is_linked_worktree(&repo.path)
+            && repo.rev(&tracking.reviewed_ref()).is_some()
+            && repo.rev(LEGACY_REVIEWED_REF).is_some()
+        {
             let _ = repo.run_checked(&["update-ref", "-d", LEGACY_REVIEWED_REF]);
         }
         let first_fetch = !repo.state_path("tags.json")?.exists();
@@ -115,7 +122,10 @@ pub fn fetch(repo: &Repo, reviewer: Option<&ReviewerConfig>) -> Result<Option<St
         }
 
         ensure_baseline(repo, &tracking)?;
-        if repo.rev(&tracking.reviewed_ref()).is_some() && repo.rev(LEGACY_REVIEWED_REF).is_some() {
+        if !is_linked_worktree(&repo.path)
+            && repo.rev(&tracking.reviewed_ref()).is_some()
+            && repo.rev(LEGACY_REVIEWED_REF).is_some()
+        {
             let _ = repo.run_checked(&["update-ref", "-d", LEGACY_REVIEWED_REF]);
         }
         adopt_local_history(repo, &tracking)?;
@@ -234,6 +244,7 @@ pub fn apply(
     reviewer: Option<&ReviewerConfig>,
 ) -> Result<(), GuardError> {
     {
+        let _common_lock = repo.common_lock()?;
         let _lock = repo.lock()?;
         let tracking = repo.tracking()?;
         let status = read_status(repo);
@@ -361,6 +372,7 @@ pub fn trust(
     reviewer: Option<&ReviewerConfig>,
 ) -> Result<(), GuardError> {
     let sha = {
+        let _common_lock = repo.common_lock()?;
         let _lock = repo.lock()?;
         let tracking = repo.tracking()?;
         let Some(sha) = repo.rev(commit) else {
@@ -674,7 +686,11 @@ pub fn settle_if_pulled(repo: &Repo, reviewer: Option<&ReviewerConfig>) {
             eprintln!(
                 "{}",
                 paint(
-                    &format!("{}: could not settle review thread: {msg}", repo.name),
+                    &format!(
+                        "{}: could not settle review thread: {}",
+                        safe(&repo.name, false),
+                        safe(&msg, false)
+                    ),
                     &[RED]
                 )
             );
@@ -683,7 +699,11 @@ pub fn settle_if_pulled(repo: &Repo, reviewer: Option<&ReviewerConfig>) {
             eprintln!(
                 "{}",
                 paint(
-                    &format!("{}: could not settle review thread: {err}", repo.name),
+                    &format!(
+                        "{}: could not settle review thread: {}",
+                        safe(&repo.name, false),
+                        safe(&err.detail(), false)
+                    ),
                     &[RED]
                 )
             );
@@ -712,6 +732,13 @@ pub fn llm_review(
                 "a review is already running (thread {tid})"
             )));
         }
+        let (prompt, nonce, pre) = llm_prompt(repo, &status, hardening_enabled())?;
+        let title = format!(
+            "Fetch guard: review {} {}..{}",
+            repo.name,
+            short(status.reviewed.as_deref(), 7),
+            short(status.remote.as_deref(), 7)
+        );
         let rec = LlmState {
             state: Some("running".to_owned()),
             old: status.reviewed.clone(),
@@ -721,17 +748,25 @@ pub fn llm_review(
             ..LlmState::default()
         };
         repo.write_state("llm-review.json", &rec)?;
-        let (prompt, nonce, pre) = llm_prompt(repo, &status, hardening_enabled())?;
-        let title = format!(
-            "Fetch guard: review {} {}..{}",
-            repo.name,
-            short(status.reviewed.as_deref(), 7),
-            short(status.remote.as_deref(), 7)
-        );
         (rec, prompt, nonce, pre, title)
     };
 
-    let (reply, problem) = run_reviewer(repo, reviewer, &prompt, &title, &mut record, open_ui)?;
+    let (reply, problem) = match run_reviewer(repo, reviewer, &prompt, &title, &mut record, open_ui)
+    {
+        Ok(res) => res,
+        Err(err) => {
+            if let Ok(_lock) = repo.lock() {
+                record.state = Some("done".to_owned());
+                record.finished = Some(now_unix());
+                record.verdict = Some("invalid".to_owned());
+                record.model_verdict = Some("invalid".to_owned());
+                record.prechecks = Some(pre);
+                record.note = Some(err.detail());
+                let _ = repo.write_state("llm-review.json", &record);
+            }
+            return Err(err);
+        }
+    };
     let parsed = match problem {
         Some(err) => Err(err),
         None => review_prompt::parse_verdict(reply.as_deref(), &nonce),
@@ -851,10 +886,23 @@ fn run_reviewer(
         .stderr(Stdio::piped())
         .process_group(0);
 
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    for sig in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
+        let _ = signal_hook::flag::register_conditional_shutdown(
+            sig,
+            128 + sig,
+            Arc::clone(&stop_flag),
+        );
+        let _ = signal_hook::flag::register(sig, Arc::clone(&stop_flag));
+    }
+
     let mut child = cmd.spawn()?;
     let mut stdin = child.stdin.take().expect("stdin piped");
-    let stdout = child.stdout.take().expect("stdout piped");
+    let mut stdout = child.stdout.take().expect("stdout piped");
     let mut stderr = child.stderr.take().expect("stderr piped");
+    if let Ok(flags) = fcntl_getfl(&stdout) {
+        let _ = fcntl_setfl(&stdout, flags | OFlags::NONBLOCK);
+    }
     let mut guard = ChildGuard::new(child);
 
     let prompt_bytes = prompt.as_bytes().to_vec();
@@ -869,17 +917,14 @@ fn run_reviewer(
     });
 
     let mut result_event: Option<Value> = None;
-    let mut reader = BufReader::new(stdout);
-    let mut raw_line = Vec::new();
-    loop {
-        raw_line.clear();
-        match reader.read_until(b'\n', &mut raw_line) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
-        }
-        let line = String::from_utf8_lossy(&raw_line);
+    let mut pending_buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut interrupted = false;
+
+    let mut process_line = |raw_line: &[u8]| {
+        let line = String::from_utf8_lossy(raw_line);
         let Ok(event) = serde_json::from_str::<Value>(&line) else {
-            continue;
+            return;
         };
         match event.get("event").and_then(Value::as_str) {
             Some("launched") => {
@@ -924,6 +969,56 @@ fn run_reviewer(
             }
             _ => {}
         }
+    };
+
+    loop {
+        if stop_flag.load(Ordering::Relaxed) {
+            interrupted = true;
+            break;
+        }
+        let slice = Timespec {
+            tv_sec: 0,
+            tv_nsec: 100_000_000,
+        };
+        let mut fds = [PollFd::new(&stdout, PollFlags::IN)];
+        let _ = poll(&mut fds, Some(&slice));
+
+        let mut eof = false;
+        loop {
+            match stdout.read(&mut chunk) {
+                Ok(0) => {
+                    eof = true;
+                    break;
+                }
+                Ok(n) => {
+                    pending_buf.extend_from_slice(&chunk[..n]);
+                    while let Some(pos) = pending_buf.iter().position(|&b| b == b'\n') {
+                        let line: Vec<u8> = pending_buf.drain(..=pos).collect();
+                        process_line(&line);
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => {
+                    eof = true;
+                    break;
+                }
+            }
+        }
+        if eof {
+            if !pending_buf.is_empty() {
+                process_line(&pending_buf);
+                pending_buf.clear();
+            }
+            break;
+        }
+    }
+
+    if interrupted {
+        drop(guard);
+        let _ = writer.join();
+        let _ = err_reader.join();
+        return Ok((None, Some("interrupted".to_owned())));
     }
 
     let _ = writer.join();
@@ -1131,7 +1226,12 @@ pub fn review(
         let Some((program, rest)) = parts.split_first() else {
             return Err(GuardError::refused("empty editor command"));
         };
-        let exit = Command::new(program).args(rest).args(&files).status()?;
+        let exit = Command::new(program)
+            .args(rest)
+            .args(&files)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .status()?;
         if !exit.success() {
             return Err(GuardError::CommandFailed {
                 command: editor_cmd.to_owned(),
@@ -1271,24 +1371,31 @@ pub fn summarize(record: &LlmState) -> String {
 
 /// Prints the result or error of one repository's part of a multi-repo command.
 pub fn report_result(repo: &Repo, result: Result<String, GuardError>) -> i32 {
+    let repo_name = safe(&repo.name, false);
     match result {
         Ok(msg) => {
             if !msg.is_empty() {
-                println!("{}: {msg}", repo.name);
+                println!("{repo_name}: {}", sanitize_text(&msg));
             }
             0
         }
         Err(GuardError::Refused(msg)) => {
             eprintln!(
                 "{}",
-                paint(&format!("{}: refused: {msg}", repo.name), &[RED])
+                paint(
+                    &format!("{repo_name}: refused: {}", safe(&msg, false)),
+                    &[RED]
+                )
             );
             1
         }
         Err(err) => {
             eprintln!(
                 "{}",
-                paint(&format!("{}: failed: {}", repo.name, err.detail()), &[RED])
+                paint(
+                    &format!("{repo_name}: failed: {}", safe(&err.detail(), false)),
+                    &[RED]
+                )
             );
             1
         }
