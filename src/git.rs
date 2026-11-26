@@ -5,12 +5,15 @@ use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rustix::process::{Pid, Signal, kill_process_group};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tempfile::NamedTempFile;
@@ -55,27 +58,35 @@ impl CmdOutput {
 }
 
 /// Runs a command with captured stdout/stderr and an optional wall-clock timeout.
-/// Reads stdout and stderr concurrently on helper threads so large outputs never deadlock pipes.
+///
+/// Spawns the child in its own process group (`process_group(0)`) so a timeout kills the entire
+/// process tree (including ssh / git credential helpers / remote helpers), and bounds pipe-reader
+/// waits after child exit so a daemonizing grandchild keeping stdout/stderr open cannot hang the
+/// caller indefinitely.
 pub fn run_command_captured(
     cmd: &mut Command,
     timeout: Option<Duration>,
 ) -> Result<CmdOutput, GuardError> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .process_group(0);
     let mut child = cmd.spawn()?;
+    let child_pid = child.id();
     let mut stdout_pipe = child.stdout.take().expect("stdout piped");
     let mut stderr_pipe = child.stderr.take().expect("stderr piped");
 
-    let stdout_handle = thread::spawn(move || {
+    let (out_tx, out_rx) = mpsc::channel();
+    thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = stdout_pipe.read_to_end(&mut buf);
-        buf
+        let _ = out_tx.send(buf);
     });
-    let stderr_handle = thread::spawn(move || {
+    let (err_tx, err_rx) = mpsc::channel();
+    thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = stderr_pipe.read_to_end(&mut buf);
-        buf
+        let _ = err_tx.send(buf);
     });
 
     let (status, timed_out) = if let Some(limit) = timeout {
@@ -85,6 +96,11 @@ pub fn run_command_captured(
                 break (Some(st), false);
             }
             if Instant::now() >= deadline {
+                if let Ok(raw) = i32::try_from(child_pid)
+                    && let Some(pgid) = Pid::from_raw(raw)
+                {
+                    let _ = kill_process_group(pgid, Signal::KILL);
+                }
                 let _ = child.kill();
                 let _ = child.wait();
                 break (None, true);
@@ -95,8 +111,15 @@ pub fn run_command_captured(
         (Some(child.wait()?), false)
     };
 
-    let stdout_bytes = stdout_handle.join().unwrap_or_default();
-    let stderr_bytes = stderr_handle.join().unwrap_or_default();
+    // Bound pipe collection after exit/kill so an orphaned grandchild keeping stdio open cannot
+    // stall the caller forever.
+    let drain_wait = if timed_out {
+        Duration::from_millis(250)
+    } else {
+        Duration::from_secs(2)
+    };
+    let stdout_bytes = out_rx.recv_timeout(drain_wait).unwrap_or_default();
+    let stderr_bytes = err_rx.recv_timeout(drain_wait).unwrap_or_default();
 
     Ok(CmdOutput {
         code: status.and_then(|s| s.code()),
@@ -368,7 +391,21 @@ impl Repo {
             .map_or_else(|_| self.path.clone(), |s| expand_path(&s))
     }
 
-    /// Serializes the guard's fetches and merges of one repository.
+    /// Serializes operations across sibling worktrees sharing the same `git-common-dir`.
+    /// Always acquire this BEFORE `self.lock()` to maintain a strict lock order.
+    pub fn common_lock(&self) -> Result<RepoLock, GuardError> {
+        let dir = self.common_dir().join(STATE_DIR);
+        fs::create_dir_all(&dir)?;
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(dir.join("common.lock"))?;
+        file.lock()?;
+        Ok(RepoLock { _file: file })
+    }
+
+    /// Serializes the guard's fetches and merges of one repository worktree.
     pub fn lock(&self) -> Result<RepoLock, GuardError> {
         let lock_path = self.state_path("lock")?;
         let file = OpenOptions::new()
@@ -492,4 +529,23 @@ fn format_git_cmd(repo_path: &Path, args: &[&str]) -> String {
     ];
     parts.extend(args.iter().map(|s| (*s).to_owned()));
     shlex::try_join(parts.iter().map(String::as_str)).unwrap_or_else(|_| parts.join(" "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeout_kills_process_group_including_grandchild_holding_stdout() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "(sleep 30) & echo started; sleep 30"]);
+        let start = Instant::now();
+        let out = run_command_captured(&mut cmd, Some(Duration::from_millis(200))).unwrap();
+        assert!(out.timed_out);
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "timed out command took too long: {:?}",
+            start.elapsed()
+        );
+    }
 }

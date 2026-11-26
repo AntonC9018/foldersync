@@ -139,13 +139,62 @@ pub struct StatusReport {
     pub repos: Vec<StatusWire>,
 }
 
+/// Safely truncates `text` to at most `max_chars` Unicode scalar values without panicking.
+#[must_use]
+pub fn prefix_chars(text: &str, max_chars: usize) -> &str {
+    match text.char_indices().nth(max_chars) {
+        Some((idx, _)) => &text[..idx],
+        None => text,
+    }
+}
+
+impl LlmState {
+    /// Leniently parses an `llm-review.json` object so one malformed optional field never wipes
+    /// critical fields such as `state`, `pid`, or `threadId`.
+    #[must_use]
+    pub fn from_json_lenient(value: Value) -> Self {
+        let Ok(obj) = serde_json::from_value::<serde_json::Map<String, Value>>(value) else {
+            return Self::default();
+        };
+        let mut out = Self::default();
+        for (key, val) in obj {
+            match key.as_str() {
+                "state" => out.state = val.as_str().map(ToOwned::to_owned),
+                "old" => out.old = val.as_str().map(ToOwned::to_owned),
+                "new" => out.new = val.as_str().map(ToOwned::to_owned),
+                "pid" => out.pid = val.as_u64().and_then(|n| u32::try_from(n).ok()),
+                "started" => out.started = val.as_u64(),
+                "finished" => out.finished = val.as_u64(),
+                "verdict" => out.verdict = val.as_str().map(ToOwned::to_owned),
+                "modelVerdict" => out.model_verdict = val.as_str().map(ToOwned::to_owned),
+                "findings" => out.findings = serde_json::from_value(val).ok(),
+                "prechecks" => out.prechecks = serde_json::from_value(val).ok(),
+                "summary" => out.summary = val.as_str().map(ToOwned::to_owned),
+                "note" => out.note = val.as_str().map(ToOwned::to_owned),
+                "merged" => out.merged = val.as_bool(),
+                "settled" => out.settled = val.as_bool(),
+                "threadId" => out.thread_id = val.as_str().map(ToOwned::to_owned),
+                "runId" => out.run_id = val.as_str().map(ToOwned::to_owned),
+                "provider" => out.provider = val.as_str().map(ToOwned::to_owned),
+                "model" => out.model = val.as_str().map(ToOwned::to_owned),
+                "skipped" => out.skipped = serde_json::from_value(val).ok(),
+                "interrupted_pid" => out.interrupted_pid = val.as_bool(),
+                _ => {
+                    out.extra.insert(key, val);
+                }
+            }
+        }
+        out
+    }
+}
+
 impl Status {
     /// Flags of incoming commits, and tags pointing at commits off the upstream.
     #[must_use]
     pub fn flagged(&self) -> Vec<String> {
         let mut out = Vec::new();
         for commit in &self.incoming {
-            let short_sha = &commit.sha[..commit.sha.len().min(10)];
+            let short_sha = prefix_chars(&commit.sha, 10);
             for flag in &commit.flags {
                 out.push(format!("{short_sha} {}: {}", flag.path, flag.reason));
             }
@@ -153,7 +202,7 @@ impl Status {
         let upstream = self.upstream.as_deref().unwrap_or("");
         for tag in &self.tags {
             if !tag.on_upstream {
-                let short_sha = &tag.commit[..tag.commit.len().min(10)];
+                let short_sha = prefix_chars(&tag.commit, 10);
                 out.push(format!(
                     "tag {} -> {short_sha}: not on {upstream}",
                     tag.name
@@ -222,10 +271,21 @@ pub fn pid_alive(pid: Option<u32>) -> bool {
     test_kill_process(typed_pid).is_ok()
 }
 
+/// Reads `llm-review.json` leniently so a single unexpected field type never clears the record.
+#[must_use]
+pub fn read_llm_state(repo: &Repo) -> LlmState {
+    let raw: Value = repo.read_state("llm-review.json");
+    if raw.is_null() {
+        LlmState::default()
+    } else {
+        LlmState::from_json_lenient(raw)
+    }
+}
+
 /// Reads the full local status of a guarded repository (no network access).
 #[must_use]
 pub fn read_status(repo: &Repo) -> Status {
-    let mut llm: LlmState = repo.read_state("llm-review.json");
+    let mut llm = read_llm_state(repo);
     if llm.state.as_deref() == Some("running") && !pid_alive(llm.pid) {
         llm.state = Some("done".to_owned());
         llm.verdict = Some("invalid".to_owned());

@@ -2,20 +2,20 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::env;
-use std::fs;
+use std::fs::{self, DirBuilder};
 use std::io::{self, IsTerminal, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
 
 use regex::Regex;
-use rustix::process::getuid;
+use rustix::process::{geteuid, getuid};
 
 use crate::error::GuardError;
 use crate::git::{Repo, write_private_file};
 use crate::review_prompt;
-use crate::status::{LlmState, Status, read_status};
+use crate::status::{LlmState, Status, prefix_chars, read_status};
 
 pub const RED: &str = "\x1b[31m";
 pub const BOLD: &str = "\x1b[1m";
@@ -28,7 +28,7 @@ static SAFE_STEM: LazyLock<Regex> =
 #[must_use]
 pub fn short(sha: Option<&str>, length: usize) -> &str {
     match sha {
-        Some(s) if !s.is_empty() => &s[..s.len().min(length)],
+        Some(s) if !s.is_empty() => prefix_chars(s, length),
         _ => "none",
     }
 }
@@ -286,14 +286,48 @@ pub fn ask(prompt: &str) -> String {
     }
 }
 
+/// Creates (with mode `0700`) and verifies that `path` is a real directory owned by the current
+/// effective UID with no group or world access (refusing symlinks and hijacked `/tmp` dirs).
+pub fn ensure_private_dir(path: &Path) -> Result<(), GuardError> {
+    if let Err(err) = DirBuilder::new().recursive(true).mode(0o700).create(path)
+        && err.kind() != io::ErrorKind::AlreadyExists
+    {
+        return Err(GuardError::Io(err));
+    }
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(GuardError::refused(format!(
+            "refusing non-directory or symlink review directory: {}",
+            path.display()
+        )));
+    }
+    let euid = geteuid().as_raw();
+    if meta.uid() != euid {
+        return Err(GuardError::refused(format!(
+            "refusing review directory not owned by current user: {}",
+            path.display()
+        )));
+    }
+    if (meta.mode() & 0o077) != 0 {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        let recheck = fs::symlink_metadata(path)?;
+        if recheck.file_type().is_symlink() || !recheck.is_dir() || (recheck.mode() & 0o077) != 0 {
+            return Err(GuardError::refused(format!(
+                "refusing review directory with unsafe permissions: {}",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub fn review_dir() -> Result<PathBuf, GuardError> {
     let path = if let Some(base) = env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
         PathBuf::from(base).join("fetch-guard")
     } else {
         env::temp_dir().join(format!("fetch-guard-{}", getuid().as_raw()))
     };
-    fs::create_dir_all(&path)?;
-    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o700));
+    ensure_private_dir(&path)?;
     Ok(path)
 }
 
@@ -601,8 +635,7 @@ pub fn build_review_files(
     }
     let target_dir = match out_dir {
         Some(dir) => {
-            fs::create_dir_all(dir)?;
-            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+            ensure_private_dir(dir)?;
             dir.to_path_buf()
         }
         None => review_dir()?,
@@ -680,7 +713,16 @@ pub fn build_review_files(
             .map(ToOwned::to_owned)
             .collect()
     } else {
-        BTreeSet::new()
+        repo.run_raw(
+            &["log", "--format=", "--name-only", "-z", remote],
+            None,
+            &[],
+        )?
+        .stdout
+        .split('\0')
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
     };
 
     let mut flagged_set: BTreeSet<String> = status
@@ -690,16 +732,12 @@ pub fn build_review_files(
         .collect();
     if status.llm.new.as_deref() == status.remote.as_deref() {
         for finding in status.llm.findings.as_deref().unwrap_or(&[]) {
-            if !finding.path.is_empty()
-                && (all_changed.is_empty() || all_changed.contains(&finding.path))
-            {
+            if !finding.path.is_empty() && all_changed.contains(&finding.path) {
                 flagged_set.insert(finding.path.clone());
             }
         }
         for finding in status.llm.prechecks.as_deref().unwrap_or(&[]) {
-            if !finding.path.is_empty()
-                && (all_changed.is_empty() || all_changed.contains(&finding.path))
-            {
+            if !finding.path.is_empty() && all_changed.contains(&finding.path) {
                 flagged_set.insert(finding.path.clone());
             }
         }
@@ -711,6 +749,7 @@ pub fn build_review_files(
     {
         let flagged_out = if let Some(base_rev) = base {
             let mut args = vec![
+                "--literal-pathspecs",
                 "--no-pager",
                 "-c",
                 "color.ui=never",
@@ -729,6 +768,7 @@ pub fn build_review_files(
             repo.run_raw(&args, None, &[])?.stdout
         } else {
             let mut args = vec![
+                "--literal-pathspecs",
                 "--no-pager",
                 "-c",
                 "color.ui=never",
@@ -757,4 +797,26 @@ pub fn build_review_files(
     }
 
     Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn ensure_private_dir_rejects_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("real");
+        fs::create_dir(&target).unwrap();
+        let link = tmp.path().join("link");
+        symlink(&target, &link).unwrap();
+        assert!(ensure_private_dir(&link).is_err());
+    }
+
+    #[test]
+    fn short_handles_non_ascii_without_panicking() {
+        assert_eq!(short(Some("🚀✨🔥🎉🌟"), 3), "🚀✨🔥");
+        assert_eq!(short(None, 10), "none");
+    }
 }

@@ -136,7 +136,7 @@ fn draw_badge_text(pixmap: &mut Pixmap, text: &str) {
 }
 
 /// Draws one geometric sans-serif glyph inside `(ox, oy, w, h)` using normalized coordinates [0,1].
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn draw_glyph(
     pixmap: &mut Pixmap,
     ch: char,

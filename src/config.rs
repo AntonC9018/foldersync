@@ -323,14 +323,17 @@ pub fn discover(config: &Config) -> Vec<Repo> {
     for repo in &list {
         *name_counts.entry(repo.name.clone()).or_insert(0) += 1;
     }
-    let home = home_dir().to_string_lossy().into_owned();
+    let home = home_dir();
     for repo in &mut list {
         if name_counts.get(&repo.name).copied().unwrap_or(0) > 1 {
-            let full = repo.path_str();
-            repo.name = if !home.is_empty() && full.starts_with(&home) {
-                full.replacen(&home, "~", 1)
+            repo.name = if let Ok(rel) = repo.path.strip_prefix(&home) {
+                if rel.as_os_str().is_empty() {
+                    "~".to_owned()
+                } else {
+                    format!("~/{}", rel.to_string_lossy())
+                }
             } else {
-                full.to_owned()
+                repo.path_str().to_owned()
             };
         }
     }

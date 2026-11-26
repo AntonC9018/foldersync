@@ -1632,3 +1632,115 @@ fn clobbered_remote_tag_still_fetches_branch_and_reports_tag_error() {
             .starts_with("tag fetch failed:")
     );
 }
+
+#[test]
+fn pathspec_magic_filename_does_not_bypass_flagged_diff() {
+    let e = Env::new();
+    e.fetch();
+    let remote = e.project.push_str(&[
+        ("src/plain.py", "x = 1\n"),
+        (":!package.json", "magic\n"),
+        ("package.json", "{\"name\": \"real\"}\n"),
+    ]);
+    e.fetch();
+    // Force a precheck/flagged path on `:!package.json` by making it executable.
+    let remote2 = e
+        .project
+        .push(&[(":!package.json", b"#!/bin/sh\necho hi\n", Some(0o755))]);
+    let _ = remote;
+    e.fetch();
+
+    let recorded = e.dir.path().join("editor-magic.txt");
+    let runtime_dir = e.dir.path().join("runtime-magic");
+    fs::create_dir_all(&runtime_dir).unwrap();
+    e.cli_full(
+        &[
+            "review",
+            e.project.laptop.to_str().unwrap(),
+            "--editor",
+            e.fake_editor.to_str().unwrap(),
+        ],
+        0,
+        &[
+            ("XDG_RUNTIME_DIR", runtime_dir.to_str().unwrap()),
+            ("EDITOR_ARGS_FILE", recorded.to_str().unwrap()),
+        ],
+        None,
+    );
+    let opened: Vec<String> = fs::read_to_string(&recorded)
+        .unwrap()
+        .lines()
+        .map(ToOwned::to_owned)
+        .collect();
+    assert_eq!(opened.len(), 2);
+    assert!(opened[0].ends_with(&format!("project-{}-flagged.diff", &remote2[..10])));
+    let flagged_text = fs::read_to_string(&opened[0]).unwrap();
+    assert!(flagged_text.contains("diff --git a/package.json b/package.json"));
+    assert!(!flagged_text.contains("diff --git a/src/plain.py"));
+}
+
+#[test]
+fn reviewer_non_utf8_output_and_stale_run_id_overwrite() {
+    let e = Env::new();
+    let (_, remote) = e.flagged_push();
+    let noisy = e.dir.path().join("noisy_reviewer.sh");
+    write_exec(
+        &noisy,
+        r#"#!/bin/sh
+set -eu
+prompt_file="$(mktemp)"
+trap 'rm -f "$prompt_file"' EXIT
+cat > "$prompt_file"
+tag="$(sed -n 's/^```\(verdict-[0-9a-f][0-9a-f]*\)$/\1/p' "$prompt_file" | head -n 1)"
+printf 'garbage \377\376 non-utf8 line\n'
+printf '{"event":"launched","threadId":"thread-old","runId":"run-stale","provider":"a","model":"m1"}\n'
+printf '{"event":"launched","threadId":"thread-new","runId":null,"provider":"b","model":"m2"}\n'
+printf '{"event":"result","status":"completed","reply":"Ok.\\n\\n```%s\\n{\\"verdict\\":\\"clean\\",\\"findings\\":[]}\\n```"}\n' "$tag"
+"#,
+    );
+    let mut cfg: Value = serde_json::from_str(&fs::read_to_string(&e.config).unwrap()).unwrap();
+    cfg["reviewer"]["command"] = json!([noisy.to_str().unwrap()]);
+    fs::write(&e.config, cfg.to_string()).unwrap();
+
+    e.cli(&["review-llm", e.project.laptop.to_str().unwrap()]);
+    assert_eq!(e.project.head(), remote);
+    let llm = e.status_json(&e.project)["llm"].clone();
+    assert_eq!(llm["threadId"], "thread-new");
+    assert!(llm.get("runId").is_none());
+    assert_eq!(llm["provider"], "b");
+    assert_eq!(llm["model"], "m2");
+}
+
+#[test]
+fn lenient_llm_state_preserves_pid_and_thread_on_bad_field() {
+    let e = Env::new();
+    let (before, remote) = e.flagged_push();
+    let state = e.project.laptop.join(git(
+        &e.project.laptop,
+        &["rev-parse", "--git-path", "fetch-guard"],
+    ));
+    fs::create_dir_all(&state).unwrap();
+    fs::write(
+        state.join("llm-review.json"),
+        json!({
+            "state": "running",
+            "old": before,
+            "new": remote,
+            "pid": std::process::id(),
+            "threadId": "live-thread",
+            "findings": "unexpected-string-instead-of-array"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let status = e.status(&e.project);
+    assert_eq!(status.status.llm.state.as_deref(), Some("running"));
+    assert_eq!(status.status.llm.thread_id.as_deref(), Some("live-thread"));
+    // Attempting to start a second review while live PID is running must be refused.
+    e.cli_full(
+        &["review-llm", e.project.laptop.to_str().unwrap()],
+        1,
+        &[("FAKE_VERDICT", "clean")],
+        None,
+    );
+}

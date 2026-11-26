@@ -3,11 +3,14 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::env;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::process::{Command, Stdio};
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use rustix::process::{Pid, Signal, kill_process_group};
 use serde_json::Value;
 
 use crate::config::ReviewerConfig;
@@ -22,7 +25,8 @@ use crate::git::{
 use crate::prechecks::{self, PrecheckFinding};
 use crate::review_prompt::{self, PromptInput, VerdictDecision};
 use crate::status::{
-    FetchState, LlmState, PushState, Status, accept_tags, baseline, pid_alive, read_status,
+    FetchState, LlmState, PushState, Status, accept_tags, baseline, pid_alive, read_llm_state,
+    read_status,
 };
 
 #[must_use]
@@ -36,24 +40,14 @@ pub fn now_unix() -> u64 {
 /// Only the red-team injection harness disables it via `FETCH_GUARD_HARDENING=0`.
 #[must_use]
 pub fn hardening_enabled() -> bool {
-    env::var("FETCH_GUARD_HARDENING")
-        .is_ok_and(|v| v == "0")
-        .not()
-}
-
-trait BoolNot {
-    fn not(self) -> bool;
-}
-impl BoolNot for bool {
-    fn not(self) -> bool {
-        !self
-    }
+    !env::var("FETCH_GUARD_HARDENING").is_ok_and(|v| v == "0")
 }
 
 /// Fetches the upstream's remote, then fast-forwards if low-risk or merges a clean LLM verdict.
 pub fn fetch(repo: &Repo, reviewer: Option<&ReviewerConfig>) -> Result<Option<String>, GuardError> {
     let mut result_note = None;
     {
+        let _common_lock = repo.common_lock()?;
         let _lock = repo.lock()?;
         let tracking = repo.tracking()?;
         ensure_baseline(repo, &tracking)?;
@@ -415,6 +409,7 @@ pub fn is_pushable(status: &Status) -> bool {
 
 /// Pushes local commits on the tracked branch as a fast-forward and updates reviewed.
 pub fn push(repo: &Repo) -> Result<String, GuardError> {
+    let _common_lock = repo.common_lock()?;
     let _lock = repo.lock()?;
     let tracking = repo.tracking()?;
     let status = read_status(repo);
@@ -555,14 +550,22 @@ pub fn push_many(repos: &[&Repo], confirm: bool) -> Result<i32, GuardError> {
         }
     }
 
-    let worker_count = eligible.len().min(8);
-    let queue: Mutex<Vec<(usize, &Repo)>> = Mutex::new(
-        eligible
-            .iter()
-            .enumerate()
-            .map(|(idx, (r, _))| (idx, *r))
-            .collect(),
-    );
+    // Group sibling worktrees sharing the same git-common-dir so they never race on shared refs.
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut group_idx: HashMap<PathBuf, usize> = HashMap::new();
+    for (idx, (repo, _)) in eligible.iter().enumerate() {
+        let common = repo.common_dir();
+        if let Some(&g) = group_idx.get(&common) {
+            groups[g].push(idx);
+        } else {
+            let g = groups.len();
+            group_idx.insert(common, g);
+            groups.push(vec![idx]);
+        }
+    }
+
+    let worker_count = groups.len().clamp(1, 8);
+    let queue: Mutex<Vec<Vec<usize>>> = Mutex::new(groups);
     let results: Mutex<Vec<(usize, Result<String, GuardError>)>> = Mutex::new(Vec::new());
 
     thread::scope(|s| {
@@ -577,11 +580,14 @@ pub fn push_many(repos: &[&Repo], confirm: bool) -> Result<i32, GuardError> {
                             Some(q.remove(0))
                         }
                     };
-                    let Some((idx, repo)) = next else {
+                    let Some(indices) = next else {
                         break;
                     };
-                    let res = push(repo);
-                    results.lock().expect("results lock").push((idx, res));
+                    for idx in indices {
+                        let repo = eligible[idx].0;
+                        let res = push(repo);
+                        results.lock().expect("results lock").push((idx, res));
+                    }
                 }
             });
         }
@@ -610,7 +616,7 @@ pub fn settle_if_pulled(repo: &Repo, reviewer: Option<&ReviewerConfig>) {
         let Ok(_lock) = repo.lock() else {
             return;
         };
-        let llm: LlmState = repo.read_state("llm-review.json");
+        let llm = read_llm_state(repo);
         let (Some(tid), Some(target)) = (llm.thread_id.clone(), llm.new.clone()) else {
             return;
         };
@@ -637,7 +643,7 @@ pub fn settle_if_pulled(repo: &Repo, reviewer: Option<&ReviewerConfig>) {
     match run_command_captured(&mut cmd, Some(Duration::from_secs(30))) {
         Ok(res) if res.success() => {
             if let Ok(_lock) = repo.lock() {
-                let mut latest: LlmState = repo.read_state("llm-review.json");
+                let mut latest = read_llm_state(repo);
                 if latest.thread_id.as_deref() == Some(thread_id.as_str()) {
                     latest.settled = Some(true);
                     let _ = repo.write_state("llm-review.json", &latest);
@@ -779,6 +785,50 @@ pub fn llm_review(
     Ok(record)
 }
 
+/// Ensures a spawned reviewer subprocess (and its process group) is terminated and reaped on
+/// early return or panic.
+struct ChildGuard {
+    child: Option<Child>,
+}
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self { child: Some(child) }
+    }
+
+    fn wait(&mut self) -> Result<std::process::ExitStatus, std::io::Error> {
+        let mut child = self.child.take().expect("child already waited");
+        child.wait()
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        if child.try_wait().ok().flatten().is_some() {
+            return;
+        }
+        let pgid = i32::try_from(child.id()).ok().and_then(Pid::from_raw);
+        if let Some(pg) = pgid {
+            let _ = kill_process_group(pg, Signal::TERM);
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if child.try_wait().ok().flatten().is_some() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        if let Some(pg) = pgid {
+            let _ = kill_process_group(pg, Signal::KILL);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
 fn run_reviewer(
     repo: &Repo,
     reviewer: &ReviewerConfig,
@@ -798,12 +848,14 @@ fn run_reviewer(
     }
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .process_group(0);
 
     let mut child = cmd.spawn()?;
     let mut stdin = child.stdin.take().expect("stdin piped");
     let stdout = child.stdout.take().expect("stdout piped");
     let mut stderr = child.stderr.take().expect("stderr piped");
+    let mut guard = ChildGuard::new(child);
 
     let prompt_bytes = prompt.as_bytes().to_vec();
     let writer = thread::spawn(move || {
@@ -817,28 +869,38 @@ fn run_reviewer(
     });
 
     let mut result_event: Option<Value> = None;
-    let reader = BufReader::new(stdout);
-    for line_res in reader.lines() {
-        let Ok(line) = line_res else {
-            break;
-        };
+    let mut reader = BufReader::new(stdout);
+    let mut raw_line = Vec::new();
+    loop {
+        raw_line.clear();
+        match reader.read_until(b'\n', &mut raw_line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let line = String::from_utf8_lossy(&raw_line);
         let Ok(event) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
         match event.get("event").and_then(Value::as_str) {
             Some("launched") => {
-                if let Some(v) = event.get("threadId").and_then(Value::as_str) {
-                    record.thread_id = Some(v.to_owned());
-                }
-                if let Some(v) = event.get("runId").and_then(Value::as_str) {
-                    record.run_id = Some(v.to_owned());
-                }
-                if let Some(v) = event.get("provider").and_then(Value::as_str) {
-                    record.provider = Some(v.to_owned());
-                }
-                if let Some(v) = event.get("model").and_then(Value::as_str) {
-                    record.model = Some(v.to_owned());
-                }
+                // Overwrite all attempt-specific fields so stale values from an earlier failed
+                // route entry do not leak into the new attempt's state.
+                record.thread_id = event
+                    .get("threadId")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                record.run_id = event
+                    .get("runId")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                record.provider = event
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                record.model = event
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
                 let _ = repo.write_state("llm-review.json", record);
             }
             Some("skipped") => {
@@ -865,7 +927,7 @@ fn run_reviewer(
     }
 
     let _ = writer.join();
-    let status = child.wait()?;
+    let status = guard.wait()?;
     let errors = err_reader.join().unwrap_or_default();
     let failed = !status.success();
 
@@ -1123,6 +1185,7 @@ pub fn review(
             "f" if !flagged_paths.is_empty() => {
                 if let Some(reviewed) = status.reviewed.as_deref() {
                     let mut args = vec![
+                        "--literal-pathspecs",
                         "diff",
                         "--no-ext-diff",
                         "--no-textconv",
@@ -1136,6 +1199,7 @@ pub fn review(
                     page(repo, &args);
                 } else {
                     let mut args = vec![
+                        "--literal-pathspecs",
                         "log",
                         "--no-ext-diff",
                         "--no-textconv",

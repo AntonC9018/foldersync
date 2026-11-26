@@ -17,10 +17,12 @@ use sha2::{Digest, Sha256};
 
 use crate::error::GuardError;
 use crate::git::run_command_captured;
+use crate::review_prompt::sanitize_line;
 use crate::status::{StatusReport, StatusWire};
 use crate::tray::format::{
-    BadgeColor, MAX_LINE_WIDTH, TITLE, clip, compact_overview_label, llm_review_saved,
-    needs_attention, overview_buckets, plural, repo_detail_lines, repo_lines, summary_badge,
+    BadgeColor, MAX_LINE_WIDTH, TITLE, clip, compact_overview_label, dbus_menu_label,
+    escape_notification_body, llm_review_saved, needs_attention, overview_buckets, plural,
+    repo_detail_lines, repo_lines, summary_badge,
 };
 use crate::tray::icon::render_badge;
 
@@ -115,7 +117,7 @@ impl FetchGuardTray {
             .into_iter()
             .map(|line| {
                 StandardItem {
-                    label: line,
+                    label: dbus_menu_label(&line),
                     enabled: false,
                     ..Default::default()
                 }
@@ -241,7 +243,7 @@ impl FetchGuardTray {
             let tx = self.tx.clone();
             items.push(
                 StandardItem {
-                    label: llm_label,
+                    label: dbus_menu_label(&llm_label),
                     enabled: llm_enabled,
                     activate: Box::new(move |_| {
                         let _ = tx.send(TrayEvent::ReviewWithLlm { path: path.clone() });
@@ -272,7 +274,12 @@ impl ksni::Tray for FetchGuardTray {
     fn tool_tip(&self) -> ksni::ToolTip {
         ksni::ToolTip {
             title: TITLE.to_owned(),
-            description: self.tooltip_lines.join("\n"),
+            description: self
+                .tooltip_lines
+                .iter()
+                .map(|line| sanitize_line(line, false))
+                .collect::<Vec<_>>()
+                .join("\n"),
             ..Default::default()
         }
     }
@@ -297,7 +304,7 @@ impl ksni::Tray for FetchGuardTray {
                 .unwrap_or_else(|| "Checking…".to_owned());
             items.push(
                 StandardItem {
-                    label: first,
+                    label: dbus_menu_label(&first),
                     enabled: false,
                     ..Default::default()
                 }
@@ -309,7 +316,7 @@ impl ksni::Tray for FetchGuardTray {
             let title = clip(&format!("{}: {first}", repo.status.name), MAX_LINE_WIDTH);
             items.push(
                 SubMenu {
-                    label: title,
+                    label: dbus_menu_label(&title),
                     submenu: self.build_repo_submenu(repo),
                     ..Default::default()
                 }
@@ -321,7 +328,7 @@ impl ksni::Tray for FetchGuardTray {
             let (summary, _, local_ahead, up_to_date) = overview_buckets(&repos);
             let mut all_sub: Vec<MenuItem<Self>> = vec![
                 StandardItem {
-                    label: clip(&summary, MAX_LINE_WIDTH),
+                    label: dbus_menu_label(&clip(&summary, MAX_LINE_WIDTH)),
                     enabled: false,
                     ..Default::default()
                 }
@@ -337,7 +344,7 @@ impl ksni::Tray for FetchGuardTray {
                         let tx = self.tx.clone();
                         let p = repo.status.path.clone();
                         StandardItem {
-                            label: compact_overview_label(repo),
+                            label: dbus_menu_label(&compact_overview_label(repo)),
                             enabled: !self.pushing,
                             activate: Box::new(move |_| {
                                 let _ = tx.send(TrayEvent::Push(Some(vec![p.clone()])));
@@ -361,7 +368,7 @@ impl ksni::Tray for FetchGuardTray {
                     .iter()
                     .map(|repo| {
                         StandardItem {
-                            label: compact_overview_label(repo),
+                            label: dbus_menu_label(&compact_overview_label(repo)),
                             enabled: false,
                             ..Default::default()
                         }
@@ -505,43 +512,80 @@ enum NotifyLevel {
     Critical,
 }
 
-fn send_notification(body: &str, level: NotifyLevel, sticky: bool) {
-    let Ok(conn) = zbus::blocking::Connection::session() else {
-        return;
-    };
-    let (urgency, icon): (u8, &str) = match level {
-        NotifyLevel::Info => (1, "dialog-information"),
-        NotifyLevel::Warning => (1, "dialog-warning"),
-        NotifyLevel::Critical => (2, "dialog-error"),
-    };
-    let mut hints: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::new();
-    hints.insert("urgency", zbus::zvariant::Value::U8(urgency));
-    let timeout_ms: i32 = if sticky { 0 } else { -1 };
-    let empty_actions: Vec<&str> = Vec::new();
-    let _ = conn.call_method(
-        Some("org.freedesktop.Notifications"),
-        "/org/freedesktop/Notifications",
-        Some("org.freedesktop.Notifications"),
-        "Notify",
-        &(
-            TITLE,
-            0u32,
-            icon,
-            TITLE,
-            body,
-            empty_actions,
-            hints,
-            timeout_ms,
-        ),
-    );
+struct NotifyMessage {
+    body: String,
+    level: NotifyLevel,
+    sticky: bool,
 }
 
-fn notify_diff(before: Option<&StatusWire>, now: &StatusWire) {
+/// Dedicated background worker reusing a single session D-Bus connection so notifications never
+/// block the tray event loop.
+fn start_notifier() -> Sender<NotifyMessage> {
+    let (tx, rx) = mpsc::channel::<NotifyMessage>();
+    thread::spawn(move || {
+        let mut conn: Option<zbus::blocking::Connection> = None;
+        while let Ok(msg) = rx.recv() {
+            let escaped = escape_notification_body(&msg.body);
+            let (urgency, icon): (u8, &str) = match msg.level {
+                NotifyLevel::Info => (1, "dialog-information"),
+                NotifyLevel::Warning => (1, "dialog-warning"),
+                NotifyLevel::Critical => (2, "dialog-error"),
+            };
+            let mut hints: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::new();
+            hints.insert("urgency", zbus::zvariant::Value::U8(urgency));
+            let timeout_ms: i32 = if msg.sticky { 0 } else { -1 };
+            let empty_actions: Vec<&str> = Vec::new();
+
+            if conn.is_none() {
+                conn = zbus::blocking::Connection::session().ok();
+            }
+            if let Some(c) = &conn
+                && c.call_method(
+                    Some("org.freedesktop.Notifications"),
+                    "/org/freedesktop/Notifications",
+                    Some("org.freedesktop.Notifications"),
+                    "Notify",
+                    &(
+                        TITLE,
+                        0u32,
+                        icon,
+                        TITLE,
+                        escaped.as_str(),
+                        empty_actions,
+                        hints,
+                        timeout_ms,
+                    ),
+                )
+                .is_err()
+            {
+                // Drop broken connection so the next notification reconnects cleanly.
+                conn = None;
+            }
+        }
+    });
+    tx
+}
+
+fn send_notification(
+    notifier: &Sender<NotifyMessage>,
+    body: String,
+    level: NotifyLevel,
+    sticky: bool,
+) {
+    let _ = notifier.send(NotifyMessage {
+        body,
+        level,
+        sticky,
+    });
+}
+
+fn notify_diff(notifier: &Sender<NotifyMessage>, before: Option<&StatusWire>, now: &StatusWire) {
     let name = &now.status.name;
     let was_rewritten = before.is_some_and(|b| b.status.rewritten);
     if now.status.rewritten && !was_rewritten {
         send_notification(
-            &format!(
+            notifier,
+            format!(
                 "{name}: history was rewritten on the remote. Merging is refused until you inspect it."
             ),
             NotifyLevel::Critical,
@@ -567,7 +611,8 @@ fn notify_diff(before: Option<&StatusWire>, now: &StatusWire) {
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| plural(total, "finding", None));
         send_notification(
-            &format!("{name}: LLM review {verdict}: {detail}"),
+            notifier,
+            format!("{name}: LLM review {verdict}: {detail}"),
             level,
             false,
         );
@@ -577,7 +622,8 @@ fn notify_diff(before: Option<&StatusWire>, now: &StatusWire) {
     let before_flagged = before.map_or(0, |b| b.flagged.len());
     if now.flagged.len() > before_flagged && !now.status.rewritten {
         send_notification(
-            &format!(
+            notifier,
+            format!(
                 "{name}: {} with {} to review",
                 plural(now.status.incoming.len(), "incoming commit", None),
                 plural(now.flagged.len(), "flag", None)
@@ -588,13 +634,40 @@ fn notify_diff(before: Option<&StatusWire>, now: &StatusWire) {
     }
 }
 
-fn spawn_detached(program: &str, args: &[String]) {
-    let _ = Command::new(program)
+/// Spawns a fire-and-forget process and reaps it on a helper thread so no zombie is left behind.
+fn spawn_reaped(program: &str, args: &[String]) -> bool {
+    let Ok(mut child) = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn();
+        .spawn()
+    else {
+        return false;
+    };
+    thread::spawn(move || {
+        let _ = child.wait();
+    });
+    true
+}
+
+/// Launches an interactive terminal in its own systemd transient unit so restarting the tray unit
+/// does not kill a running `apply` or `trust` session; falls back to direct spawn.
+fn spawn_terminal(terminal: &str, command: &[String]) {
+    let mut unit_args = vec![
+        "--user".to_owned(),
+        "--quiet".to_owned(),
+        "--collect".to_owned(),
+        "--".to_owned(),
+        terminal.to_owned(),
+        "-e".to_owned(),
+    ];
+    unit_args.extend(command.iter().cloned());
+    if !spawn_reaped("systemd-run", &unit_args) {
+        let mut direct_args = vec!["-e".to_owned()];
+        direct_args.extend(command.iter().cloned());
+        let _ = spawn_reaped(terminal, &direct_args);
+    }
 }
 
 fn schedule_delayed_poll(tx: Sender<TrayEvent>, delay: Duration) {
@@ -618,6 +691,7 @@ fn unit_hash_12(path: &str) -> String {
 pub fn run() -> Result<(), GuardError> {
     let cfg = TrayConfig::from_env();
     let (tx, rx) = mpsc::channel::<TrayEvent>();
+    let notifier = start_notifier();
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     let _ = signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&stop_flag));
@@ -679,7 +753,7 @@ pub fn run() -> Result<(), GuardError> {
                     Ok(repos) => {
                         if let Some(before_map) = &last_repos {
                             for repo in &repos {
-                                notify_diff(before_map.get(&repo.status.path), repo);
+                                notify_diff(&notifier, before_map.get(&repo.status.path), repo);
                             }
                         }
                         last_repos = Some(
@@ -735,7 +809,7 @@ pub fn run() -> Result<(), GuardError> {
                 });
                 start_poll(&mut polling, &tx, &cfg.cli);
                 if let Some(msg) = failed_msg {
-                    send_notification(&msg, NotifyLevel::Warning, false);
+                    send_notification(&notifier, msg, NotifyLevel::Warning, false);
                 }
             }
             Ok(TrayEvent::ReviewInEditor { name, path }) => {
@@ -762,7 +836,8 @@ pub fn run() -> Result<(), GuardError> {
             Ok(TrayEvent::ReviewDone { name, error }) => {
                 if let Some(detail) = error {
                     send_notification(
-                        &format!("{name}: could not open diff: {detail}"),
+                        &notifier,
+                        format!("{name}: could not open diff: {detail}"),
                         NotifyLevel::Warning,
                         false,
                     );
@@ -770,7 +845,7 @@ pub fn run() -> Result<(), GuardError> {
             }
             Ok(TrayEvent::ReviewWithLlm { path }) => {
                 let unit = format!("fetch-guard-llm-{}", unit_hash_12(&path));
-                spawn_detached(
+                let _ = spawn_reaped(
                     "systemd-run",
                     &[
                         "--user".to_owned(),
@@ -786,7 +861,7 @@ pub fn run() -> Result<(), GuardError> {
                 schedule_delayed_poll(tx.clone(), Duration::from_secs(5));
             }
             Ok(TrayEvent::Fetch) => {
-                spawn_detached(
+                let _ = spawn_reaped(
                     "systemctl",
                     &[
                         "--user".to_owned(),
@@ -797,9 +872,7 @@ pub fn run() -> Result<(), GuardError> {
                 schedule_delayed_poll(tx.clone(), Duration::from_secs(10));
             }
             Ok(TrayEvent::InTerminal(command)) => {
-                let mut args = vec!["-e".to_owned()];
-                args.extend(command);
-                spawn_detached(&cfg.terminal, &args);
+                spawn_terminal(&cfg.terminal, &command);
             }
             Err(RecvTimeoutError::Timeout) => {
                 if Instant::now() >= next_poll {

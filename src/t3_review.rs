@@ -1,16 +1,17 @@
 //! Runs one review prompt as a new thread on the local T3 Code server and returns the reply,
 //! or settles a completed review thread. This is the only module that talks to T3 over MCP.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use url::{Host, Url};
 use uuid::Uuid;
@@ -55,14 +56,31 @@ pub struct T3ReviewArgs {
 pub struct RouteEntry {
     pub instance_id: String,
     pub model: String,
-    #[serde(default = "default_true")]
+    #[serde(
+        default = "default_true",
+        deserialize_with = "deserialize_null_as_true"
+    )]
     pub allow_private: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_as_empty_vec")]
     pub options: Vec<Value>,
 }
 
 const fn default_true() -> bool {
     true
+}
+
+fn deserialize_null_as_true<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(true))
+}
+
+fn deserialize_null_as_empty_vec<'de, D>(deserializer: D) -> Result<Vec<Value>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<Vec<Value>>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 impl RouteEntry {
@@ -87,11 +105,48 @@ pub struct McpSession {
     next_id: u64,
 }
 
+const MAX_MCP_BODY_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_READ_PAGES: usize = 500;
+const MAX_ARCHIVE_PAGES: usize = 200;
+
+/// Extracts JSON-RPC payloads from an SSE body (joining multi-line `data:` blocks per event)
+/// or from a plain JSON response body.
+fn parse_mcp_payloads(body: &str, streamed: bool) -> Result<Vec<Value>, GuardError> {
+    let mut payloads = Vec::new();
+    if streamed {
+        let mut current = Vec::new();
+        for raw_line in body.lines() {
+            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+            if line.is_empty() {
+                if !current.is_empty() {
+                    let joined = current.join("\n");
+                    current.clear();
+                    if !joined.trim().is_empty() {
+                        payloads.push(serde_json::from_str(&joined)?);
+                    }
+                }
+            } else if let Some(data) = line.strip_prefix("data:") {
+                current.push(data.strip_prefix(' ').unwrap_or(data));
+            }
+        }
+        if !current.is_empty() {
+            let joined = current.join("\n");
+            if !joined.trim().is_empty() {
+                payloads.push(serde_json::from_str(&joined)?);
+            }
+        }
+    } else if !body.trim().is_empty() {
+        payloads.push(serde_json::from_str(body)?);
+    }
+    Ok(payloads)
+}
+
 impl McpSession {
     pub fn connect(endpoint: String, token: String) -> Result<Self, GuardError> {
-        // Never route localhost MCP traffic (carrying the bearer token) through proxies.
+        // Never route localhost MCP traffic through proxies or follow off-loopback redirects.
         let config = ureq::Agent::config_builder()
             .proxy(None)
+            .max_redirects(0)
             .timeout_global(Some(Duration::from_secs(60)))
             .build();
         let agent = ureq::Agent::new_with_config(config);
@@ -147,25 +202,12 @@ impl McpSession {
             .is_some_and(|ct| ct.contains("text/event-stream"));
         let body = response
             .body_mut()
+            .with_config()
+            .limit(MAX_MCP_BODY_BYTES)
             .read_to_string()
             .map_err(|e| GuardError::t3(format!("MCP response read error: {e}")))?;
 
-        let lines: Vec<&str> = if streamed {
-            body.lines()
-                .filter_map(|line| line.strip_prefix("data:").map(str::trim))
-                .collect()
-        } else {
-            vec![body.as_str()]
-        };
-
-        let mut payloads = Vec::new();
-        for line in lines {
-            if line.trim().is_empty() {
-                continue;
-            }
-            let payload: Value = serde_json::from_str(line)?;
-            payloads.push(payload);
-        }
+        let payloads = parse_mcp_payloads(&body, streamed)?;
 
         for payload in &payloads {
             if payload.get("id").is_some()
@@ -217,6 +259,7 @@ impl McpSession {
         };
         let config = ureq::Agent::config_builder()
             .proxy(None)
+            .max_redirects(0)
             .timeout_global(Some(Duration::from_secs(10)))
             .build();
         let agent = ureq::Agent::new_with_config(config);
@@ -299,11 +342,16 @@ impl ClientSession {
             .and_then(Value::as_str)
             .ok_or_else(|| GuardError::t3("missing sessionId in t3 auth output"))?
             .to_owned();
-        let token = parsed
+        let Some(token) = parsed
             .get("token")
             .and_then(Value::as_str)
-            .ok_or_else(|| GuardError::t3("missing token in t3 auth output"))?
-            .to_owned();
+            .map(ToOwned::to_owned)
+        else {
+            let mut revoke = Command::new(t3);
+            revoke.args(["auth", "session", "revoke", &session_id]);
+            let _ = run_command_captured(&mut revoke, Some(Duration::from_secs(15)));
+            return Err(GuardError::t3("missing token in t3 auth output"));
+        };
         Ok(Self {
             t3: t3.to_owned(),
             session_id,
@@ -520,6 +568,42 @@ fn interrupt_quietly(mcp: &mut dyn McpClient, thread_id: &str, reason: &str) {
     );
 }
 
+/// Panic-safe guard that interrupts a launched T3 thread unless explicitly disarmed.
+struct ThreadGuard<'a> {
+    mcp: &'a mut dyn McpClient,
+    thread_id: String,
+    active: bool,
+}
+
+impl<'a> ThreadGuard<'a> {
+    fn new(mcp: &'a mut dyn McpClient, thread_id: String) -> Self {
+        Self {
+            mcp,
+            thread_id,
+            active: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+
+    fn interrupt_and_disarm(&mut self, reason: &str) {
+        if self.active {
+            self.active = false;
+            interrupt_quietly(self.mcp, &self.thread_id, reason);
+        }
+    }
+}
+
+impl Drop for ThreadGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            interrupt_quietly(self.mcp, &self.thread_id, "fetch guard: reviewer stopped");
+        }
+    }
+}
+
 /// Launches and awaits one read-only project thread on `entry`; returns `(status, reply)`.
 pub fn run_once(
     mcp: &mut dyn McpClient,
@@ -530,6 +614,12 @@ pub fn run_once(
     deadline: Instant,
     stop_flag: &AtomicBool,
 ) -> (String, Option<String>) {
+    if stop_flag.load(Ordering::Relaxed) {
+        return ("interrupted".to_owned(), None);
+    }
+    if Instant::now() >= deadline {
+        return ("timed-out".to_owned(), None);
+    }
     let mut launch_args = serde_json::Map::new();
     if let Some(pid) = project {
         launch_args.insert("projectId".to_owned(), json!(pid));
@@ -572,6 +662,8 @@ pub fn run_once(
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
 
+    let mut guard = ThreadGuard::new(mcp, thread.clone());
+
     emit(&json!({
         "event": "launched",
         "threadId": thread,
@@ -584,15 +676,21 @@ pub fn run_once(
     if args.open
         && project.is_some()
         && let Some(ws) = args.workspace.as_deref()
+        && let Ok(mut child) = Command::new(&args.t3)
+            .args(["app", ws])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
     {
-        let mut cmd = Command::new(&args.t3);
-        cmd.args(["app", ws]);
-        let _ = run_command_captured(&mut cmd, Some(Duration::from_secs(10)));
+        thread::spawn(move || {
+            let _ = child.wait();
+        });
     }
 
     loop {
         if stop_flag.load(Ordering::Relaxed) {
-            interrupt_quietly(mcp, &thread, "fetch guard: reviewer stopped");
+            guard.interrupt_and_disarm("fetch guard: reviewer stopped");
             return ("interrupted".to_owned(), None);
         }
         let mut wait_args = serde_json::Map::new();
@@ -602,14 +700,10 @@ pub fn run_once(
         }
         wait_args.insert("timeoutMs".to_owned(), json!(WAIT_SLICE_MS));
 
-        let waited = match mcp.call("t3_thread_wait", Value::Object(wait_args)) {
+        let waited = match guard.mcp.call("t3_thread_wait", Value::Object(wait_args)) {
             Ok(v) => v,
             Err(problem) => {
-                interrupt_quietly(
-                    mcp,
-                    &thread,
-                    &format!("fetch guard: review failed ({problem})"),
-                );
+                guard.interrupt_and_disarm(&format!("fetch guard: review failed ({problem})"));
                 return (format!("wait failed: {problem}"), None);
             }
         };
@@ -630,20 +724,17 @@ pub fn run_once(
                 .unwrap_or("unknown")
                 .to_owned();
             if !TERMINAL_STATUSES.contains(&status.as_str()) {
-                interrupt_quietly(
-                    mcp,
-                    &thread,
-                    &format!("fetch guard: non-terminal status {status}"),
-                );
+                guard.interrupt_and_disarm(&format!("fetch guard: non-terminal status {status}"));
                 return (status, None);
             }
-            match final_reply(mcp, &thread, run.as_deref()) {
+            guard.disarm();
+            match final_reply(guard.mcp, &thread, run.as_deref(), deadline, stop_flag) {
                 Ok(reply) => return (status, reply),
                 Err(problem) => return (format!("wait failed: {problem}"), None),
             }
         }
         if Instant::now() >= deadline {
-            interrupt_quietly(mcp, &thread, "fetch guard: the review timed out");
+            guard.interrupt_and_disarm("fetch guard: the review timed out");
             return ("timed-out".to_owned(), None);
         }
     }
@@ -654,6 +745,8 @@ pub fn final_reply(
     mcp: &mut dyn McpClient,
     thread: &str,
     run: Option<&str>,
+    deadline: Instant,
+    stop_flag: &AtomicBool,
 ) -> Result<Option<String>, GuardError> {
     let resp = mcp.call(
         "t3_thread_read",
@@ -686,11 +779,19 @@ pub fn final_reply(
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
+        let mut prev_offset: u64 = 0;
+        let mut pages_read: usize = 0;
         while item
             .get("textTruncated")
             .and_then(Value::as_bool)
             .unwrap_or(false)
         {
+            if stop_flag.load(Ordering::Relaxed)
+                || Instant::now() >= deadline
+                || pages_read >= MAX_READ_PAGES
+            {
+                break;
+            }
             let Some(item_id) = item
                 .get("itemId")
                 .and_then(Value::as_str)
@@ -698,10 +799,14 @@ pub fn final_reply(
             else {
                 break;
             };
-            let next_offset = item
-                .get("nextTextOffset")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
+            let Some(next_offset) = item.get("nextTextOffset").and_then(Value::as_u64) else {
+                break;
+            };
+            if next_offset <= prev_offset {
+                break;
+            }
+            prev_offset = next_offset;
+            pages_read += 1;
             let page_resp = mcp.call(
                 "t3_thread_read",
                 json!({
@@ -780,6 +885,10 @@ pub fn run_review(
         .collect();
 
     for entry in &candidates {
+        if stop_flag.load(Ordering::Relaxed) {
+            emit(&json!({"event": "result", "status": "interrupted", "reply": Value::Null}));
+            return Ok(());
+        }
         let (status, reply) = run_once(
             &mut mcp,
             args,
@@ -837,15 +946,27 @@ pub fn settle(args: &T3ReviewArgs, thread_id: &str) -> Result<(), GuardError> {
 
 /// Archives every active thread whose title contains `title_mark` (for red-team harness cleanup).
 pub fn archive_by_title(args: &T3ReviewArgs, title_mark: &str) -> Result<usize, GuardError> {
+    let trimmed = title_mark.trim();
+    if trimmed.len() < 4 {
+        return Err(GuardError::t3(
+            "--archive-title must be at least 4 non-whitespace characters",
+        ));
+    }
     let client = ClientSession::issue(&args.t3, 10)?;
     let endpoint = format!("{}/mcp", server_origin(&args.t3_home)?);
     let mut mcp = McpSession::connect(endpoint, client.token.clone())?;
     let mut archived = 0usize;
+    let mut seen_ids: HashSet<String> = HashSet::new();
     let mut cursor: Option<Value> = Some(json!(0));
+    let mut pages = 0usize;
     while let Some(c) = cursor {
+        if pages >= MAX_ARCHIVE_PAGES {
+            break;
+        }
+        pages += 1;
         let page = mcp.call(
             "t3_thread_list",
-            json!({"allProjects": true, "titleContains": title_mark, "limit": 100, "cursor": c}),
+            json!({"allProjects": true, "titleContains": trimmed, "limit": 100, "cursor": c}),
         )?;
         let mut archived_on_page = 0usize;
         if let Some(threads) = page.get("threads").and_then(Value::as_array) {
@@ -855,12 +976,15 @@ pub fn archive_by_title(args: &T3ReviewArgs, title_mark: &str) -> Result<usize, 
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 let title = thread.get("title").and_then(Value::as_str).unwrap_or("");
-                if already || !title.contains(title_mark) {
+                if already || !title.contains(trimmed) {
                     continue;
                 }
                 let Some(tid) = thread.get("threadId").and_then(Value::as_str) else {
                     continue;
                 };
+                if !seen_ids.insert(tid.to_owned()) {
+                    continue;
+                }
                 if matches!(
                     thread.get("status").and_then(Value::as_str),
                     Some("running" | "waiting" | "starting" | "queued")
@@ -889,11 +1013,6 @@ pub fn archive_by_title(args: &T3ReviewArgs, title_mark: &str) -> Result<usize, 
 
 /// Entrypoint for `fetch-guard t3-review`.
 pub fn execute(args: &T3ReviewArgs) -> Result<(), GuardError> {
-    let stop_flag = Arc::new(AtomicBool::new(false));
-    let _ = signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&stop_flag));
-    let _ = signal_hook::flag::register(signal_hook::consts::SIGHUP, Arc::clone(&stop_flag));
-    let _ = signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&stop_flag));
-
     if let Some(thread_id) = args.settle.as_deref() {
         return settle(args, thread_id);
     }
@@ -909,6 +1028,21 @@ pub fn execute(args: &T3ReviewArgs) -> Result<(), GuardError> {
     }
     let mut prompt = String::new();
     io::stdin().read_to_string(&mut prompt)?;
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    for sig in [
+        signal_hook::consts::SIGTERM,
+        signal_hook::consts::SIGHUP,
+        signal_hook::consts::SIGINT,
+    ] {
+        // Second signal terminates immediately if the first is blocked inside I/O.
+        let _ = signal_hook::flag::register_conditional_shutdown(
+            sig,
+            128 + sig,
+            Arc::clone(&stop_flag),
+        );
+        let _ = signal_hook::flag::register(sig, Arc::clone(&stop_flag));
+    }
     run_review(args, &prompt, &stop_flag)
 }
 
@@ -996,6 +1130,92 @@ mod tests {
     #[test]
     fn unknown_route_fails() {
         assert!(plan_route(&capabilities(), "nope", "private", None).is_err());
+    }
+
+    #[test]
+    fn route_entries_accept_json_null_options_and_allow_private() {
+        let caps = json!({
+            "providers": [
+                {"providerInstanceId": "codex", "constraints": [], "runtimeModes": ["approval-required"]}
+            ],
+            "routes": [{
+                "name": "cheap-work",
+                "entries": [{
+                    "instanceId": "codex",
+                    "model": "gpt-6-luna",
+                    "allowPrivate": null,
+                    "options": null
+                }],
+                "skipped": []
+            }]
+        });
+        let (candidates, skipped) = plan_route(&caps, "cheap-work", "private", None).unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert!(skipped.is_empty());
+        assert!(candidates[0].allow_private);
+        assert!(candidates[0].options.is_empty());
+    }
+
+    #[test]
+    fn final_reply_breaks_on_non_advancing_offset() {
+        let mut mcp = FakeMcp {
+            calls: Vec::new(),
+            handler: Box::new(|tool, args| {
+                if tool == "t3_thread_read" && args.get("itemId").is_none() {
+                    Ok(json!({
+                        "items": [{
+                            "position": 1,
+                            "itemId": "item-1",
+                            "type": "assistant_message",
+                            "runId": "r-1",
+                            "text": "part1",
+                            "textTruncated": true,
+                            "nextTextOffset": 5
+                        }]
+                    }))
+                } else {
+                    // Server bugs out and returns the same nextTextOffset=5 again.
+                    Ok(json!({
+                        "items": [{
+                            "position": 1,
+                            "itemId": "item-1",
+                            "type": "assistant_message",
+                            "runId": "r-1",
+                            "text": "part2",
+                            "textTruncated": true,
+                            "nextTextOffset": 5
+                        }]
+                    }))
+                }
+            }),
+        };
+        let stop = AtomicBool::new(false);
+        let reply = final_reply(
+            &mut mcp,
+            "t-1",
+            Some("r-1"),
+            Instant::now() + Duration::from_secs(30),
+            &stop,
+        )
+        .unwrap();
+        assert_eq!(reply.as_deref(), Some("part1part2"));
+        assert_eq!(mcp.calls.len(), 2);
+    }
+
+    #[test]
+    fn sse_joins_multiline_data_events() {
+        let body = "event: message\ndata: {\"jsonrpc\":\"2.0\",\ndata: \"id\":\"1\",\"result\":{\"ok\":true}}\n\n";
+        let parsed = parse_mcp_payloads(body, true).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0]["result"]["ok"], json!(true));
+    }
+
+    #[test]
+    fn archive_by_title_rejects_empty_or_short_mark() {
+        let args = dummy_args();
+        assert!(archive_by_title(&args, "").is_err());
+        assert!(archive_by_title(&args, "   ").is_err());
+        assert!(archive_by_title(&args, "abc").is_err());
     }
 
     type FakeHandler = Box<dyn FnMut(&str, &Value) -> Result<Value, GuardError>>;

@@ -37,9 +37,6 @@ ureq = { version = "3", default-features = false, features = ["rustls", "json"] 
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 
-[dev-dependencies]
-serde_json = "1"
-
 [lints.rust]
 unsafe_code = "forbid"
 rust_2018_idioms = { level = "warn", priority = -1 }

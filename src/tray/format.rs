@@ -3,7 +3,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
-use crate::status::StatusWire;
+use crate::review_prompt::sanitize_line;
+use crate::status::{StatusWire, prefix_chars};
 
 pub const TITLE: &str = "Fetch guard";
 pub const MAX_LINE_WIDTH: usize = 64;
@@ -58,9 +59,33 @@ pub fn clip(text: &str, length: usize) -> String {
 #[must_use]
 pub fn short(sha: Option<&str>) -> &str {
     match sha {
-        Some(s) if !s.is_empty() => &s[..s.len().min(10)],
+        Some(s) if !s.is_empty() => prefix_chars(s, 10),
         _ => "none",
     }
+}
+
+/// Sanitizes untrusted text and escapes `_` as `__` so `DBusMenu` does not turn underscores into
+/// mnemonic accelerators.
+#[must_use]
+pub fn dbus_menu_label(text: &str) -> String {
+    sanitize_line(text, false).replace('_', "__")
+}
+
+/// Sanitizes untrusted text and HTML-escapes `&`, `<`, `>` for freedesktop notification bodies
+/// (which KDE Plasma renders as rich markup).
+#[must_use]
+pub fn escape_notification_body(text: &str) -> String {
+    let clean = sanitize_line(text, false);
+    let mut out = String::with_capacity(clean.len());
+    for ch in clean.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// An LLM verdict on the current range that needs a person.
@@ -669,5 +694,21 @@ mod tests {
         let mut interrupted = wire;
         interrupted.status.llm.interrupted_pid = Some(true);
         assert!(!llm_review_saved(&interrupted));
+    }
+
+    #[test]
+    fn tray_label_and_notification_escaping() {
+        assert_eq!(
+            dbus_menu_label("course_management: \u{202e}evil_file"),
+            "course__management: \\u202eevil__file"
+        );
+        assert_eq!(
+            escape_notification_body("<b>alert & check</b>\x1b[31m"),
+            "&lt;b&gt;alert &amp; check&lt;/b&gt;\\u001b[31m"
+        );
+        assert_eq!(
+            short(Some("日本語コミットハッシュテスト")),
+            "日本語コミットハッシ"
+        );
     }
 }
