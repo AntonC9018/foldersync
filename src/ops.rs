@@ -261,6 +261,14 @@ fn merge_reviewed(repo: &Repo, record: &mut LlmState) -> Result<String, GuardErr
     Ok(record.note.clone().unwrap_or_default())
 }
 
+/// Snapshot captured before showing an interactive review so `apply` / `trust` can verify under
+/// lock that neither the checked-out branch/upstream nor the tag set changed while reading.
+struct ReviewSnapshot {
+    branch: Option<String>,
+    upstream: Option<String>,
+    tags: BTreeMap<String, String>,
+}
+
 /// Integrates the reviewed commit and runs `afterApply` commands.
 pub fn apply(
     repo: &Repo,
@@ -273,7 +281,7 @@ pub fn apply(
 fn apply_checked(
     repo: &Repo,
     target: &str,
-    expected_tags: Option<&BTreeMap<String, String>>,
+    snapshot: Option<&ReviewSnapshot>,
     reviewer: Option<&ReviewerConfig>,
 ) -> Result<(), GuardError> {
     {
@@ -282,6 +290,20 @@ fn apply_checked(
         let tracking = repo.tracking()?;
         let status = read_status(repo);
         check_applicable(&status)?;
+        if let Some(snap) = snapshot {
+            if snap.branch.as_deref() != Some(tracking.branch.as_str())
+                || snap.upstream.as_deref() != Some(tracking.upstream.as_str())
+            {
+                return Err(GuardError::refused(
+                    "checked-out branch or upstream changed since the review; review it again",
+                ));
+            }
+            if repo.tags()? != snap.tags {
+                return Err(GuardError::refused(
+                    "tags changed since the review; review again",
+                ));
+            }
+        }
         let remote = status
             .remote
             .as_deref()
@@ -291,13 +313,6 @@ fn apply_checked(
                 "{} moved since the review; review it again",
                 tracking.upstream
             )));
-        }
-        if let Some(exp_tags) = expected_tags
-            && repo.tags()? != *exp_tags
-        {
-            return Err(GuardError::refused(
-                "tags changed since the review; review again",
-            ));
         }
         let mut new_reviewed = remote.to_owned();
         if status.held > 0 && repo.settings.rebase_held {
@@ -418,26 +433,30 @@ fn trust_checked(
     repo: &Repo,
     commit: &str,
     confirm: bool,
-    expected_tags: Option<&BTreeMap<String, String>>,
+    snapshot: Option<&ReviewSnapshot>,
     reviewer: Option<&ReviewerConfig>,
 ) -> Result<(), GuardError> {
     // Resolve the target commit, tracking branch, and tag snapshot without holding any lock so
     // an unanswered terminal prompt cannot stall background fetches, pushes, or sibling worktrees.
     let tracking_before = repo.tracking()?;
-    let tags_before = match expected_tags {
-        Some(tags) => tags.clone(),
+    let expected_branch = snapshot
+        .and_then(|s| s.branch.clone())
+        .unwrap_or_else(|| tracking_before.branch.clone());
+    let expected_upstream = snapshot
+        .and_then(|s| s.upstream.clone())
+        .unwrap_or_else(|| tracking_before.upstream.clone());
+    let tags_before = match snapshot {
+        Some(s) => s.tags.clone(),
         None => repo.tags()?,
     };
     let Some(sha) = repo.rev(commit) else {
         return Err(GuardError::refused(format!(
-            "{commit} is not a commit in {}",
-            tracking_before.upstream
+            "{commit} is not a commit in {expected_upstream}"
         )));
     };
-    if !repo.is_ancestor(&sha, &tracking_before.upstream) {
+    if !repo.is_ancestor(&sha, &expected_upstream) {
         return Err(GuardError::refused(format!(
-            "{commit} is not a commit in {}",
-            tracking_before.upstream
+            "{commit} is not a commit in {expected_upstream}"
         )));
     }
     if confirm {
@@ -455,9 +474,7 @@ fn trust_checked(
         let _common_lock = repo.common_lock()?;
         let _lock = repo.lock()?;
         let tracking = repo.tracking()?;
-        if tracking.branch != tracking_before.branch
-            || tracking.upstream != tracking_before.upstream
-        {
+        if tracking.branch != expected_branch || tracking.upstream != expected_upstream {
             return Err(GuardError::refused(
                 "checked-out branch or upstream changed during confirmation; inspect and try again",
             ));
@@ -470,7 +487,7 @@ fn trust_checked(
                 tracking.upstream
             )));
         }
-        if (confirm || expected_tags.is_some()) && repo.tags()? != tags_before {
+        if (confirm || snapshot.is_some()) && repo.tags()? != tags_before {
             return Err(GuardError::refused(
                 "tags changed while waiting for confirmation; inspect and try again",
             ));
@@ -796,6 +813,7 @@ pub fn llm_review(
         Err(err) => {
             let was_interrupted = matches!(err, GuardError::Interrupted);
             if let Ok(_lock) = repo.lock() {
+                preserve_settled_on_disk(repo, &mut record);
                 record.state = Some("done".to_owned());
                 record.finished = Some(now_unix());
                 record.verdict = Some("invalid".to_owned());
@@ -834,6 +852,7 @@ pub fn llm_review(
     {
         let _common_lock = repo.common_lock()?;
         let _lock = repo.lock()?;
+        preserve_settled_on_disk(repo, &mut record);
         record.state = Some("done".to_owned());
         record.finished = Some(now_unix());
         record.verdict = Some(
@@ -936,9 +955,26 @@ impl ChildGuard {
         Self { child: Some(child) }
     }
 
-    fn wait(&mut self) -> Result<std::process::ExitStatus, std::io::Error> {
-        let mut child = self.child.take().expect("child already waited");
-        child.wait()
+    /// Polls for child exit while remaining responsive to `stop_flag`. Returns `Ok(None)` if
+    /// `stop_flag` fired before the child exited (leaving the child armed for `terminate`).
+    fn wait_interruptible(
+        &mut self,
+        stop_flag: &AtomicBool,
+    ) -> Result<Option<std::process::ExitStatus>, std::io::Error> {
+        loop {
+            if let Some(child) = self.child.as_mut() {
+                if let Some(status) = child.try_wait()? {
+                    self.child = None;
+                    return Ok(Some(status));
+                }
+            } else {
+                return Ok(None);
+            }
+            if stop_flag.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
     }
 
     /// Gracefully terminates the child's process group with `SIGTERM`, waiting up to 20 s for
@@ -979,19 +1015,26 @@ impl Drop for ChildGuard {
     }
 }
 
-fn persist_reviewer_progress(repo: &Repo, record: &mut LlmState) {
-    // Non-blocking lock so a concurrent slow fetch can never stall the reviewer's stdout loop or
-    // delay Ctrl-C handling; the final write in `llm_review` always persists the complete record.
-    if let Ok(Some(_lock)) = repo.try_lock() {
-        let on_disk = read_llm_state(repo);
-        if on_disk.settled == Some(true)
-            && on_disk.thread_id.is_some()
-            && on_disk.thread_id == record.thread_id
-        {
-            record.settled = Some(true);
-        }
-        let _ = repo.write_state("llm-review.json", record);
+/// Preserves `settled: true` written concurrently by `settle_if_pulled` for the same thread.
+/// Must be called while holding `repo.lock()`.
+fn preserve_settled_on_disk(repo: &Repo, record: &mut LlmState) {
+    let on_disk = read_llm_state(repo);
+    if on_disk.settled == Some(true)
+        && on_disk.thread_id.is_some()
+        && on_disk.thread_id == record.thread_id
+    {
+        record.settled = Some(true);
     }
+}
+
+/// Attempts a non-blocking progress write to `llm-review.json`. Returns `true` when persisted,
+/// or `false` if the lock was contended (caller should retry periodically).
+fn persist_reviewer_progress(repo: &Repo, record: &mut LlmState) -> bool {
+    if let Ok(Some(_lock)) = repo.try_lock() {
+        preserve_settled_on_disk(repo, record);
+        return repo.write_state("llm-review.json", record).is_ok();
+    }
+    false
 }
 
 fn run_reviewer(
@@ -1041,61 +1084,69 @@ fn run_reviewer(
     let mut pending_buf = Vec::new();
     let mut chunk = [0u8; 8192];
     let mut interrupted = false;
+    let mut progress_dirty = false;
+    let mut last_persist_attempt = Instant::now();
 
-    let mut process_line = |raw_line: &[u8]| {
-        let line = String::from_utf8_lossy(raw_line);
-        let Ok(event) = serde_json::from_str::<Value>(&line) else {
-            return;
+    let mut process_line =
+        |raw_line: &[u8], rec: &mut LlmState, dirty: &mut bool, last_attempt: &mut Instant| {
+            let line = String::from_utf8_lossy(raw_line);
+            let Ok(event) = serde_json::from_str::<Value>(&line) else {
+                return;
+            };
+            match event.get("event").and_then(Value::as_str) {
+                Some("launched") => {
+                    // Overwrite all attempt-specific fields so stale values from an earlier failed
+                    // route entry do not leak into the new attempt's state.
+                    rec.thread_id = event
+                        .get("threadId")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned);
+                    rec.run_id = event
+                        .get("runId")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned);
+                    rec.provider = event
+                        .get("provider")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned);
+                    rec.model = event
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned);
+                    *dirty = !persist_reviewer_progress(repo, rec);
+                    *last_attempt = Instant::now();
+                }
+                Some("skipped") => {
+                    let prov = event
+                        .get("provider")
+                        .and_then(Value::as_str)
+                        .unwrap_or("None");
+                    let model = event.get("model").and_then(Value::as_str).unwrap_or("None");
+                    let reason = event
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("None");
+                    rec.skipped
+                        .get_or_insert_with(Vec::new)
+                        .push(format!("{prov}/{model}: {reason}"));
+                    *dirty = !persist_reviewer_progress(repo, rec);
+                    *last_attempt = Instant::now();
+                }
+                Some("result") => {
+                    result_event = Some(event);
+                }
+                _ => {}
+            }
         };
-        match event.get("event").and_then(Value::as_str) {
-            Some("launched") => {
-                // Overwrite all attempt-specific fields so stale values from an earlier failed
-                // route entry do not leak into the new attempt's state.
-                record.thread_id = event
-                    .get("threadId")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned);
-                record.run_id = event
-                    .get("runId")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned);
-                record.provider = event
-                    .get("provider")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned);
-                record.model = event
-                    .get("model")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned);
-                persist_reviewer_progress(repo, record);
-            }
-            Some("skipped") => {
-                let prov = event
-                    .get("provider")
-                    .and_then(Value::as_str)
-                    .unwrap_or("None");
-                let model = event.get("model").and_then(Value::as_str).unwrap_or("None");
-                let reason = event
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .unwrap_or("None");
-                record
-                    .skipped
-                    .get_or_insert_with(Vec::new)
-                    .push(format!("{prov}/{model}: {reason}"));
-                persist_reviewer_progress(repo, record);
-            }
-            Some("result") => {
-                result_event = Some(event);
-            }
-            _ => {}
-        }
-    };
 
     loop {
         if stop_flag.load(Ordering::Relaxed) {
             interrupted = true;
             break;
+        }
+        if progress_dirty && last_persist_attempt.elapsed() >= Duration::from_millis(500) {
+            progress_dirty = !persist_reviewer_progress(repo, record);
+            last_persist_attempt = Instant::now();
         }
         let slice = Timespec {
             tv_sec: 0,
@@ -1115,7 +1166,12 @@ fn run_reviewer(
                     pending_buf.extend_from_slice(&chunk[..n]);
                     while let Some(pos) = pending_buf.iter().position(|&b| b == b'\n') {
                         let line: Vec<u8> = pending_buf.drain(..=pos).collect();
-                        process_line(&line);
+                        process_line(
+                            &line,
+                            record,
+                            &mut progress_dirty,
+                            &mut last_persist_attempt,
+                        );
                     }
                 }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
@@ -1128,14 +1184,19 @@ fn run_reviewer(
         }
         if eof {
             if !pending_buf.is_empty() {
-                process_line(&pending_buf);
+                process_line(
+                    &pending_buf,
+                    record,
+                    &mut progress_dirty,
+                    &mut last_persist_attempt,
+                );
                 pending_buf.clear();
             }
             break;
         }
     }
 
-    if interrupted {
+    if interrupted || stop_flag.load(Ordering::Relaxed) {
         // Reset the flag so a second signal during the 20 s grace window immediately escalates
         // to SIGKILL without leaving the child process group orphaned.
         stop_flag.store(false, Ordering::Relaxed);
@@ -1146,8 +1207,16 @@ fn run_reviewer(
     }
 
     let _ = writer.join();
-    let status = guard.wait()?;
+    let Some(status) = guard.wait_interruptible(stop_flag)? else {
+        stop_flag.store(false, Ordering::Relaxed);
+        guard.terminate(Some(stop_flag));
+        let _ = err_reader.join();
+        return Err(GuardError::Interrupted);
+    };
     let errors = err_reader.join().unwrap_or_default();
+    if stop_flag.load(Ordering::Relaxed) {
+        return Err(GuardError::Interrupted);
+    }
     let failed = !status.success();
 
     let Some(res) = result_event else {
@@ -1485,6 +1554,13 @@ pub fn review(
     print_files: bool,
     reviewer: Option<&ReviewerConfig>,
 ) -> Result<i32, GuardError> {
+    // Capture tags BEFORE `read_status` so any tag fetched concurrently between reading status
+    // and entering the interactive menu fails closed; defer errors until after `status.error`.
+    let tags_before = if !print_files && editor.is_none() {
+        Some(repo.tags())
+    } else {
+        None
+    };
     let status = read_status(repo);
     if print_files {
         let files = build_review_files(repo, &status, None)?;
@@ -1518,11 +1594,15 @@ pub fn review(
         return Ok(if status.rewritten { 2 } else { 0 });
     }
 
-    let tags_before = repo.tags()?;
     show_review(repo, &status);
     if status.error.is_some() || !(status.pending() || status.behind > 0) {
         return Ok(0);
     }
+    let snapshot = ReviewSnapshot {
+        branch: status.branch.clone(),
+        upstream: status.upstream.clone(),
+        tags: tags_before.transpose()?.unwrap_or_default(),
+    };
 
     let flagged_paths: Vec<String> = status
         .incoming
@@ -1593,11 +1673,11 @@ pub fn review(
             }
             "f" => println!("No incoming commit is flagged."),
             "a" => {
-                apply_checked(repo, remote, Some(&tags_before), reviewer)?;
+                apply_checked(repo, remote, Some(&snapshot), reviewer)?;
                 return Ok(0);
             }
             "t" => {
-                trust_checked(repo, remote, false, Some(&tags_before), reviewer)?;
+                trust_checked(repo, remote, false, Some(&snapshot), reviewer)?;
                 return Ok(0);
             }
             "q" => return Ok(if status.rewritten { 2 } else { 0 }),
