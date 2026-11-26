@@ -135,7 +135,7 @@ impl FetchGuardTray {
             items.push(
                 StandardItem {
                     label: "Review the diff…".to_owned(),
-                    enabled: s.error.is_none(),
+                    enabled: s.error.is_none() && (repo.pending || s.behind > 0),
                     activate: Box::new(move |_| {
                         let _ = tx.send(TrayEvent::ReviewInEditor {
                             name: name_c.clone(),
@@ -154,7 +154,7 @@ impl FetchGuardTray {
             let cli = self.cfg.cli.clone();
             let path_c = path.clone();
             let remote_c = remote.clone();
-            let label = if s.manual_apply {
+            let label = if s.has_after_apply {
                 "Apply and switch…"
             } else {
                 "Apply…"
@@ -179,15 +179,22 @@ impl FetchGuardTray {
         }
 
         // Trust / Mark reviewed…
-        if s.error.is_none() && (s.rewritten || (s.held > 0 && s.behind > 0)) {
+        if s.error.is_none()
+            && !remote.is_empty()
+            && (s.rewritten
+                || (s.held > 0 && s.behind > 0)
+                || (!s.tags.is_empty() && !repo.can_apply))
+        {
             let tx = self.tx.clone();
             let cli = self.cfg.cli.clone();
             let path_c = path.clone();
             let remote_c = remote;
             let label = if s.rewritten {
                 "Trust after the rewrite…"
-            } else {
+            } else if s.held > 0 && s.behind > 0 {
                 "Mark reviewed (integrate by hand)…"
+            } else {
+                "Mark tags reviewed…"
             };
             items.push(
                 StandardItem {
@@ -668,6 +675,39 @@ fn systemd_run_base_args() -> Vec<String> {
     args
 }
 
+/// Launches an editor in its own systemd transient unit so restarting `fetch-guard-indicator`
+/// (e.g. during `nixos-rebuild switch`) never kills VS Code, and blocking editors (`code --wait`,
+/// `kate`) are never killed by a capture timeout.
+fn spawn_editor_isolated(editor_cmd: &str, files: &[String]) -> Result<(), String> {
+    let parts =
+        shlex::split(editor_cmd).ok_or_else(|| format!("invalid editor command: {editor_cmd}"))?;
+    let Some((program, rest)) = parts.split_first() else {
+        return Err("empty editor command".to_owned());
+    };
+    let mut unit_args = systemd_run_base_args();
+    unit_args.push("--".to_owned());
+    unit_args.push(program.clone());
+    unit_args.extend(rest.iter().cloned());
+    unit_args.extend(files.iter().cloned());
+    let systemd_ok = Command::new("systemd-run")
+        .args(&unit_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|st| st.success());
+    if systemd_ok {
+        return Ok(());
+    }
+    let mut direct_args: Vec<String> = rest.to_vec();
+    direct_args.extend(files.iter().cloned());
+    if spawn_reaped(program, &direct_args) {
+        Ok(())
+    } else {
+        Err(format!("failed to start {program}"))
+    }
+}
+
 /// Launches an interactive terminal in its own systemd transient unit so restarting the tray unit
 /// does not kill a running `apply` or `trust` session; waits on `systemd-run`'s exit status in a
 /// helper thread and falls back to launching the terminal directly if `systemd-run` fails.
@@ -853,10 +893,15 @@ pub fn run() -> Result<(), GuardError> {
                 let editor_c = cfg.editor.clone();
                 thread::spawn(move || {
                     let mut cmd = Command::new(&cli_c);
-                    cmd.args(["review", &path, "--editor", &editor_c]);
+                    cmd.args(["review", &path, "--print-files"]);
                     let error = match run_command_captured(&mut cmd, Some(Duration::from_secs(30)))
                     {
-                        Ok(out) if matches!(out.code, Some(0 | 2)) => None,
+                        Ok(out) if matches!(out.code, Some(0 | 2)) => {
+                            match serde_json::from_str::<Vec<String>>(&out.stdout) {
+                                Ok(files) => spawn_editor_isolated(&editor_c, &files).err(),
+                                Err(err) => Some(format!("invalid review file list: {err}")),
+                            }
+                        }
                         Ok(out) => Some(out.stderr_tail().unwrap_or_else(|| {
                             format!(
                                 "{cli_c} exited with {}",

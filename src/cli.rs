@@ -53,6 +53,9 @@ pub enum Command {
         /// Write sanitized .diff file(s) and open them with CMD
         #[arg(long)]
         editor: Option<String>,
+        /// Write sanitized .diff file(s) and print their paths as JSON (used by the tray)
+        #[arg(long, hide = true)]
+        print_files: bool,
         /// Wait for Enter before exiting
         #[arg(long)]
         pause: bool,
@@ -292,11 +295,21 @@ fn dispatch(cli: Cli) -> Result<i32, GuardError> {
             }
             Ok(0)
         }
-        Command::Review { repo, editor, .. } => {
+        Command::Review {
+            repo,
+            editor,
+            print_files,
+            ..
+        } => {
             let config = load_config(config_path.as_deref())?;
             let repos = discover(&config);
             let chosen = select(&repos, &[repo])?;
-            review(chosen[0], editor.as_deref(), Some(&config.reviewer))
+            review(
+                chosen[0],
+                editor.as_deref(),
+                print_files,
+                Some(&config.reviewer),
+            )
         }
         Command::Apply { repo, commit, .. } => {
             let config = load_config(config_path.as_deref())?;

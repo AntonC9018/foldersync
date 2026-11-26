@@ -446,6 +446,7 @@ mod tests {
             path: format!("/tmp/{name}"),
             name: name.to_owned(),
             manual_apply: false,
+            has_after_apply: false,
             rebase_held: false,
             t3_auto_pull: false,
             branch: Some("main".to_owned()),

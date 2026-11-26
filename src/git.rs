@@ -618,18 +618,28 @@ fn resolve_local_remote(repo_dir: &Path, raw: &str) -> Option<PathBuf> {
 /// to an external LLM reviewer or saving it in prompt history.
 #[must_use]
 pub fn sanitize_remote_url(raw: &str) -> String {
+    // Git remote-helper syntax: `<helper>::<inner-url>` (e.g. `gcrypt::https://user:pass@host/repo`).
+    if let Some((helper, inner)) = raw.split_once("::")
+        && !helper.is_empty()
+        && !helper.contains('/')
+        && !helper.contains(':')
+    {
+        return format!("{helper}::{}", sanitize_remote_url(inner));
+    }
     if raw.contains("://") {
         if let Ok(mut parsed) = Url::parse(raw) {
-            if matches!(parsed.scheme(), "http" | "https" | "ssh" | "git" | "ftp") {
+            if parsed.scheme() == "file" {
+                return raw.to_owned();
+            }
+            if !parsed.cannot_be_a_base() {
                 let _ = parsed.set_username("");
                 let _ = parsed.set_password(None);
                 parsed.set_query(None);
                 parsed.set_fragment(None);
                 return parsed.to_string();
             }
-            return raw.to_owned();
         }
-        // Fallback for malformed scheme URLs carrying userinfo before host.
+        // Fallback for malformed or opaque scheme URLs carrying userinfo before host.
         if let Some(scheme_end) = raw.find("://") {
             let after_scheme = &raw[scheme_end + 3..];
             let auth_end = after_scheme
@@ -645,15 +655,16 @@ pub fn sanitize_remote_url(raw: &str) -> String {
         }
     }
     // SCP-like syntax: `user[:pass]@host:path` -> preserve literal `git@`, strip any other userinfo.
-    if let Some(colon) = raw.find(':')
-        && !raw[..colon].contains('/')
-        && let Some((userinfo, host_and_path)) = raw.split_once('@')
-        && !userinfo.contains('/')
+    // Split on the LAST `@` before the first `/` so passwords containing `@` cannot leak.
+    let first_slash = raw.find('/').unwrap_or(raw.len());
+    let prefix = &raw[..first_slash];
+    if prefix.contains(':')
+        && let Some((userinfo, host_and_colon)) = prefix.rsplit_once('@')
     {
         if userinfo == "git" {
             return raw.to_owned();
         }
-        return host_and_path.to_owned();
+        return format!("{host_and_colon}{}", &raw[first_slash..]);
     }
     raw.to_owned()
 }
@@ -842,6 +853,22 @@ mod tests {
         assert_eq!(
             sanitize_remote_url("user:secret@github.com:org/repo.git"),
             "github.com:org/repo.git"
+        );
+        assert_eq!(
+            sanitize_remote_url("alice:p@ss@github.com:org/repo.git"),
+            "github.com:org/repo.git"
+        );
+        assert_eq!(
+            sanitize_remote_url("git+https://user:tok@github.com/org/repo.git?x=1"),
+            "git+https://github.com/org/repo.git"
+        );
+        assert_eq!(
+            sanitize_remote_url("sftp://user:pass@host.example/repo.git"),
+            "sftp://host.example/repo.git"
+        );
+        assert_eq!(
+            sanitize_remote_url("gcrypt::https://user:secret@host.example/repo.git?k=1"),
+            "gcrypt::https://host.example/repo.git"
         );
         assert_eq!(sanitize_remote_url("/tmp/bare.git"), "/tmp/bare.git");
     }

@@ -757,6 +757,9 @@ pub fn run_once(
                 return (status, None);
             }
             guard.disarm();
+            if status != "completed" {
+                return (status, None);
+            }
             match final_reply(guard.mcp, &thread, run.as_deref(), deadline, stop_flag) {
                 Ok(reply) => return (status, reply),
                 Err(problem) => {
@@ -831,8 +834,12 @@ pub fn final_reply(
         let Some(earlier) = resp.get("earlierPosition").and_then(Value::as_i64) else {
             break;
         };
-        if before_pos.is_some_and(|prev| earlier >= prev) {
-            break;
+        if let Some(prev) = before_pos
+            && earlier >= prev
+        {
+            return Err(GuardError::t3(format!(
+                "thread message pagination earlierPosition did not advance ({earlier} >= {prev})"
+            )));
         }
         before_pos = Some(earlier);
     }
@@ -1342,6 +1349,61 @@ mod tests {
         .unwrap();
         assert_eq!(reply.as_deref(), Some("first-part\n\nsecond-part"));
         assert_eq!(mcp.calls.len(), 2);
+    }
+
+    #[test]
+    fn final_reply_fails_closed_on_non_advancing_earlier_position() {
+        let mut mcp = FakeMcp {
+            calls: Vec::new(),
+            handler: Box::new(|_, _| {
+                Ok(json!({
+                    "items": [],
+                    "earlierPosition": 100
+                }))
+            }),
+        };
+        let stop = AtomicBool::new(false);
+        let err = final_reply(
+            &mut mcp,
+            "t-1",
+            Some("r-1"),
+            Instant::now() + Duration::from_secs(30),
+            &stop,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("did not advance"), "{err}");
+        assert_eq!(mcp.calls.len(), 2);
+    }
+
+    #[test]
+    fn non_completed_terminal_status_skips_final_reply_and_does_not_fallback() {
+        let mut mcp = FakeMcp {
+            calls: Vec::new(),
+            handler: Box::new(|tool, _| match tool {
+                "orchestrator_capabilities" => Ok(capabilities()),
+                "t3_project_list" => Ok(json!({"projects": [], "nextCursor": null})),
+                "t3_thread_launch" => Ok(json!({"threadId": "t-cancel", "runId": "r-cancel"})),
+                "t3_thread_wait" => Ok(json!({"timedOut": false, "status": "cancelled"})),
+                "t3_thread_read" => Err(GuardError::t3("should not read cancelled run")),
+                _ => Ok(json!({})),
+            }),
+        };
+        let stop = AtomicBool::new(false);
+        run_review_with_mcp(
+            &mut mcp,
+            &dummy_args(),
+            "prompt",
+            Instant::now() + Duration::from_secs(60),
+            &stop,
+        )
+        .unwrap();
+        assert!(!mcp.calls.iter().any(|(t, _)| t == "t3_thread_read"));
+        let launches = mcp
+            .calls
+            .iter()
+            .filter(|(t, _)| t == "t3_thread_launch")
+            .count();
+        assert_eq!(launches, 1);
     }
 
     #[test]

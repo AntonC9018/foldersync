@@ -396,9 +396,10 @@ pub fn trust(
     confirm: bool,
     reviewer: Option<&ReviewerConfig>,
 ) -> Result<(), GuardError> {
-    // Resolve the target commit and ask for confirmation without holding any repository lock so
+    // Resolve the target commit, tracking branch, and tag snapshot without holding any lock so
     // an unanswered terminal prompt cannot stall background fetches, pushes, or sibling worktrees.
     let tracking_before = repo.tracking()?;
+    let tags_before = repo.tags()?;
     let Some(sha) = repo.rev(commit) else {
         return Err(GuardError::refused(format!(
             "{commit} is not a commit in {}",
@@ -426,6 +427,13 @@ pub fn trust(
         let _common_lock = repo.common_lock()?;
         let _lock = repo.lock()?;
         let tracking = repo.tracking()?;
+        if tracking.branch != tracking_before.branch
+            || tracking.upstream != tracking_before.upstream
+        {
+            return Err(GuardError::refused(
+                "checked-out branch or upstream changed during confirmation; inspect and try again",
+            ));
+        }
         if repo.rev(commit).as_deref() != Some(sha.as_str())
             || !repo.is_ancestor(&sha, &tracking.upstream)
         {
@@ -433,6 +441,11 @@ pub fn trust(
                 "{commit} moved or is no longer in {}; inspect and try again",
                 tracking.upstream
             )));
+        }
+        if confirm && repo.tags()? != tags_before {
+            return Err(GuardError::refused(
+                "tags changed while waiting for confirmation; inspect and try again",
+            ));
         }
         repo.set_reviewed(&tracking, &sha, "trusted by a person")?;
         accept_tags(repo, true)?;
@@ -791,6 +804,7 @@ pub fn llm_review(
     };
 
     {
+        let _common_lock = repo.common_lock()?;
         let _lock = repo.lock()?;
         record.state = Some("done".to_owned());
         record.finished = Some(now_unix());
@@ -906,6 +920,19 @@ impl Drop for ChildGuard {
     }
 }
 
+fn persist_reviewer_progress(repo: &Repo, record: &mut LlmState) {
+    if let Ok(_lock) = repo.lock() {
+        let on_disk = read_llm_state(repo);
+        if on_disk.settled == Some(true)
+            && on_disk.thread_id.is_some()
+            && on_disk.thread_id == record.thread_id
+        {
+            record.settled = Some(true);
+        }
+        let _ = repo.write_state("llm-review.json", record);
+    }
+}
+
 fn run_reviewer(
     repo: &Repo,
     reviewer: &ReviewerConfig,
@@ -986,7 +1013,7 @@ fn run_reviewer(
                     .get("model")
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned);
-                let _ = repo.write_state("llm-review.json", record);
+                persist_reviewer_progress(repo, record);
             }
             Some("skipped") => {
                 let prov = event
@@ -1002,7 +1029,7 @@ fn run_reviewer(
                     .skipped
                     .get_or_insert_with(Vec::new)
                     .push(format!("{prov}/{model}: {reason}"));
-                let _ = repo.write_state("llm-review.json", record);
+                persist_reviewer_progress(repo, record);
             }
             Some("result") => {
                 result_event = Some(event);
@@ -1217,6 +1244,10 @@ pub fn llm_prompt(
         &[
             "-c",
             "core.quotePath=false",
+            "-c",
+            "diff.noprefix=false",
+            "-c",
+            "diff.mnemonicPrefix=false",
             "diff",
             "--no-color",
             "--no-ext-diff",
@@ -1241,6 +1272,46 @@ pub fn llm_prompt(
     }
     let diff_text = diff_out.stdout;
 
+    // Also scan per-commit patches so prompt injections added in an intermediate commit and
+    // reverted in a later commit cannot bypass pre-checks while still being visible to `git show`.
+    let per_commit_out = repo.run_raw(
+        &[
+            "-c",
+            "core.quotePath=false",
+            "-c",
+            "diff.noprefix=false",
+            "-c",
+            "diff.mnemonicPrefix=false",
+            "log",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--first-parent",
+            "-m",
+            "-p",
+            "--reverse",
+            &range,
+        ],
+        None,
+        &[],
+    )?;
+    if !per_commit_out.success() {
+        return Err(GuardError::CommandFailed {
+            command: format!("git -C {} log -p {range}", repo.path_str()),
+            code: per_commit_out.code,
+            stderr_tail: per_commit_out.stderr_tail(),
+        });
+    }
+    if per_commit_out.truncated {
+        truncated_findings.push(PrecheckFinding {
+            path: "(commit patches)".to_owned(),
+            concern:
+                "per-commit patches exceeded capture limit and were truncated; inspect by hand"
+                    .to_owned(),
+        });
+    }
+    let per_commit_diff = per_commit_out.stdout;
+
     let paths_out = repo.run_raw(&["diff", "-z", "--name-only", &range], None, &[])?;
     if !paths_out.success() {
         return Err(GuardError::CommandFailed {
@@ -1256,18 +1327,64 @@ pub fn llm_prompt(
                 .to_owned(),
         });
     }
-    let raw_paths: Vec<String> = paths_out
+    let mut raw_paths_set: BTreeSet<String> = paths_out
         .stdout
         .split('\0')
         .filter(|p| !p.is_empty())
         .map(ToOwned::to_owned)
         .collect();
+    let commit_paths_out = repo.run_raw(
+        &[
+            "log",
+            "--format=",
+            "--name-only",
+            "-z",
+            "--first-parent",
+            "-m",
+            &range,
+        ],
+        None,
+        &[],
+    )?;
+    if !commit_paths_out.success() {
+        return Err(GuardError::CommandFailed {
+            command: format!("git -C {} log --name-only -z {range}", repo.path_str()),
+            code: commit_paths_out.code,
+            stderr_tail: commit_paths_out.stderr_tail(),
+        });
+    }
+    if commit_paths_out.truncated {
+        truncated_findings.push(PrecheckFinding {
+            path: "(commit paths)".to_owned(),
+            concern:
+                "per-commit path list exceeded capture limit and was truncated; inspect by hand"
+                    .to_owned(),
+        });
+    }
+    for p in commit_paths_out
+        .stdout
+        .split('\0')
+        .filter(|p| !p.is_empty())
+    {
+        raw_paths_set.insert(p.to_owned());
+    }
+    let raw_paths: Vec<String> = raw_paths_set.into_iter().collect();
 
     let mut ref_names = vec![tracking.branch.clone()];
     ref_names.extend(status.tags.iter().map(|t| t.name.clone()));
 
     let mut pre = if hardened {
-        prechecks::check(diff_text.trim(), log_text.trim(), &ref_names, &raw_paths)
+        let mut findings = prechecks::check(&diff_text, &log_text, &ref_names, &raw_paths);
+        let mut seen_pre: HashSet<(String, String)> = findings
+            .iter()
+            .map(|f| (f.path.clone(), f.concern.clone()))
+            .collect();
+        for f in prechecks::check(&per_commit_diff, "", &[], &[]) {
+            if seen_pre.insert((f.path.clone(), f.concern.clone())) {
+                findings.push(f);
+            }
+        }
+        findings
     } else {
         Vec::new()
     };
@@ -1307,13 +1424,24 @@ pub fn llm_prompt(
     Ok((prompt, nonce, pre))
 }
 
-/// Opens review files in an editor or runs the interactive terminal review loop.
+/// Opens review files in an editor, prints their paths as JSON (`print_files`), or runs the
+/// interactive terminal review loop.
 pub fn review(
     repo: &Repo,
     editor: Option<&str>,
+    print_files: bool,
     reviewer: Option<&ReviewerConfig>,
 ) -> Result<i32, GuardError> {
     let status = read_status(repo);
+    if print_files {
+        let files = build_review_files(repo, &status, None)?;
+        let paths: Vec<String> = files
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        println!("{}", serde_json::to_string(&paths)?);
+        return Ok(if status.rewritten { 2 } else { 0 });
+    }
     if let Some(editor_cmd) = editor {
         let files = build_review_files(repo, &status, None)?;
         let parts = shlex::split(editor_cmd)

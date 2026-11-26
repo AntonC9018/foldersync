@@ -106,6 +106,8 @@ pub struct Status {
     pub path: String,
     pub name: String,
     pub manual_apply: bool,
+    #[serde(default)]
+    pub has_after_apply: bool,
     pub rebase_held: bool,
     pub t3_auto_pull: bool,
     pub branch: Option<String>,
@@ -259,19 +261,29 @@ struct TagsSnapshot {
     tags: BTreeMap<String, String>,
 }
 
+/// Reads `(state, starttime)` from Linux `/proc/<pid>/stat` (fields 3 and 22) to detect zombies
+/// and recycled PIDs.
+#[must_use]
+pub fn process_stat(pid: u32) -> Option<(char, u64)> {
+    let content = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // `comm` (field 2) is enclosed in parentheses and may contain spaces or `)`; find the last `)`.
+    let after_comm = content.rsplit_once(')')?.1;
+    let mut fields = after_comm.split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    // Field 3 (`state`) was consumed above; field 22 (`starttime`) is 18 fields later.
+    let starttime = fields.nth(18)?.parse::<u64>().ok()?;
+    Some((state, starttime))
+}
+
 /// Reads the Linux `/proc/<pid>/stat` process start time (field 22, clock ticks since boot)
 /// to distinguish a live process from a recycled PID.
 #[must_use]
 pub fn process_start_time(pid: u32) -> Option<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // `comm` (field 2) is enclosed in parentheses and may contain spaces or `)`; find the last `)`.
-    let after_comm = stat.rsplit_once(')')?.1;
-    // Field 3 (`state`) is index 0 after `)`; field 22 (`starttime`) is index 19.
-    after_comm.split_whitespace().nth(19)?.parse::<u64>().ok()
+    process_stat(pid).map(|(_, start)| start)
 }
 
-/// Returns true if a process with `pid` currently exists (treating `EPERM` as alive) and, when
-/// `expected_start` is known and `/proc/<pid>/stat` is readable, has not been recycled.
+/// Returns true if a non-zombie process with `pid` belonging to this user currently exists and,
+/// when `expected_start` is known, has not been recycled.
 #[must_use]
 pub fn pid_alive(pid: Option<u32>, expected_start: Option<u64>) -> bool {
     let Some(raw) = pid else {
@@ -283,19 +295,26 @@ pub fn pid_alive(pid: Option<u32>, expected_start: Option<u64>) -> bool {
     let Some(typed_pid) = Pid::from_raw(raw_i32) else {
         return false;
     };
-    let exists = matches!(
-        test_kill_process(typed_pid),
-        Ok(()) | Err(rustix::io::Errno::PERM)
-    );
-    if !exists {
+    // Require `Ok(())` (same UID / signalable); `EPERM` belongs to another user's recycled PID.
+    if test_kill_process(typed_pid).is_err() {
         return false;
     }
-    if let Some(exp) = expected_start
-        && let Some(actual) = process_start_time(raw)
-    {
-        return actual == exp;
+    match process_stat(raw) {
+        Some((state, actual)) => {
+            if matches!(state, 'Z' | 'X' | 'x') {
+                return false;
+            }
+            if let Some(exp) = expected_start {
+                return actual == exp;
+            }
+            true
+        }
+        None => {
+            // If `/proc` is readable for ourselves, a missing `/proc/<pid>/stat` means the target
+            // exited or is inaccessible; fail closed when we expected a known start time.
+            !(expected_start.is_some() && process_stat(std::process::id()).is_some())
+        }
     }
-    true
 }
 
 /// Reads `llm-review.json` leniently so a single unexpected field type never clears the record.
@@ -324,6 +343,7 @@ pub fn read_status(repo: &Repo) -> Status {
         path: repo.path_str().to_owned(),
         name: repo.name.clone(),
         manual_apply: repo.settings.manual_apply,
+        has_after_apply: !repo.settings.after_apply.is_empty(),
         rebase_held: repo.settings.rebase_held,
         t3_auto_pull: repo.t3_auto_pull,
         branch: None,

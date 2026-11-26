@@ -623,6 +623,29 @@ pub fn refresh_open_review_files(repo: &Repo) {
     }
 }
 
+const TRUNCATED_BANNER: &str =
+    "# [WARNING: diff output exceeded capture limit and was truncated; inspect with git]\n";
+
+fn run_diff_capture(repo: &Repo, args: &[&str]) -> Result<(String, bool), GuardError> {
+    let out = repo.run_raw(args, None, &[])?;
+    if !out.success() {
+        return Err(GuardError::CommandFailed {
+            command: format!("git -C {} {}", repo.path_str(), args.join(" ")),
+            code: out.code,
+            stderr_tail: out.stderr_tail(),
+        });
+    }
+    Ok((out.stdout, out.truncated))
+}
+
+fn format_diff_file(header: &str, body: &str, truncated: bool) -> String {
+    if truncated {
+        format!("{header}{TRUNCATED_BANNER}\n{body}\n{TRUNCATED_BANNER}")
+    } else {
+        format!("{header}{body}")
+    }
+}
+
 /// Writes sanitized `.diff` file(s) for an editor review and returns their paths.
 pub fn build_review_files(
     repo: &Repo,
@@ -648,13 +671,20 @@ pub fn build_review_files(
     let header = review_header(repo, status);
 
     if status.rewritten {
-        let diff_out = if let Some(reviewed) = status.reviewed.as_deref() {
+        let (diff_out, truncated) = if let Some(reviewed) = status.reviewed.as_deref() {
             let range = format!("{reviewed}..{remote}");
-            repo.run_raw(
+            run_diff_capture(
+                repo,
                 &[
                     "--no-pager",
                     "-c",
                     "color.ui=never",
+                    "-c",
+                    "core.quotePath=false",
+                    "-c",
+                    "diff.noprefix=false",
+                    "-c",
+                    "diff.mnemonicPrefix=false",
                     "diff",
                     "--no-ext-diff",
                     "--no-textconv",
@@ -662,15 +692,15 @@ pub fn build_review_files(
                     "--patch",
                     &range,
                 ],
-                None,
-                &[],
             )?
-            .stdout
         } else {
-            String::new()
+            (String::new(), false)
         };
         let path = target_dir.join(format!("{prefix}-rewrite.diff"));
-        write_private_file(&path, &format!("{header}{}", sanitize_text(&diff_out)))?;
+        write_private_file(
+            &path,
+            &format_diff_file(&header, &sanitize_text(&diff_out), truncated),
+        )?;
         return Ok(vec![path]);
     }
 
@@ -685,6 +715,12 @@ pub fn build_review_files(
         "--no-pager",
         "-c",
         "color.ui=never",
+        "-c",
+        "core.quotePath=false",
+        "-c",
+        "diff.noprefix=false",
+        "-c",
+        "diff.mnemonicPrefix=false",
         "log",
         "--no-ext-diff",
         "--no-textconv",
@@ -696,35 +732,34 @@ pub fn build_review_files(
     for ex in &exclusions {
         full_args.push(ex);
     }
-    let full_out = repo.run_raw(&full_args, None, &[])?.stdout;
+    let (full_out, full_truncated) = run_diff_capture(repo, &full_args)?;
     let full_body = annotate_diff_with_llm(
         &sanitize_text(&full_out),
         &status.llm,
         status.remote.as_deref(),
     );
     let full_path = target_dir.join(format!("{prefix}.diff"));
-    write_private_file(&full_path, &format!("{header}{full_body}"))?;
+    write_private_file(
+        &full_path,
+        &format_diff_file(&header, &full_body, full_truncated),
+    )?;
     let mut files = vec![full_path];
 
     let base = status.reviewed.as_deref().or(status.local.as_deref());
     let all_changed: BTreeSet<String> = if let Some(base_rev) = base {
-        repo.run_raw(&["diff", "-z", "--name-only", base_rev, remote], None, &[])?
+        repo.run_checked(&["diff", "-z", "--name-only", base_rev, remote])?
             .stdout
             .split('\0')
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
             .collect()
     } else {
-        repo.run_raw(
-            &["log", "--format=", "--name-only", "-z", remote],
-            None,
-            &[],
-        )?
-        .stdout
-        .split('\0')
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .collect()
+        repo.run_checked(&["log", "--format=", "--name-only", "-z", remote])?
+            .stdout
+            .split('\0')
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect()
     };
 
     let mut flagged_set: BTreeSet<String> = status
@@ -749,12 +784,18 @@ pub fn build_review_files(
     if !flagged_paths.is_empty()
         && (all_changed.is_empty() || flagged_paths.len() < all_changed.len())
     {
-        let flagged_out = if let Some(base_rev) = base {
+        let (flagged_out, flagged_truncated) = if let Some(base_rev) = base {
             let mut args = vec![
                 "--literal-pathspecs",
                 "--no-pager",
                 "-c",
                 "color.ui=never",
+                "-c",
+                "core.quotePath=false",
+                "-c",
+                "diff.noprefix=false",
+                "-c",
+                "diff.mnemonicPrefix=false",
                 "diff",
                 "--no-ext-diff",
                 "--no-textconv",
@@ -767,13 +808,19 @@ pub fn build_review_files(
             for p in &flagged_paths {
                 args.push(p);
             }
-            repo.run_raw(&args, None, &[])?.stdout
+            run_diff_capture(repo, &args)?
         } else {
             let mut args = vec![
                 "--literal-pathspecs",
                 "--no-pager",
                 "-c",
                 "color.ui=never",
+                "-c",
+                "core.quotePath=false",
+                "-c",
+                "diff.noprefix=false",
+                "-c",
+                "diff.mnemonicPrefix=false",
                 "log",
                 "--no-ext-diff",
                 "--no-textconv",
@@ -785,7 +832,7 @@ pub fn build_review_files(
             for p in &flagged_paths {
                 args.push(p);
             }
-            repo.run_raw(&args, None, &[])?.stdout
+            run_diff_capture(repo, &args)?
         };
         let flagged_body = annotate_diff_with_llm(
             &sanitize_text(&flagged_out),
@@ -793,7 +840,10 @@ pub fn build_review_files(
             status.remote.as_deref(),
         );
         let flagged_path = target_dir.join(format!("{prefix}-flagged.diff"));
-        write_private_file(&flagged_path, &format!("{header}{flagged_body}"))?;
+        write_private_file(
+            &flagged_path,
+            &format_diff_file(&header, &flagged_body, flagged_truncated),
+        )?;
         // VS Code focuses the first file argument when opening multiple tabs.
         files.insert(0, flagged_path);
     }
