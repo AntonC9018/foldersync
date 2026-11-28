@@ -386,7 +386,7 @@ pub fn review_header(repo: &Repo, status: &Status) -> String {
 
     let llm = &status.llm;
     let running = llm.state.as_deref() == Some("running");
-    if (running && llm.new.is_some() && llm.new == status.remote)
+    if (running && llm.new.is_some() && llm.new == status.remote && llm.old == status.reviewed)
         || (!running && llm.verdict.is_some() && status.llm_review_current())
     {
         lines.push(String::new());
@@ -613,8 +613,7 @@ pub fn review_file_prefix(repo: &Repo, remote: Option<&str>) -> String {
 /// If the user already opened review `.diff` file(s) for this remote, refresh them in place.
 pub fn refresh_open_review_files(repo: &Repo) {
     let status = read_status(repo);
-    if status.error.is_some() || !(status.pending() || status.behind > 0) || status.remote.is_none()
-    {
+    if status.error.is_some() || !status.reviewable() || status.remote.is_none() {
         return;
     }
     let Ok(dir) = review_dir() else {
@@ -659,7 +658,7 @@ pub fn build_review_files(
     if let Some(err) = &status.error {
         return Err(GuardError::refused(err.clone()));
     }
-    if !(status.pending() || status.behind > 0) {
+    if !status.reviewable() {
         return Err(GuardError::refused("there is nothing incoming to review"));
     }
     let target_dir = match out_dir {

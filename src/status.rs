@@ -227,7 +227,15 @@ impl Status {
         self.behind > 0
             && !self.rewritten
             && self.error.is_none()
-            && (self.held == 0 || self.rebase_held)
+            && (self.held == 0 || (self.rebase_held && self.pending()))
+    }
+
+    /// True when there is something to review: commits waiting, or reviewed commits not yet
+    /// merged into a branch without local commits. A diverged branch that already holds its
+    /// upstream has nothing.
+    #[must_use]
+    pub fn reviewable(&self) -> bool {
+        self.pending() || (self.behind > 0 && self.held == 0)
     }
 
     #[must_use]
@@ -240,6 +248,7 @@ impl Status {
     #[must_use]
     pub fn llm_review_current(&self) -> bool {
         self.pending()
+            && self.llm.old.is_some()
             && self.llm.new.is_some()
             && self.llm.new == self.remote
             && self.llm.old == self.reviewed
@@ -660,8 +669,6 @@ fn pending_tags(repo: &Repo, status: &Status) -> Result<Vec<Tag>, GuardError> {
     Ok(out)
 }
 
-/// Records the current tags as known: all of them after a person's review, otherwise those
-/// already accepted or pointing into reviewed history.
 /// True when a tag not yet accepted points at a commit in `from..to`, so accepting that range
 /// wholesale would accept the tag unseen.
 pub fn has_new_tag_between(repo: &Repo, from: &str, to: &str) -> Result<bool, GuardError> {
@@ -673,6 +680,8 @@ pub fn has_new_tag_between(repo: &Repo, from: &str, to: &str) -> Result<bool, Gu
     }))
 }
 
+/// Records the current tags as known: all of them after a person's review, otherwise those
+/// already accepted or pointing into reviewed history.
 pub fn accept_tags(repo: &Repo, everything: bool) -> Result<(), GuardError> {
     accept_tags_inner(repo, everything, None)
 }

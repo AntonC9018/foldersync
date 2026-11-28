@@ -176,30 +176,34 @@ fn ensure_baseline(repo: &Repo, tracking: &Tracking) -> Result<(), GuardError> {
     Ok(())
 }
 
-/// Moves the reviewed commit up to what the local branch already holds: the commits it shares
-/// with the upstream (also after a rewrite, when the upstream is now wholly local history, as
-/// after a force push of the local branch), or, when the branches diverged, the whole upstream once a local commit has
-/// exactly its tree (`Repo::holds_tree_of`). A rewritten history or a new tag inside the accepted
-/// range still needs a person.
+/// Moves the reviewed commit up to what the local branch already holds (`Repo::holds_range_of`):
+///
+/// - the commits it shares with the upstream;
+/// - after a rewrite, an upstream that is now local history and already held the reviewed
+///   commit's tree, as after force-pushing the local branch over an accepted upstream. An upstream
+///   rewound to an older commit or reset to another branch still raises the alarm;
+/// - when the branches diverged, the whole upstream once the local branch held every tree in the
+///   range and no new tag points into it.
 fn adopt_local_history(repo: &Repo, tracking: &Tracking) -> Result<(), GuardError> {
     let branch = format!("refs/heads/{}", tracking.branch);
     let reviewed = repo.rev(&tracking.reviewed_ref());
+    let upstream = repo.rev(&tracking.upstream);
     if let (Some(rev), Some(shared)) = (&reviewed, repo.merge_base(&branch, &tracking.upstream))
         && shared != *rev
         && (repo.is_ancestor(rev, &shared)
-            || repo.rev(&tracking.upstream).as_deref() == Some(shared.as_str()))
+            || (upstream.as_deref() == Some(shared.as_str())
+                && !repo.is_ancestor(&shared, rev)
+                && repo.holds_range_of(&shared, rev, rev)))
     {
         repo.set_reviewed(tracking, &shared, "already in the local branch")?;
     }
-    if let (Some(upstream), Some(rev)) = (
-        repo.rev(&tracking.upstream),
-        repo.rev(&tracking.reviewed_ref()),
-    ) && rev != upstream
+    if let (Some(upstream), Some(rev)) = (upstream, repo.rev(&tracking.reviewed_ref()))
+        && rev != upstream
         && repo.is_ancestor(&rev, &upstream)
         && !repo.is_ancestor(&upstream, &branch)
         && !repo.is_ancestor(&branch, &upstream)
         && !has_new_tag_between(repo, &rev, &upstream)?
-        && repo.holds_tree_of(&branch, &upstream)
+        && repo.holds_range_of(&branch, &rev, &upstream)
     {
         repo.set_reviewed(tracking, &upstream, "tree already in the local branch")?;
     }
@@ -397,7 +401,7 @@ pub fn check_applicable(status: &Status) -> Result<(), GuardError> {
             status.upstream.as_deref().unwrap_or("")
         )));
     }
-    if status.behind == 0 {
+    if status.behind == 0 || (status.held > 0 && !status.pending()) {
         return Err(GuardError::refused("there is nothing incoming to apply"));
     }
     Ok(())
@@ -558,7 +562,8 @@ pub fn push(repo: &Repo) -> Result<String, GuardError> {
     }
     if status.behind > 0 {
         return Err(GuardError::refused(
-            "the branch diverged from its upstream; merge, rebase or force-push by hand",
+            "the branch diverged from an upstream it already holds; keep it with \
+             `git push --force-with-lease`",
         ));
     }
     if status.held == 0 {
@@ -1642,7 +1647,7 @@ pub fn review(
     }
 
     show_review(repo, &status);
-    if status.error.is_some() || !(status.pending() || status.behind > 0) {
+    if status.error.is_some() || !status.reviewable() {
         return Ok(0);
     }
     let snapshot = ReviewSnapshot {

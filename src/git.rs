@@ -375,36 +375,86 @@ impl Repo {
         }
     }
 
-    /// True when the upstream `theirs` brings nothing the local branch `ours` does not already
-    /// hold under other hashes (rebased or cherry-picked copies, a merge of the same work):
+    /// True when the upstream range `from..theirs` brings nothing the local branch `ours` does
+    /// not already hold under other hashes (rebased or cherry-picked copies, a merge of the same
+    /// work). Every check is exact and fails closed:
     ///
-    /// - some commit of `ours` that `theirs` lacks has exactly the tree of `theirs`, so the local
-    ///   branch once held byte for byte what `theirs` holds. Unlike patch-id or merge-based checks,
-    ///   this sees whitespace, hunk positions, merge drivers and attributes for what they are;
-    /// - every file `theirs` changes since the merge base, `ours` changes too, so a later local
-    ///   revert of that state cannot be undone silently by merging `theirs`.
+    /// - the local branch has no merge on its first-parent line since `theirs`, so no side branch,
+    ///   `-s ours` merge or conflict resolution can have discarded what is matched below;
+    /// - a commit on that line has exactly the tree of `theirs`, and every commit in `from..theirs`
+    ///   has a tree from that line or the tree of `from`, so no unseen state hides in between
+    ///   for a later tag to point at. Unlike patch-ids or merges, trees see whitespace, hunk
+    ///   positions, merge drivers and attributes for what they are;
+    /// - with a single merge base, every path `theirs` changes since it, `ours` changes too, so a
+    ///   later local revert of a whole file cannot be undone by merging `theirs`.
     #[must_use]
-    pub fn holds_tree_of(&self, ours: &str, theirs: &str) -> bool {
-        let Ok(tree) = self.git(&["rev-parse", "--verify", &format!("{theirs}^{{tree}}")]) else {
+    pub fn holds_range_of(&self, ours: &str, from: &str, theirs: &str) -> bool {
+        let local_line = format!("{theirs}..{ours}");
+        let merges = self.git(&["rev-list", "--first-parent", "--merges", &local_line]);
+        if !merges.is_ok_and(|m| m.is_empty()) {
+            return false;
+        }
+        let (Some(from_tree), Some(tip_tree), Ok(local)) = (
+            self.tree(from),
+            self.tree(theirs),
+            self.git(&["log", "--first-parent", "--format=%T", &local_line]),
+        ) else {
             return false;
         };
-        let held = self
-            .git(&["log", "--format=%T", &format!("{theirs}..{ours}")])
-            .is_ok_and(|trees| trees.lines().any(|t| t == tree));
-        let Some(base) = self.merge_base(ours, theirs) else {
+        let local: BTreeSet<&str> = local.lines().collect();
+        let Ok(upstream) = self.git(&["log", "--format=%T", &format!("{from}..{theirs}")]) else {
             return false;
         };
-        let changed = |tip: &str| {
-            self.git(&["diff", "--name-only", "--no-renames", "-z", &base, tip])
-                .map(|names| {
-                    names
-                        .split('\0')
-                        .filter(|n| !n.is_empty())
-                        .map(ToOwned::to_owned)
-                        .collect::<BTreeSet<_>>()
-                })
+        if !local.contains(tip_tree.as_str())
+            || !upstream
+                .lines()
+                .all(|t| t == from_tree || local.contains(t))
+        {
+            return false;
+        }
+        let Ok(bases) = self.git(&["merge-base", "--all", ours, theirs]) else {
+            return false;
         };
-        held && matches!((changed(theirs), changed(ours)), (Ok(t), Ok(o)) if t.is_subset(&o))
+        let [base] = bases.lines().collect::<Vec<_>>()[..] else {
+            return false;
+        };
+        match (
+            self.changed_paths(base, theirs),
+            self.changed_paths(base, ours),
+        ) {
+            (Some(t), Some(o)) => t.is_subset(&o),
+            _ => false,
+        }
+    }
+
+    fn tree(&self, commit: &str) -> Option<String> {
+        self.git(&["rev-parse", "--verify", &format!("{commit}^{{tree}}")])
+            .ok()
+    }
+
+    /// Paths changed between two commits, submodules included whatever the config says.
+    fn changed_paths(&self, a: &str, b: &str) -> Option<BTreeSet<String>> {
+        let out = self
+            .run_checked(&[
+                "diff",
+                "--name-only",
+                "--no-renames",
+                "--ignore-submodules=none",
+                "--no-ext-diff",
+                "--no-textconv",
+                "-z",
+                a,
+                b,
+                "--",
+            ])
+            .ok()?;
+        Some(
+            out.stdout
+                .split('\0')
+                .filter(|n| !n.is_empty())
+                .map(ToOwned::to_owned)
+                .collect(),
+        )
     }
 
     pub fn count(&self, revisions: &[&str]) -> Result<usize, GuardError> {
