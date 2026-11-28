@@ -711,7 +711,8 @@ pub fn build_review_files(
     if let Some(local) = &status.local {
         exclusions.push(format!("^{local}"));
     }
-    if let Some(reviewed) = &status.reviewed {
+    // With nothing incoming, show the reviewed commits still waiting to be merged instead.
+    if let Some(reviewed) = status.reviewed.as_ref().filter(|_| !status.incoming.is_empty()) {
         exclusions.push(format!("^{reviewed}"));
     }
     let mut full_args = vec![

@@ -2442,3 +2442,114 @@ fn interactive_review_apply_refuses_when_new_tag_arrives() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("tags changed"), "{stderr}");
 }
+
+#[test]
+fn force_push_to_a_discarded_side_branch_alarms() {
+    let e = Env::new();
+    e.fetch();
+    let reviewed = e.project.push_str(&[("src/a.py", "a\n")]);
+    e.fetch();
+    assert_eq!(e.project.head(), reviewed);
+    let laptop = &e.project.laptop;
+    // A side branch reaches the reviewed tree, then adds what the person rejects with -s ours.
+    git(laptop, &["checkout", "-q", "-b", "exp", "HEAD~1"]);
+    commit_str(laptop, "src/a.py", "a\n", None);
+    commit_str(laptop, "src/evil.py", "evil\n", None);
+    git(laptop, &["checkout", "-q", "main"]);
+    git(
+        laptop,
+        &["merge", "-q", "-s", "ours", "-m", "reject exp", "exp"],
+    );
+    git(laptop, &["push", "-q", "--force", "origin", "exp:main"]);
+    e.fetch();
+    let status = e.status(&e.project);
+    assert!(status.status.rewritten);
+    assert_eq!(status.status.reviewed.as_deref(), Some(reviewed.as_str()));
+}
+
+#[test]
+fn force_push_with_a_new_tag_alarms() {
+    let e = Env::new();
+    let remote = diverge_with_copies(&e, &e.project);
+    e.fetch();
+    assert_eq!(
+        e.status(&e.project).status.reviewed.as_deref(),
+        Some(remote.as_str())
+    );
+    let laptop = &e.project.laptop;
+    commit_str(laptop, "src/bad.py", "bad\n", None);
+    git(laptop, &["revert", "--no-edit", "HEAD"]);
+    git(laptop, &["push", "-q", "--force", "origin", "HEAD~1:main"]);
+    git(laptop, &["push", "-q", "origin", "HEAD~1:refs/tags/v-release"]);
+    e.fetch();
+    let status = e.status(&e.project);
+    assert!(status.status.rewritten);
+    assert_eq!(status.status.reviewed.as_deref(), Some(remote.as_str()));
+}
+
+#[test]
+fn upstream_stepping_back_to_an_older_local_state_waits_and_apply_keeps_local_fixes() {
+    let e = Env::new();
+    e.fetch();
+    let laptop = &e.nix.laptop;
+    for content in ["bad\n", "good\n"] {
+        fs::write(laptop.join("README"), content).unwrap();
+        git(laptop, &["commit", "-q", "-am", &format!("local {content}")]);
+    }
+    // The upstream replays both local states, then steps back to the first.
+    let remote = e
+        .nix
+        .push_str(&[("README", "bad\n"), ("README", "good\n"), ("README", "bad\n")]);
+    e.fetch();
+    let status = e.status(&e.nix);
+    assert!(status.pending);
+    assert_ne!(status.status.reviewed.as_deref(), Some(remote.as_str()));
+    // Applying it replays the local fix instead of skipping it as already applied.
+    e.cli(&["apply", laptop.to_str().unwrap(), &remote]);
+    assert_eq!(fs::read_to_string(laptop.join("README")).unwrap(), "good\n");
+    assert_eq!(git(laptop, &["rev-parse", "HEAD~1"]), remote);
+}
+
+#[test]
+fn nix_config_apply_refuses_held_merges() {
+    let e = Env::new();
+    e.fetch();
+    let laptop = &e.nix.laptop;
+    git(laptop, &["checkout", "-q", "-b", "side"]);
+    commit_str(laptop, "modules/side.nix", "{ }\n", None);
+    git(laptop, &["checkout", "-q", "master"]);
+    commit_str(laptop, "modules/main.nix", "{ }\n", None);
+    git(laptop, &["merge", "-q", "--no-ff", "-m", "merge side", "side"]);
+    let head = e.nix.head();
+    let remote = e.nix.push_str(&[(PINS, "pins\n")]);
+    e.fetch();
+    e.cli_full(&["apply", laptop.to_str().unwrap(), &remote], 1, &[], None);
+    assert_eq!(e.nix.head(), head);
+    assert!(!e.switched.exists());
+}
+
+#[test]
+fn off_upstream_tag_on_a_held_nix_config_offers_no_apply() {
+    let e = Env::new();
+    let remote = diverge_with_copies(&e, &e.nix);
+    e.fetch();
+    let server = &e.nix.server;
+    git(server, &["checkout", "-q", "--orphan", "other"]);
+    commit_str(server, "other.nix", "{ }\n", None);
+    git(server, &["push", "-q", "origin", "HEAD:refs/tags/v-off"]);
+    git(server, &["checkout", "-q", "-f", "master"]);
+    e.fetch();
+    let status = e.status(&e.nix);
+    assert_eq!(status.status.reviewed.as_deref(), Some(remote.as_str()));
+    assert!(status.pending && !status.can_apply);
+    let actions = fetch_guard::repo_actions::repo_actions(&status);
+    assert!(!actions.apply);
+    assert_eq!(actions.trust, Some("Mark tags reviewed…"));
+    e.cli_full(
+        &["apply", e.nix.laptop.to_str().unwrap(), &remote],
+        1,
+        &[],
+        None,
+    );
+    assert!(!e.switched.exists());
+}

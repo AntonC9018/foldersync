@@ -227,7 +227,7 @@ impl Status {
         self.behind > 0
             && !self.rewritten
             && self.error.is_none()
-            && (self.held == 0 || (self.rebase_held && self.pending()))
+            && (self.held == 0 || (self.rebase_held && !self.incoming.is_empty()))
     }
 
     /// True when there is something to review: commits waiting, or reviewed commits not yet
@@ -673,10 +673,19 @@ fn pending_tags(repo: &Repo, status: &Status) -> Result<Vec<Tag>, GuardError> {
 /// wholesale would accept the tag unseen.
 pub fn has_new_tag_between(repo: &Repo, from: &str, to: &str) -> Result<bool, GuardError> {
     let snapshot: TagsSnapshot = repo.read_state("tags.json");
-    Ok(repo.tags()?.iter().any(|(name, commit)| {
-        snapshot.tags.get(name) != Some(commit)
-            && repo.is_ancestor(commit, to)
-            && !repo.is_ancestor(commit, from)
+    let tags = repo.tags()?;
+    let between = repo
+        .run_checked(&[
+            "for-each-ref",
+            "--format=%(refname:strip=2)",
+            &format!("--merged={to}"),
+            &format!("--no-merged={from}"),
+            "refs/tags",
+        ])?
+        .stdout;
+    Ok(between.lines().any(|name| {
+        tags.get(name)
+            .is_some_and(|commit| snapshot.tags.get(name) != Some(commit))
     }))
 }
 
