@@ -1,6 +1,6 @@
 //! Git repository access, per-repository state files, locking, and bounded subprocess execution.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
@@ -373,122 +373,6 @@ impl Repo {
         } else {
             Some(s.to_owned())
         }
-    }
-
-    /// True when `commit` is on the first-parent line of `branch` with no merge after it, so
-    /// nothing reached through a merged side branch (`-s ours`, a conflict resolution) counts as
-    /// local history.
-    #[must_use]
-    pub fn on_linear_line(&self, commit: &str, branch: &str) -> bool {
-        self.is_ancestor(commit, branch)
-            && self
-                .git(&[
-                    "rev-list",
-                    "--first-parent",
-                    "--merges",
-                    &format!("{commit}..{branch}"),
-                ])
-                .is_ok_and(|m| m.is_empty())
-    }
-
-    /// True when the upstream range `from..theirs` brings nothing the local branch `ours` does
-    /// not already hold under other hashes (rebased or cherry-picked copies, a merge of the same
-    /// work). Every check is exact and fails closed:
-    ///
-    /// - `ours` and `theirs` have a single merge base;
-    /// - the local branch has no merge on its first-parent line since `theirs`, so no side branch,
-    ///   `-s ours` merge or conflict resolution can have discarded what is matched below;
-    /// - a commit on that line has exactly the tree of `theirs`, and every commit in `from..theirs`
-    ///   has the tree of `from` or of a local commit up to the first such match. So no unseen
-    ///   state hides in between for a later tag to point at, and the upstream cannot replay later
-    ///   local states and then step back, which would make a rebase skip local commits as
-    ///   "already applied". Unlike patch-ids or merges, trees see whitespace, hunk positions,
-    ///   merge drivers and attributes for what they are;
-    /// - every path `theirs` changes since the merge base, `ours` changes too, so a later local
-    ///   revert of a whole file cannot be undone by merging `theirs`.
-    #[must_use]
-    pub fn holds_range_of(&self, ours: &str, from: &str, theirs: &str) -> bool {
-        let Ok(bases) = self.git(&["merge-base", "--all", ours, theirs]) else {
-            return false;
-        };
-        let [base] = bases.lines().collect::<Vec<_>>()[..] else {
-            return false;
-        };
-        let local_line = format!("{theirs}..{ours}");
-        let merges = self.git(&["rev-list", "--first-parent", "--merges", &local_line]);
-        if !merges.is_ok_and(|m| m.is_empty()) {
-            return false;
-        }
-        let (Some(from_tree), Some(tip_tree), Some(local)) = (
-            self.tree(from),
-            self.tree(theirs),
-            self.trees(&local_line, true),
-        ) else {
-            return false;
-        };
-        let Some(matched) = local.iter().position(|t| *t == tip_tree) else {
-            return false;
-        };
-        let held: BTreeSet<&str> = local[..=matched]
-            .iter()
-            .map(String::as_str)
-            .chain([from_tree.as_str()])
-            .collect();
-        let Some(upstream) = self.trees(&format!("{from}..{theirs}"), false) else {
-            return false;
-        };
-        if !upstream.iter().all(|t| held.contains(t.as_str())) {
-            return false;
-        }
-        match (
-            self.changed_paths(base, theirs),
-            self.changed_paths(base, ours),
-        ) {
-            (Some(t), Some(o)) => t.is_subset(&o),
-            _ => false,
-        }
-    }
-
-    /// Trees of the commits in `range`, oldest first. Uses `rev-list`, which ignores `log.*`
-    /// settings such as `log.showSignature`.
-    fn trees(&self, range: &str, first_parent: bool) -> Option<Vec<String>> {
-        let mut args = vec!["rev-list", "--reverse", "--no-commit-header", "--format=%T"];
-        if first_parent {
-            args.push("--first-parent");
-        }
-        args.push(range);
-        let out = self.run_checked(&args).ok()?;
-        Some(out.stdout.lines().map(ToOwned::to_owned).collect())
-    }
-
-    fn tree(&self, commit: &str) -> Option<String> {
-        self.git(&["rev-parse", "--verify", &format!("{commit}^{{tree}}")])
-            .ok()
-    }
-
-    /// Paths changed between two commits, submodules included whatever the config says.
-    fn changed_paths(&self, a: &str, b: &str) -> Option<BTreeSet<String>> {
-        let out = self
-            .run_checked(&[
-                "diff",
-                "--name-only",
-                "--no-renames",
-                "--ignore-submodules=none",
-                "--no-ext-diff",
-                "--no-textconv",
-                "-z",
-                a,
-                b,
-                "--",
-            ])
-            .ok()?;
-        Some(
-            out.stdout
-                .split('\0')
-                .filter(|n| !n.is_empty())
-                .map(ToOwned::to_owned)
-                .collect(),
-        )
     }
 
     pub fn count(&self, revisions: &[&str]) -> Result<usize, GuardError> {

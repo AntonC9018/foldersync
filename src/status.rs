@@ -227,31 +227,12 @@ impl Status {
         self.behind > 0
             && !self.rewritten
             && self.error.is_none()
-            && (self.held == 0 || (self.rebase_held && !self.incoming.is_empty()))
-    }
-
-    /// True when there is something to review: commits waiting, or reviewed commits not yet
-    /// merged into a branch without local commits. A diverged branch that already holds its
-    /// upstream has nothing.
-    #[must_use]
-    pub fn reviewable(&self) -> bool {
-        self.pending() || (self.behind > 0 && self.held == 0)
+            && (self.held == 0 || self.rebase_held)
     }
 
     #[must_use]
     pub fn pending(&self) -> bool {
         self.rewritten || !self.incoming.is_empty() || !self.tags.is_empty()
-    }
-
-    /// True when the saved LLM review covers the range still waiting, `reviewed..remote`. A review
-    /// of a range that was since applied, trusted, pulled or found already held no longer matters.
-    #[must_use]
-    pub fn llm_review_current(&self) -> bool {
-        self.pending()
-            && self.llm.old.is_some()
-            && self.llm.new.is_some()
-            && self.llm.new == self.remote
-            && self.llm.old == self.reviewed
     }
 
     #[must_use]
@@ -667,26 +648,6 @@ fn pending_tags(repo: &Repo, status: &Status) -> Result<Vec<Tag>, GuardError> {
         });
     }
     Ok(out)
-}
-
-/// True when a tag not yet accepted points at a commit in `from..to`, so accepting that range
-/// wholesale would accept the tag unseen.
-pub fn has_new_tag_between(repo: &Repo, from: &str, to: &str) -> Result<bool, GuardError> {
-    let snapshot: TagsSnapshot = repo.read_state("tags.json");
-    let tags = repo.tags()?;
-    let between = repo
-        .run_checked(&[
-            "for-each-ref",
-            "--format=%(refname:strip=2)",
-            &format!("--merged={to}"),
-            &format!("--no-merged={from}"),
-            "refs/tags",
-        ])?
-        .stdout;
-    Ok(between.lines().any(|name| {
-        tags.get(name)
-            .is_some_and(|commit| snapshot.tags.get(name) != Some(commit))
-    }))
 }
 
 /// Records the current tags as known: all of them after a person's review, otherwise those

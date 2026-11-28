@@ -83,11 +83,9 @@ pub fn escape_notification_body(text: &str) -> String {
 /// An LLM verdict on the current range that needs a person.
 #[must_use]
 pub fn llm_problem(repo: &StatusWire) -> bool {
-    repo.status.llm_review_current()
-        && matches!(
-            repo.status.llm.verdict.as_deref(),
-            Some("suspicious" | "invalid")
-        )
+    let llm = &repo.status.llm;
+    let current = llm.new.is_some() && llm.new == repo.status.remote;
+    current && matches!(llm.verdict.as_deref(), Some("suspicious" | "invalid"))
 }
 
 /// True when a completed LLM review for the current incoming range is already saved.
@@ -95,7 +93,8 @@ pub fn llm_problem(repo: &StatusWire) -> bool {
 pub fn llm_review_saved(repo: &StatusWire) -> bool {
     let llm = &repo.status.llm;
     llm.state.as_deref() == Some("done")
-        && repo.status.llm_review_current()
+        && llm.old == repo.status.reviewed
+        && llm.new == repo.status.remote
         && matches!(llm.verdict.as_deref(), Some("clean" | "suspicious"))
         && !llm.interrupted_pid.unwrap_or(false)
 }
@@ -131,7 +130,7 @@ pub fn repo_lines(repo: &StatusWire) -> Vec<String> {
     if s.llm.state.as_deref() == Some("running") {
         lines.push("LLM review running".to_owned());
     } else if let Some(verdict) = s.llm.verdict.as_deref()
-        && s.llm_review_current()
+        && s.llm.new == s.remote
     {
         let note = s
             .llm
@@ -297,7 +296,7 @@ pub fn repo_detail_lines(repo: &StatusWire) -> Vec<String> {
         .collect();
     lines.extend(capped_lines(&tag_items, MAX_TAG_LINES, "tag", None));
 
-    if s.llm_review_current() {
+    if s.llm.new == s.remote {
         let mut seen_llm = HashSet::new();
         let llm_items: Vec<String> = s
             .llm
@@ -372,9 +371,6 @@ pub fn compact_overview_label(repo: &StatusWire) -> String {
     let mut notes = Vec::new();
     if s.held > 0 {
         notes.push(format!("{} local", s.held));
-    }
-    if s.held > 0 && s.behind > 0 {
-        notes.push("diverged".to_owned());
     }
     if s.dirty {
         notes.push("dirty".to_owned());
@@ -565,9 +561,7 @@ mod tests {
                 on_upstream: true,
             })
             .collect();
-        wire.status.reviewed = Some("r".to_owned());
         wire.status.llm = LlmState {
-            old: Some("r".to_owned()),
             new: Some("abc1234567".to_owned()),
             verdict: Some("suspicious".to_owned()),
             findings: Some(
@@ -644,20 +638,9 @@ mod tests {
         assert_eq!(compact_overview_label(up_to_date[0]), "c-clean");
     }
 
-    fn incoming_commit() -> Commit {
-        Commit {
-            sha: "bbb".to_owned(),
-            subject: "s".to_owned(),
-            author: "a".to_owned(),
-            flags: vec![],
-        }
-    }
-
     #[test]
     fn llm_review_saved_disables_button_only_for_completed_current_range() {
         let mut wire = blank_wire("p");
-        wire.pending = true;
-        wire.status.incoming = vec![incoming_commit()];
         wire.status.reviewed = Some("aaa".to_owned());
         wire.status.remote = Some("bbb".to_owned());
         wire.status.llm = LlmState {
@@ -680,35 +663,6 @@ mod tests {
         let mut interrupted = wire;
         interrupted.status.llm.interrupted_pid = Some(true);
         assert!(!llm_review_saved(&interrupted));
-    }
-
-    #[test]
-    fn llm_verdict_on_an_integrated_range_needs_no_attention() {
-        let mut wire = blank_wire("p");
-        wire.pending = true;
-        wire.status.incoming = vec![incoming_commit()];
-        wire.status.reviewed = Some("aaa".to_owned());
-        wire.status.remote = Some("bbb".to_owned());
-        wire.status.llm = LlmState {
-            state: Some("done".to_owned()),
-            old: Some("aaa".to_owned()),
-            new: Some("bbb".to_owned()),
-            verdict: Some("suspicious".to_owned()),
-            ..LlmState::default()
-        };
-        assert!(needs_attention(&wire));
-        assert!(
-            repo_lines(&wire)
-                .iter()
-                .any(|l| l.starts_with("LLM review"))
-        );
-
-        let mut applied = wire;
-        applied.pending = false;
-        applied.status.incoming.clear();
-        applied.status.reviewed = Some("bbb".to_owned());
-        assert!(!needs_attention(&applied));
-        assert_eq!(repo_lines(&applied), vec!["Up to date".to_owned()]);
     }
 
     #[test]

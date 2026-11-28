@@ -30,7 +30,7 @@ use crate::review_grant::ReviewGrant;
 use crate::review_prompt::{self, PromptInput, VerdictDecision};
 use crate::status::{
     FetchState, LlmState, PushState, Status, accept_tags, accept_tags_approved, baseline,
-    has_new_tag_between, pid_alive, process_start_time, read_llm_state, read_status,
+    pid_alive, process_start_time, read_llm_state, read_status,
 };
 
 #[must_use]
@@ -176,40 +176,17 @@ fn ensure_baseline(repo: &Repo, tracking: &Tracking) -> Result<(), GuardError> {
     Ok(())
 }
 
-/// Moves the reviewed commit up to what the local branch already holds (`Repo::holds_range_of`):
-///
-/// - the commits it shares with the upstream, when they are on its first-parent line with no
-///   merge since, so a merged side branch whose changes were discarded does not count;
-/// - after a rewrite, an upstream that is now such local history and already held the reviewed
-///   commit's tree, with no new tag on it, as after force-pushing the local branch over an
-///   accepted upstream. An upstream rewound to an older commit or reset to another branch still
-///   raises the alarm;
-/// - when the branches diverged, the whole upstream once the local branch held every tree in the
-///   range and no new tag points into it.
 fn adopt_local_history(repo: &Repo, tracking: &Tracking) -> Result<(), GuardError> {
-    let branch = format!("refs/heads/{}", tracking.branch);
     let reviewed = repo.rev(&tracking.reviewed_ref());
-    let upstream = repo.rev(&tracking.upstream);
-    if let (Some(rev), Some(shared)) = (&reviewed, repo.merge_base(&branch, &tracking.upstream))
-        && shared != *rev
-        && repo.on_linear_line(&shared, &branch)
-        && (repo.is_ancestor(rev, &shared)
-            || (upstream.as_deref() == Some(shared.as_str())
-                && !repo.is_ancestor(&shared, rev)
-                && !has_new_tag_between(repo, rev, &shared)?
-                && repo.holds_range_of(&shared, rev, rev)))
+    let shared = repo.merge_base(
+        &format!("refs/heads/{}", tracking.branch),
+        &tracking.upstream,
+    );
+    if let (Some(rev), Some(sh)) = (reviewed, shared)
+        && sh != rev
+        && repo.is_ancestor(&rev, &sh)
     {
-        repo.set_reviewed(tracking, &shared, "already in the local branch")?;
-    }
-    if let (Some(upstream), Some(rev)) = (upstream, repo.rev(&tracking.reviewed_ref()))
-        && rev != upstream
-        && repo.is_ancestor(&rev, &upstream)
-        && !repo.is_ancestor(&upstream, &branch)
-        && !repo.is_ancestor(&branch, &upstream)
-        && !has_new_tag_between(repo, &rev, &upstream)?
-        && repo.holds_range_of(&branch, &rev, &upstream)
-    {
-        repo.set_reviewed(tracking, &upstream, "tree already in the local branch")?;
+        repo.set_reviewed(tracking, &sh, "already in the local branch")?;
     }
     Ok(())
 }
@@ -405,7 +382,7 @@ pub fn check_applicable(status: &Status) -> Result<(), GuardError> {
             status.upstream.as_deref().unwrap_or("")
         )));
     }
-    if status.behind == 0 || (status.held > 0 && status.incoming.is_empty()) {
+    if status.behind == 0 {
         return Err(GuardError::refused("there is nothing incoming to apply"));
     }
     Ok(())
@@ -421,17 +398,8 @@ fn integrate_held(repo: &Repo, tracking: &Tracking, status: &Status) -> Result<(
         .remote
         .as_deref()
         .ok_or_else(|| GuardError::refused("missing remote commit"))?;
-    let held_range = format!("{remote}..HEAD");
-    if !repo.git(&["rev-list", "--merges", &held_range])?.is_empty() {
-        return Err(GuardError::refused(
-            "the held commits include merges, which a rebase can drop; rebase them by hand",
-        ));
-    }
-    // Every held commit is replayed onto the upstream, never skipped because an upstream commit
-    // has the same patch: the upstream may have undone that change later, as when it re-adds
-    // what a local commit removed. Only a commit whose change the result already has is dropped.
     let mut rebase_args = NO_HOOKS.to_vec();
-    rebase_args.extend(["rebase", "--reapply-cherry-picks", "--empty=drop", remote]);
+    rebase_args.extend(["rebase", "--rebase-merges", remote]);
     if repo.run_inherited(&rebase_args)? != Some(0) {
         let mut abort_args = NO_HOOKS.to_vec();
         abort_args.extend(["rebase", "--abort"]);
@@ -568,15 +536,9 @@ pub fn push(repo: &Repo) -> Result<String, GuardError> {
             "history was rewritten; inspect and trust before pushing",
         ));
     }
-    if status.pending() {
+    if status.behind > 0 || status.pending() {
         return Err(GuardError::refused(
             "incoming commits are waiting; review or integrate before pushing",
-        ));
-    }
-    if status.behind > 0 {
-        return Err(GuardError::refused(
-            "the branch diverged from an upstream it already holds; keep it with \
-             `git push --force-with-lease`",
         ));
     }
     if status.held == 0 {
@@ -1660,7 +1622,7 @@ pub fn review(
     }
 
     show_review(repo, &status);
-    if status.error.is_some() || !status.reviewable() {
+    if status.error.is_some() || !(status.pending() || status.behind > 0) {
         return Ok(0);
     }
     let snapshot = ReviewSnapshot {

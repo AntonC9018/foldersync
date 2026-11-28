@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use crate::error::GuardError;
 use crate::git::{Repo, write_private_file};
 use crate::review_prompt;
-use crate::status::{Status, prefix_chars, read_status};
+use crate::status::{LlmState, Status, prefix_chars, read_status};
 
 pub const RED: &str = "\x1b[31m";
 pub const BOLD: &str = "\x1b[1m";
@@ -147,9 +147,7 @@ pub fn describe(status: &Status) -> Vec<String> {
     if let Some(err) = &status.push.error {
         lines.push(format!("Last push failed: {}", safe(err, false)));
     }
-    if let Some(verdict) = &status.llm.verdict
-        && status.llm_review_current()
-    {
+    if let Some(verdict) = &status.llm.verdict {
         let note = status
             .llm
             .note
@@ -385,9 +383,9 @@ pub fn review_header(repo: &Repo, status: &Status) -> String {
     }
 
     let llm = &status.llm;
-    let running = llm.state.as_deref() == Some("running");
-    if (running && llm.new.is_some() && llm.new == status.remote && llm.old == status.reviewed)
-        || (!running && llm.verdict.is_some() && status.llm_review_current())
+    if llm.new.is_some()
+        && llm.new == status.remote
+        && (llm.verdict.is_some() || llm.state.as_deref() == Some("running"))
     {
         lines.push(String::new());
         let model = [llm.provider.as_deref(), llm.model.as_deref()]
@@ -547,14 +545,12 @@ fn append_short_log(repo: &Repo, range: &str, lines: &mut Vec<String>) {
     }
 }
 
-/// Inserts `# [LLM]` / `# [PRE-CHECK]` callouts above matching `diff --git` file headers, when the
-/// saved review covers the range still waiting.
+/// Inserts `# [LLM]` / `# [PRE-CHECK]` callouts above matching `diff --git` file headers.
 #[must_use]
-pub fn annotate_diff_with_llm(diff_text: &str, status: &Status) -> String {
-    if !status.llm_review_current() {
+pub fn annotate_diff_with_llm(diff_text: &str, llm: &LlmState, remote: Option<&str>) -> String {
+    if remote.is_none() || llm.new.as_deref() != remote {
         return diff_text.to_owned();
     }
-    let llm = &status.llm;
     let mut by_path: HashMap<String, Vec<String>> = HashMap::new();
     for finding in llm.findings.as_deref().unwrap_or(&[]) {
         let sha: String = safe(&finding.commit, false).chars().take(10).collect();
@@ -613,7 +609,8 @@ pub fn review_file_prefix(repo: &Repo, remote: Option<&str>) -> String {
 /// If the user already opened review `.diff` file(s) for this remote, refresh them in place.
 pub fn refresh_open_review_files(repo: &Repo) {
     let status = read_status(repo);
-    if status.error.is_some() || !status.reviewable() || status.remote.is_none() {
+    if status.error.is_some() || !(status.pending() || status.behind > 0) || status.remote.is_none()
+    {
         return;
     }
     let Ok(dir) = review_dir() else {
@@ -658,7 +655,7 @@ pub fn build_review_files(
     if let Some(err) = &status.error {
         return Err(GuardError::refused(err.clone()));
     }
-    if !status.reviewable() {
+    if !(status.pending() || status.behind > 0) {
         return Err(GuardError::refused("there is nothing incoming to review"));
     }
     let target_dir = match out_dir {
@@ -711,8 +708,7 @@ pub fn build_review_files(
     if let Some(local) = &status.local {
         exclusions.push(format!("^{local}"));
     }
-    // With nothing incoming, show the reviewed commits still waiting to be merged instead.
-    if let Some(reviewed) = status.reviewed.as_ref().filter(|_| !status.incoming.is_empty()) {
+    if let Some(reviewed) = &status.reviewed {
         exclusions.push(format!("^{reviewed}"));
     }
     let mut full_args = vec![
@@ -737,7 +733,11 @@ pub fn build_review_files(
         full_args.push(ex);
     }
     let (full_out, full_truncated) = run_diff_capture(repo, &full_args)?;
-    let full_body = annotate_diff_with_llm(&sanitize_text(&full_out), status);
+    let full_body = annotate_diff_with_llm(
+        &sanitize_text(&full_out),
+        &status.llm,
+        status.remote.as_deref(),
+    );
     let full_path = target_dir.join(format!("{prefix}.diff"));
     write_private_file(
         &full_path,
@@ -767,7 +767,7 @@ pub fn build_review_files(
         .iter()
         .flat_map(|c| c.flags.iter().map(|f| f.path.clone()))
         .collect();
-    if status.llm_review_current() {
+    if status.llm.new.as_deref() == status.remote.as_deref() {
         for finding in status.llm.findings.as_deref().unwrap_or(&[]) {
             if !finding.path.is_empty() && all_changed.contains(&finding.path) {
                 flagged_set.insert(finding.path.clone());
@@ -834,7 +834,11 @@ pub fn build_review_files(
             }
             run_diff_capture(repo, &args)?
         };
-        let flagged_body = annotate_diff_with_llm(&sanitize_text(&flagged_out), status);
+        let flagged_body = annotate_diff_with_llm(
+            &sanitize_text(&flagged_out),
+            &status.llm,
+            status.remote.as_deref(),
+        );
         let flagged_path = target_dir.join(format!("{prefix}-flagged.diff"));
         write_private_file(
             &flagged_path,

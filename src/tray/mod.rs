@@ -325,7 +325,7 @@ impl ksni::Tray for FetchGuardTray {
                         let p = repo.status.path.clone();
                         StandardItem {
                             label: dbus_menu_label(&compact_overview_label(repo)),
-                            enabled: !self.pushing && can_push(repo),
+                            enabled: !self.pushing,
                             activate: Box::new(move |_| {
                                 let _ = tx.send(TrayEvent::Push(Some(vec![p.clone()])));
                             }),
