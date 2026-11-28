@@ -30,7 +30,7 @@ use crate::review_grant::ReviewGrant;
 use crate::review_prompt::{self, PromptInput, VerdictDecision};
 use crate::status::{
     FetchState, LlmState, PushState, Status, accept_tags, accept_tags_approved, baseline,
-    pid_alive, process_start_time, read_llm_state, read_status,
+    has_new_tag_between, pid_alive, process_start_time, read_llm_state, read_status,
 };
 
 #[must_use]
@@ -177,9 +177,9 @@ fn ensure_baseline(repo: &Repo, tracking: &Tracking) -> Result<(), GuardError> {
 }
 
 /// Moves the reviewed commit up to what the local branch already holds: the commits it shares
-/// with the upstream, or the whole upstream when its changes are all in the local branch under
-/// other hashes (rebased or cherry-picked copies, a merge of the same work). Accepting such an
-/// upstream brings nothing new into the checkout. A rewritten history still needs a person.
+/// with the upstream, or, when the branches diverged, the whole upstream once a local commit has
+/// exactly its tree (`Repo::holds_tree_of`). A rewritten history or a new tag inside the accepted
+/// range still needs a person.
 fn adopt_local_history(repo: &Repo, tracking: &Tracking) -> Result<(), GuardError> {
     let branch = format!("refs/heads/{}", tracking.branch);
     let reviewed = repo.rev(&tracking.reviewed_ref());
@@ -189,14 +189,17 @@ fn adopt_local_history(repo: &Repo, tracking: &Tracking) -> Result<(), GuardErro
     {
         repo.set_reviewed(tracking, &shared, "already in the local branch")?;
     }
-    if let (Some(upstream), Some(rev)) =
-        (repo.rev(&tracking.upstream), repo.rev(&tracking.reviewed_ref()))
-        && rev != upstream
+    if let (Some(upstream), Some(rev)) = (
+        repo.rev(&tracking.upstream),
+        repo.rev(&tracking.reviewed_ref()),
+    ) && rev != upstream
         && repo.is_ancestor(&rev, &upstream)
         && !repo.is_ancestor(&upstream, &branch)
-        && repo.contains_changes_of(&branch, &upstream)
+        && !repo.is_ancestor(&branch, &upstream)
+        && !has_new_tag_between(repo, &rev, &upstream)?
+        && repo.holds_tree_of(&branch, &upstream)
     {
-        repo.set_reviewed(tracking, &upstream, "changes already in the local branch")?;
+        repo.set_reviewed(tracking, &upstream, "tree already in the local branch")?;
     }
     Ok(())
 }
@@ -546,11 +549,17 @@ pub fn push(repo: &Repo) -> Result<String, GuardError> {
             "history was rewritten; inspect and trust before pushing",
         ));
     }
-    if status.behind > 0 || status.pending() {
+    if status.pending() {
         return Err(GuardError::refused(
             "incoming commits are waiting; review or integrate before pushing",
         ));
-    }    if status.held == 0 {
+    }
+    if status.behind > 0 {
+        return Err(GuardError::refused(
+            "the branch diverged from its upstream; merge, rebase or force-push by hand",
+        ));
+    }
+    if status.held == 0 {
         repo.write_state(
             "push.json",
             &PushState {

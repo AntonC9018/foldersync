@@ -662,6 +662,17 @@ fn pending_tags(repo: &Repo, status: &Status) -> Result<Vec<Tag>, GuardError> {
 
 /// Records the current tags as known: all of them after a person's review, otherwise those
 /// already accepted or pointing into reviewed history.
+/// True when a tag not yet accepted points at a commit in `from..to`, so accepting that range
+/// wholesale would accept the tag unseen.
+pub fn has_new_tag_between(repo: &Repo, from: &str, to: &str) -> Result<bool, GuardError> {
+    let snapshot: TagsSnapshot = repo.read_state("tags.json");
+    Ok(repo.tags()?.iter().any(|(name, commit)| {
+        snapshot.tags.get(name) != Some(commit)
+            && repo.is_ancestor(commit, to)
+            && !repo.is_ancestor(commit, from)
+    }))
+}
+
 pub fn accept_tags(repo: &Repo, everything: bool) -> Result<(), GuardError> {
     accept_tags_inner(repo, everything, None)
 }

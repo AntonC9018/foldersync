@@ -1026,22 +1026,32 @@ fn new_tag_on_an_unreviewed_commit_counts_as_incoming() {
     assert!(e.status(&e.project).status.tags.is_empty());
 }
 
-#[test]
-fn upstream_changes_already_in_the_local_branch_are_accepted() {
-    let e = Env::new();
+/// Merges a feature upstream and cherry-picks copies of its commits onto the laptop's branch,
+/// returning the upstream merge.
+fn diverge_with_copies(e: &Env) -> String {
     e.fetch();
     let laptop = &e.project.laptop;
-    // The same work lands upstream as a merge and locally as a rebased copy, plus local work.
     git(&e.project.server, &["checkout", "-q", "-b", "feature"]);
     commit_str(&e.project.server, "package.json", "{}\n", None);
     commit_str(&e.project.server, "src/a.py", "a\n", None);
     git(&e.project.server, &["checkout", "-q", "main"]);
-    git(&e.project.server, &["merge", "-q", "--no-ff", "-m", "merge feature", "feature"]);
+    git(
+        &e.project.server,
+        &["merge", "-q", "--no-ff", "-m", "merge feature", "feature"],
+    );
     let remote = e.project.push(&[]);
     git(laptop, &["fetch", "-q"]);
     git(laptop, &["cherry-pick", "-x", "main..origin/main^2"]);
+    remote
+}
+
+#[test]
+fn upstream_tree_already_in_the_local_branch_is_accepted() {
+    let e = Env::new();
+    let remote = diverge_with_copies(&e);
+    let laptop = &e.project.laptop;
     commit_str(laptop, "src/b.py", "b\n", None);
-    // Later local work on the same file makes a plain merge conflict; the copies still count.
+    // Later local work on the same file; the copies still count.
     commit_str(laptop, "src/a.py", "a2\n", None);
     let head = e.project.head();
 
@@ -1054,6 +1064,8 @@ fn upstream_changes_already_in_the_local_branch_are_accepted() {
     assert_eq!(status.status.held, 4);
     let skipped = e.cli(&["push", laptop.to_str().unwrap()]);
     assert!(skipped.stdout.contains("diverged"), "{}", skipped.stdout);
+    let actions = fetch_guard::repo_actions::repo_actions(&status);
+    assert!(actions.trust.is_none() && !actions.review_diff);
 
     // An upstream change the local branch lacks still waits.
     let more = e.project.push_str(&[("Makefile", "all:\n")]);
@@ -1065,25 +1077,56 @@ fn upstream_changes_already_in_the_local_branch_are_accepted() {
 }
 
 #[test]
-fn merge_adding_its_own_changes_still_waits() {
+fn upstream_tree_reverted_locally_still_waits() {
     let e = Env::new();
-    e.fetch();
+    let remote = diverge_with_copies(&e);
     let laptop = &e.project.laptop;
-    git(&e.project.server, &["checkout", "-q", "-b", "feature"]);
-    commit_str(&e.project.server, "src/a.py", "a\n", None);
-    git(&e.project.server, &["checkout", "-q", "main"]);
-    git(&e.project.server, &["merge", "-q", "--no-ff", "--no-commit", "feature"]);
-    commit_str(&e.project.server, "src/evil.py", "evil\n", None);
-    let remote = e.project.push(&[]);
-    git(laptop, &["fetch", "-q"]);
-    git(laptop, &["cherry-pick", "-x", "main..origin/main^2"]);
-    commit_str(laptop, "src/a.py", "a2\n", None);
-
+    git(laptop, &["revert", "--no-edit", "HEAD"]);
+    commit_str(laptop, "src/b.py", "b\n", None);
     e.fetch();
     let status = e.status(&e.project);
     assert!(status.pending);
-    assert_eq!(status.status.remote.as_deref(), Some(remote.as_str()));
     assert_ne!(status.status.reviewed.as_deref(), Some(remote.as_str()));
+}
+
+#[test]
+fn new_tag_inside_an_already_held_upstream_still_waits() {
+    let e = Env::new();
+    let remote = diverge_with_copies(&e);
+    git(&e.project.server, &["tag", "v1", "feature"]);
+    git(&e.project.server, &["push", "-q", "origin", "v1"]);
+    commit_str(&e.project.laptop, "src/b.py", "b\n", None);
+    e.fetch();
+    let status = e.status(&e.project);
+    assert!(status.pending);
+    assert_ne!(status.status.reviewed.as_deref(), Some(remote.as_str()));
+}
+
+#[test]
+fn copy_differing_only_in_whitespace_still_waits() {
+    let e = Env::new();
+    e.fetch();
+    let remote = e.project.push_str(&[("src/a.py", "if x:\n    run()\n")]);
+    let laptop = &e.project.laptop;
+    commit_str(laptop, "src/a.py", "if x:\nrun()\n", None);
+    commit_str(laptop, "src/b.py", "b\n", None);
+    e.fetch();
+    let status = e.status(&e.project);
+    assert!(status.pending);
+    assert_ne!(status.status.reviewed.as_deref(), Some(remote.as_str()));
+}
+
+#[test]
+fn empty_upstream_commit_still_fast_forwards() {
+    let e = Env::new();
+    e.fetch();
+    git(
+        &e.project.server,
+        &["commit", "-q", "--allow-empty", "-m", "empty"],
+    );
+    let remote = e.project.push(&[]);
+    e.fetch();
+    assert_eq!(e.project.head(), remote);
 }
 
 #[test]

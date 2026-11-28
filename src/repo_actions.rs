@@ -47,7 +47,7 @@ pub fn repo_actions(repo: &StatusWire) -> RepoActions {
         None
     } else if s.rewritten {
         Some("Trust after the rewrite…")
-    } else if s.held > 0 && s.behind > 0 {
+    } else if repo.pending && s.held > 0 && s.behind > 0 {
         Some("Mark reviewed (integrate by hand)…")
     } else if !s.tags.is_empty() && !repo.can_apply {
         Some("Mark tags reviewed…")
@@ -66,7 +66,7 @@ pub fn repo_actions(repo: &StatusWire) -> RepoActions {
     };
 
     RepoActions {
-        review_diff: healthy && (repo.pending || s.behind > 0),
+        review_diff: healthy && repo.pending,
         apply: repo.can_apply,
         apply_label: if s.has_after_apply {
             "Apply and switch…"

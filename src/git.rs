@@ -1,6 +1,6 @@
 //! Git repository access, per-repository state files, locking, and bounded subprocess execution.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
@@ -375,61 +375,36 @@ impl Repo {
         }
     }
 
-    /// True when every change `theirs` brings is already in `ours`, whatever the commit hashes:
-    /// merging it would leave the tree of `ours` unchanged, or each of its commits has a
-    /// patch-equivalent copy in `ours` (rebased, cherry-picked) and each of its merges is clean.
+    /// True when the upstream `theirs` brings nothing the local branch `ours` does not already
+    /// hold under other hashes (rebased or cherry-picked copies, a merge of the same work):
+    ///
+    /// - some commit of `ours` that `theirs` lacks has exactly the tree of `theirs`, so the local
+    ///   branch once held byte for byte what `theirs` holds. Unlike patch-id or merge-based checks,
+    ///   this sees whitespace, hunk positions, merge drivers and attributes for what they are;
+    /// - every file `theirs` changes since the merge base, `ours` changes too, so a later local
+    ///   revert of that state cannot be undone silently by merging `theirs`.
     #[must_use]
-    pub fn contains_changes_of(&self, ours: &str, theirs: &str) -> bool {
-        self.merge_changes_nothing(ours, theirs) || self.commits_have_copies(ours, theirs)
-    }
-
-    fn merge_tree(&self, a: &str, b: &str) -> Option<String> {
-        let out = self
-            .run_raw(&["merge-tree", "--write-tree", "--no-messages", a, b], None, &[])
-            .ok()?;
-        out.success()
-            .then(|| out.stdout.lines().next().unwrap_or("").trim().to_owned())
-    }
-
-    fn tree(&self, commit: &str) -> Option<String> {
-        self.git(&["rev-parse", "--verify", &format!("{commit}^{{tree}}")])
-            .ok()
-    }
-
-    fn merge_changes_nothing(&self, ours: &str, theirs: &str) -> bool {
-        self.merge_tree(ours, theirs)
-            .is_some_and(|merged| Some(merged) == self.tree(ours))
-    }
-
-    fn commits_have_copies(&self, ours: &str, theirs: &str) -> bool {
-        let symmetric = format!("{ours}...{theirs}");
-        let Ok(uncopied) = self.git(&[
-            "rev-list",
-            "--cherry-pick",
-            "--right-only",
-            "--no-merges",
-            &symmetric,
-        ]) else {
+    pub fn holds_tree_of(&self, ours: &str, theirs: &str) -> bool {
+        let Ok(tree) = self.git(&["rev-parse", "--verify", &format!("{theirs}^{{tree}}")]) else {
             return false;
         };
-        let Ok(merges) = self.git(&["rev-list", "--merges", &format!("{ours}..{theirs}")]) else {
+        let held = self
+            .git(&["log", "--format=%T", &format!("{theirs}..{ours}")])
+            .is_ok_and(|trees| trees.lines().any(|t| t == tree));
+        let Some(base) = self.merge_base(ours, theirs) else {
             return false;
         };
-        uncopied.is_empty() && merges.lines().all(|merge| self.is_clean_merge(merge))
-    }
-
-    /// A two-parent merge whose tree is what git merges its parents into on its own.
-    fn is_clean_merge(&self, merge: &str) -> bool {
-        let Ok(parents) = self.git(&["rev-list", "--parents", "-n", "1", merge]) else {
-            return false;
+        let changed = |tip: &str| {
+            self.git(&["diff", "--name-only", "--no-renames", "-z", &base, tip])
+                .map(|names| {
+                    names
+                        .split('\0')
+                        .filter(|n| !n.is_empty())
+                        .map(ToOwned::to_owned)
+                        .collect::<BTreeSet<_>>()
+                })
         };
-        match parents.split_whitespace().collect::<Vec<_>>()[..] {
-            [_, first, second] => {
-                let merged = self.merge_tree(first, second);
-                merged.is_some() && merged == self.tree(merge)
-            }
-            _ => false,
-        }
+        held && matches!((changed(theirs), changed(ours)), (Ok(t), Ok(o)) if t.is_subset(&o))
     }
 
     pub fn count(&self, revisions: &[&str]) -> Result<usize, GuardError> {
