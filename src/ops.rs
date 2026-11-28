@@ -179,7 +179,7 @@ fn ensure_baseline(repo: &Repo, tracking: &Tracking) -> Result<(), GuardError> {
 /// Moves the reviewed commit up to what the local branch already holds: the commits it shares
 /// with the upstream, or the whole upstream when its changes are all in the local branch under
 /// other hashes (rebased or cherry-picked copies, a merge of the same work). Accepting such an
-/// upstream brings nothing new into the checkout, even when its history was rewritten.
+/// upstream brings nothing new into the checkout. A rewritten history still needs a person.
 fn adopt_local_history(repo: &Repo, tracking: &Tracking) -> Result<(), GuardError> {
     let branch = format!("refs/heads/{}", tracking.branch);
     let reviewed = repo.rev(&tracking.reviewed_ref());
@@ -189,8 +189,10 @@ fn adopt_local_history(repo: &Repo, tracking: &Tracking) -> Result<(), GuardErro
     {
         repo.set_reviewed(tracking, &shared, "already in the local branch")?;
     }
-    if let Some(upstream) = repo.rev(&tracking.upstream)
-        && repo.rev(&tracking.reviewed_ref()).as_deref() != Some(upstream.as_str())
+    if let (Some(upstream), Some(rev)) =
+        (repo.rev(&tracking.upstream), repo.rev(&tracking.reviewed_ref()))
+        && rev != upstream
+        && repo.is_ancestor(&rev, &upstream)
         && !repo.is_ancestor(&upstream, &branch)
         && repo.contains_changes_of(&branch, &upstream)
     {

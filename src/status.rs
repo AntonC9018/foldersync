@@ -235,6 +235,16 @@ impl Status {
         self.rewritten || !self.incoming.is_empty() || !self.tags.is_empty()
     }
 
+    /// True when the saved LLM review covers the range still waiting, `reviewed..remote`. A review
+    /// of a range that was since applied, trusted, pulled or found already held no longer matters.
+    #[must_use]
+    pub fn llm_review_current(&self) -> bool {
+        self.pending()
+            && self.llm.new.is_some()
+            && self.llm.new == self.remote
+            && self.llm.old == self.reviewed
+    }
+
     #[must_use]
     pub fn to_wire(&self) -> StatusWire {
         StatusWire {

@@ -375,21 +375,61 @@ impl Repo {
         }
     }
 
-    /// True when merging `theirs` into `ours` would leave the tree of `ours` unchanged, i.e.
-    /// every change `theirs` brings is already in `ours`, whatever the commit hashes.
+    /// True when every change `theirs` brings is already in `ours`, whatever the commit hashes:
+    /// merging it would leave the tree of `ours` unchanged, or each of its commits has a
+    /// patch-equivalent copy in `ours` (rebased, cherry-picked) and each of its merges is clean.
     #[must_use]
     pub fn contains_changes_of(&self, ours: &str, theirs: &str) -> bool {
-        let Ok(merged) = self.run_raw(
-            &["merge-tree", "--write-tree", "--no-messages", ours, theirs],
-            None,
-            &[],
-        ) else {
+        self.merge_changes_nothing(ours, theirs) || self.commits_have_copies(ours, theirs)
+    }
+
+    fn merge_tree(&self, a: &str, b: &str) -> Option<String> {
+        let out = self
+            .run_raw(&["merge-tree", "--write-tree", "--no-messages", a, b], None, &[])
+            .ok()?;
+        out.success()
+            .then(|| out.stdout.lines().next().unwrap_or("").trim().to_owned())
+    }
+
+    fn tree(&self, commit: &str) -> Option<String> {
+        self.git(&["rev-parse", "--verify", &format!("{commit}^{{tree}}")])
+            .ok()
+    }
+
+    fn merge_changes_nothing(&self, ours: &str, theirs: &str) -> bool {
+        self.merge_tree(ours, theirs)
+            .is_some_and(|merged| Some(merged) == self.tree(ours))
+    }
+
+    fn commits_have_copies(&self, ours: &str, theirs: &str) -> bool {
+        let symmetric = format!("{ours}...{theirs}");
+        let Ok(uncopied) = self.git(&[
+            "rev-list",
+            "--cherry-pick",
+            "--right-only",
+            "--no-merges",
+            &symmetric,
+        ]) else {
             return false;
         };
-        let Ok(tree) = self.git(&["rev-parse", "--verify", &format!("{ours}^{{tree}}")]) else {
+        let Ok(merges) = self.git(&["rev-list", "--merges", &format!("{ours}..{theirs}")]) else {
             return false;
         };
-        merged.success() && merged.stdout.lines().next().map(str::trim) == Some(tree.as_str())
+        uncopied.is_empty() && merges.lines().all(|merge| self.is_clean_merge(merge))
+    }
+
+    /// A two-parent merge whose tree is what git merges its parents into on its own.
+    fn is_clean_merge(&self, merge: &str) -> bool {
+        let Ok(parents) = self.git(&["rev-list", "--parents", "-n", "1", merge]) else {
+            return false;
+        };
+        match parents.split_whitespace().collect::<Vec<_>>()[..] {
+            [_, first, second] => {
+                let merged = self.merge_tree(first, second);
+                merged.is_some() && merged == self.tree(merge)
+            }
+            _ => false,
+        }
     }
 
     pub fn count(&self, revisions: &[&str]) -> Result<usize, GuardError> {

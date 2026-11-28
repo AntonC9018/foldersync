@@ -147,7 +147,9 @@ pub fn describe(status: &Status) -> Vec<String> {
     if let Some(err) = &status.push.error {
         lines.push(format!("Last push failed: {}", safe(err, false)));
     }
-    if let Some(verdict) = &status.llm.verdict {
+    if let Some(verdict) = &status.llm.verdict
+        && status.llm_review_current()
+    {
         let note = status
             .llm
             .note

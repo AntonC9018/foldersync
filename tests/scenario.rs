@@ -1041,6 +1041,8 @@ fn upstream_changes_already_in_the_local_branch_are_accepted() {
     git(laptop, &["fetch", "-q"]);
     git(laptop, &["cherry-pick", "-x", "main..origin/main^2"]);
     commit_str(laptop, "src/b.py", "b\n", None);
+    // Later local work on the same file makes a plain merge conflict; the copies still count.
+    commit_str(laptop, "src/a.py", "a2\n", None);
     let head = e.project.head();
 
     e.fetch();
@@ -1049,7 +1051,7 @@ fn upstream_changes_already_in_the_local_branch_are_accepted() {
     assert!(!status.pending, "{:?}", status.status.incoming);
     assert!(!status.status.rewritten);
     assert_eq!(e.project.head(), head);
-    assert_eq!(status.status.held, 3);
+    assert_eq!(status.status.held, 4);
     let skipped = e.cli(&["push", laptop.to_str().unwrap()]);
     assert!(skipped.stdout.contains("diverged"), "{}", skipped.stdout);
 
@@ -1060,6 +1062,28 @@ fn upstream_changes_already_in_the_local_branch_are_accepted() {
     assert!(status.pending);
     assert_eq!(status.status.reviewed.as_deref(), Some(remote.as_str()));
     assert_eq!(status.status.remote.as_deref(), Some(more.as_str()));
+}
+
+#[test]
+fn merge_adding_its_own_changes_still_waits() {
+    let e = Env::new();
+    e.fetch();
+    let laptop = &e.project.laptop;
+    git(&e.project.server, &["checkout", "-q", "-b", "feature"]);
+    commit_str(&e.project.server, "src/a.py", "a\n", None);
+    git(&e.project.server, &["checkout", "-q", "main"]);
+    git(&e.project.server, &["merge", "-q", "--no-ff", "--no-commit", "feature"]);
+    commit_str(&e.project.server, "src/evil.py", "evil\n", None);
+    let remote = e.project.push(&[]);
+    git(laptop, &["fetch", "-q"]);
+    git(laptop, &["cherry-pick", "-x", "main..origin/main^2"]);
+    commit_str(laptop, "src/a.py", "a2\n", None);
+
+    e.fetch();
+    let status = e.status(&e.project);
+    assert!(status.pending);
+    assert_eq!(status.status.remote.as_deref(), Some(remote.as_str()));
+    assert_ne!(status.status.reviewed.as_deref(), Some(remote.as_str()));
 }
 
 #[test]
