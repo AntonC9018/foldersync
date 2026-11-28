@@ -1067,12 +1067,21 @@ fn upstream_tree_already_in_the_local_branch_is_accepted() {
     let actions = fetch_guard::repo_actions::repo_actions(&status);
     assert!(actions.trust.is_none() && !actions.review_diff);
 
+    // Force-pushing the local branch over it is not an alarm: the upstream is local history.
+    git(laptop, &["push", "-q", "--force", "origin", "HEAD:main"]);
+    git(&e.project.server, &["fetch", "-q"]);
+    git(&e.project.server, &["reset", "-q", "--hard", "origin/main"]);
+    e.fetch();
+    let status = e.status(&e.project);
+    assert!(!status.pending && !status.status.rewritten);
+    assert_eq!(status.status.reviewed.as_deref(), Some(head.as_str()));
+
     // An upstream change the local branch lacks still waits.
     let more = e.project.push_str(&[("Makefile", "all:\n")]);
     e.fetch();
     let status = e.status(&e.project);
     assert!(status.pending);
-    assert_eq!(status.status.reviewed.as_deref(), Some(remote.as_str()));
+    assert_eq!(status.status.reviewed.as_deref(), Some(head.as_str()));
     assert_eq!(status.status.remote.as_deref(), Some(more.as_str()));
 }
 

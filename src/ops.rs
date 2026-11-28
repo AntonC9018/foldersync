@@ -177,7 +177,8 @@ fn ensure_baseline(repo: &Repo, tracking: &Tracking) -> Result<(), GuardError> {
 }
 
 /// Moves the reviewed commit up to what the local branch already holds: the commits it shares
-/// with the upstream, or, when the branches diverged, the whole upstream once a local commit has
+/// with the upstream (also after a rewrite, when the upstream is now wholly local history, as
+/// after a force push of the local branch), or, when the branches diverged, the whole upstream once a local commit has
 /// exactly its tree (`Repo::holds_tree_of`). A rewritten history or a new tag inside the accepted
 /// range still needs a person.
 fn adopt_local_history(repo: &Repo, tracking: &Tracking) -> Result<(), GuardError> {
@@ -185,7 +186,8 @@ fn adopt_local_history(repo: &Repo, tracking: &Tracking) -> Result<(), GuardErro
     let reviewed = repo.rev(&tracking.reviewed_ref());
     if let (Some(rev), Some(shared)) = (&reviewed, repo.merge_base(&branch, &tracking.upstream))
         && shared != *rev
-        && repo.is_ancestor(rev, &shared)
+        && (repo.is_ancestor(rev, &shared)
+            || repo.rev(&tracking.upstream).as_deref() == Some(shared.as_str()))
     {
         repo.set_reviewed(tracking, &shared, "already in the local branch")?;
     }
