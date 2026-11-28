@@ -375,6 +375,23 @@ impl Repo {
         }
     }
 
+    /// True when merging `theirs` into `ours` would leave the tree of `ours` unchanged, i.e.
+    /// every change `theirs` brings is already in `ours`, whatever the commit hashes.
+    #[must_use]
+    pub fn contains_changes_of(&self, ours: &str, theirs: &str) -> bool {
+        let Ok(merged) = self.run_raw(
+            &["merge-tree", "--write-tree", "--no-messages", ours, theirs],
+            None,
+            &[],
+        ) else {
+            return false;
+        };
+        let Ok(tree) = self.git(&["rev-parse", "--verify", &format!("{ours}^{{tree}}")]) else {
+            return false;
+        };
+        merged.success() && merged.stdout.lines().next().map(str::trim) == Some(tree.as_str())
+    }
+
     pub fn count(&self, revisions: &[&str]) -> Result<usize, GuardError> {
         let mut args = vec!["rev-list", "--count"];
         args.extend_from_slice(revisions);

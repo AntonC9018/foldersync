@@ -1027,6 +1027,42 @@ fn new_tag_on_an_unreviewed_commit_counts_as_incoming() {
 }
 
 #[test]
+fn upstream_changes_already_in_the_local_branch_are_accepted() {
+    let e = Env::new();
+    e.fetch();
+    let laptop = &e.project.laptop;
+    // The same work lands upstream as a merge and locally as a rebased copy, plus local work.
+    git(&e.project.server, &["checkout", "-q", "-b", "feature"]);
+    commit_str(&e.project.server, "package.json", "{}\n", None);
+    commit_str(&e.project.server, "src/a.py", "a\n", None);
+    git(&e.project.server, &["checkout", "-q", "main"]);
+    git(&e.project.server, &["merge", "-q", "--no-ff", "-m", "merge feature", "feature"]);
+    let remote = e.project.push(&[]);
+    git(laptop, &["fetch", "-q"]);
+    git(laptop, &["cherry-pick", "-x", "main..origin/main^2"]);
+    commit_str(laptop, "src/b.py", "b\n", None);
+    let head = e.project.head();
+
+    e.fetch();
+    let status = e.status(&e.project);
+    assert_eq!(status.status.reviewed.as_deref(), Some(remote.as_str()));
+    assert!(!status.pending, "{:?}", status.status.incoming);
+    assert!(!status.status.rewritten);
+    assert_eq!(e.project.head(), head);
+    assert_eq!(status.status.held, 3);
+    let skipped = e.cli(&["push", laptop.to_str().unwrap()]);
+    assert!(skipped.stdout.contains("diverged"), "{}", skipped.stdout);
+
+    // An upstream change the local branch lacks still waits.
+    let more = e.project.push_str(&[("Makefile", "all:\n")]);
+    e.fetch();
+    let status = e.status(&e.project);
+    assert!(status.pending);
+    assert_eq!(status.status.reviewed.as_deref(), Some(remote.as_str()));
+    assert_eq!(status.status.remote.as_deref(), Some(more.as_str()));
+}
+
+#[test]
 fn rewrite_on_a_project_alarms_and_refuses() {
     let e = Env::new();
     e.fetch();

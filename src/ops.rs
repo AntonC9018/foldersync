@@ -176,17 +176,25 @@ fn ensure_baseline(repo: &Repo, tracking: &Tracking) -> Result<(), GuardError> {
     Ok(())
 }
 
+/// Moves the reviewed commit up to what the local branch already holds: the commits it shares
+/// with the upstream, or the whole upstream when its changes are all in the local branch under
+/// other hashes (rebased or cherry-picked copies, a merge of the same work). Accepting such an
+/// upstream brings nothing new into the checkout, even when its history was rewritten.
 fn adopt_local_history(repo: &Repo, tracking: &Tracking) -> Result<(), GuardError> {
+    let branch = format!("refs/heads/{}", tracking.branch);
     let reviewed = repo.rev(&tracking.reviewed_ref());
-    let shared = repo.merge_base(
-        &format!("refs/heads/{}", tracking.branch),
-        &tracking.upstream,
-    );
-    if let (Some(rev), Some(sh)) = (reviewed, shared)
-        && sh != rev
-        && repo.is_ancestor(&rev, &sh)
+    if let (Some(rev), Some(shared)) = (&reviewed, repo.merge_base(&branch, &tracking.upstream))
+        && shared != *rev
+        && repo.is_ancestor(rev, &shared)
     {
-        repo.set_reviewed(tracking, &sh, "already in the local branch")?;
+        repo.set_reviewed(tracking, &shared, "already in the local branch")?;
+    }
+    if let Some(upstream) = repo.rev(&tracking.upstream)
+        && repo.rev(&tracking.reviewed_ref()).as_deref() != Some(upstream.as_str())
+        && !repo.is_ancestor(&upstream, &branch)
+        && repo.contains_changes_of(&branch, &upstream)
+    {
+        repo.set_reviewed(tracking, &upstream, "changes already in the local branch")?;
     }
     Ok(())
 }
@@ -540,8 +548,7 @@ pub fn push(repo: &Repo) -> Result<String, GuardError> {
         return Err(GuardError::refused(
             "incoming commits are waiting; review or integrate before pushing",
         ));
-    }
-    if status.held == 0 {
+    }    if status.held == 0 {
         repo.write_state(
             "push.json",
             &PushState {
