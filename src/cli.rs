@@ -14,6 +14,7 @@ use crate::ops::{
     apply, fetch, hardening_enabled, llm_prompt, llm_review, push_many, report_result, review,
     summarize, trust, wants_llm_review,
 };
+use crate::repo_actions;
 use crate::status::{StatusReport, read_status};
 use crate::t3_review::{self, T3ReviewArgs};
 use crate::tray;
@@ -42,8 +43,11 @@ pub enum Command {
 
     /// Read local status of guarded repositories
     Status {
-        #[arg(long)]
+        #[arg(long, conflicts_with = "entities")]
         json: bool,
+        /// One JSON object per line for each repository the tray lists, for `OliveTin`
+        #[arg(long)]
+        entities: bool,
         repo: Vec<String>,
     },
 
@@ -275,17 +279,25 @@ fn dispatch(cli: Cli) -> Result<i32, GuardError> {
             // Exits 0 regardless: the tray shows each repository's fetch failures.
             Ok(0)
         }
-        Command::Status { json, repo: paths } => {
+        Command::Status {
+            json,
+            entities,
+            repo: paths,
+        } => {
             let config = load_config(config_path.as_deref())?;
             let repos = discover(&config);
             let chosen = select(&repos, &paths)?;
             let groups = (0..chosen.len()).map(|i| vec![i]).collect();
             let ordered = run_parallel_groups(groups, 8, |idx| read_status(chosen[idx]));
-            if json {
-                let report = StatusReport {
-                    repos: ordered.into_iter().map(|(_, st)| st.to_wire()).collect(),
-                };
-                println!("{}", serde_json::to_string(&report)?);
+            if json || entities {
+                let repos: Vec<_> = ordered.into_iter().map(|(_, st)| st.to_wire()).collect();
+                if entities {
+                    for entity in repo_actions::entities(&repos) {
+                        println!("{}", serde_json::to_string(&entity)?);
+                    }
+                } else {
+                    println!("{}", serde_json::to_string(&StatusReport { repos })?);
+                }
             } else {
                 for (_, st) in ordered {
                     for line in describe(&st) {

@@ -17,11 +17,12 @@ use sha2::{Digest, Sha256};
 
 use crate::error::GuardError;
 use crate::git::run_command_captured;
+use crate::repo_actions::{LlmReview, can_push, repo_actions};
 use crate::status::{StatusReport, StatusWire};
 use crate::tray::format::{
     BadgeColor, MAX_LINE_WIDTH, TITLE, clip, compact_overview_label, dbus_menu_label,
-    escape_notification_body, llm_review_saved, needs_attention, overview_buckets, plural,
-    repo_detail_lines, repo_lines, summary_badge,
+    escape_notification_body, needs_attention, overview_buckets, plural, repo_detail_lines,
+    repo_lines, summary_badge,
 };
 use crate::tray::icon::render_badge;
 
@@ -127,6 +128,8 @@ impl FetchGuardTray {
             .collect();
         items.push(MenuItem::Separator);
 
+        let actions = repo_actions(repo);
+
         // Review the diff…
         {
             let tx = self.tx.clone();
@@ -135,7 +138,7 @@ impl FetchGuardTray {
             items.push(
                 StandardItem {
                     label: "Review the diff…".to_owned(),
-                    enabled: s.error.is_none() && (repo.pending || s.behind > 0),
+                    enabled: actions.review_diff,
                     activate: Box::new(move |_| {
                         let _ = tx.send(TrayEvent::ReviewInEditor {
                             name: name_c.clone(),
@@ -154,15 +157,10 @@ impl FetchGuardTray {
             let cli = self.cfg.cli.clone();
             let path_c = path.clone();
             let remote_c = remote.clone();
-            let label = if s.has_after_apply {
-                "Apply and switch…"
-            } else {
-                "Apply…"
-            };
             items.push(
                 StandardItem {
-                    label: label.to_owned(),
-                    enabled: repo.can_apply,
+                    label: actions.apply_label.to_owned(),
+                    enabled: actions.apply,
                     activate: Box::new(move |_| {
                         let _ = tx.send(TrayEvent::InTerminal(vec![
                             cli.clone(),
@@ -179,23 +177,11 @@ impl FetchGuardTray {
         }
 
         // Trust / Mark reviewed…
-        if s.error.is_none()
-            && !remote.is_empty()
-            && (s.rewritten
-                || (s.held > 0 && s.behind > 0)
-                || (!s.tags.is_empty() && !repo.can_apply))
-        {
+        if let Some(label) = actions.trust {
             let tx = self.tx.clone();
             let cli = self.cfg.cli.clone();
             let path_c = path.clone();
             let remote_c = remote;
-            let label = if s.rewritten {
-                "Trust after the rewrite…"
-            } else if s.held > 0 && s.behind > 0 {
-                "Mark reviewed (integrate by hand)…"
-            } else {
-                "Mark tags reviewed…"
-            };
             items.push(
                 StandardItem {
                     label: label.to_owned(),
@@ -216,7 +202,7 @@ impl FetchGuardTray {
         }
 
         // Push now (retry failed push)
-        if s.error.is_none() && !repo.pending && s.held > 0 && s.behind == 0 {
+        if actions.push {
             let tx = self.tx.clone();
             let path_c = path.clone();
             items.push(
@@ -233,26 +219,12 @@ impl FetchGuardTray {
         }
 
         // Review with LLM
-        let running = s.llm.state.as_deref() == Some("running");
-        let saved = llm_review_saved(repo);
-        let llm_label = if running {
-            "Review with LLM (running…)".to_owned()
-        } else if saved {
-            format!(
-                "Review with LLM (saved: {})",
-                s.llm.verdict.as_deref().unwrap_or("")
-            )
-        } else {
-            "Review with LLM".to_owned()
-        };
-        let llm_enabled =
-            s.error.is_none() && !s.incoming.is_empty() && !s.rewritten && !running && !saved;
         {
             let tx = self.tx.clone();
             items.push(
                 StandardItem {
-                    label: dbus_menu_label(&llm_label),
-                    enabled: llm_enabled,
+                    label: dbus_menu_label(&actions.llm.label()),
+                    enabled: actions.llm == LlmReview::Available,
                     activate: Box::new(move |_| {
                         let _ = tx.send(TrayEvent::ReviewWithLlm { path: path.clone() });
                     }),
@@ -405,16 +377,7 @@ impl ksni::Tray for FetchGuardTray {
             );
         }
 
-        let pushable_count = repos
-            .iter()
-            .filter(|r| {
-                r.status.error.is_none()
-                    && !r.status.rewritten
-                    && !r.pending
-                    && r.status.held > 0
-                    && r.status.behind == 0
-            })
-            .count();
+        let pushable_count = repos.iter().filter(|r| can_push(r)).count();
 
         items.push(MenuItem::Separator);
 
