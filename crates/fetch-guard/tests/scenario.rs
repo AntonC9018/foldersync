@@ -2236,8 +2236,14 @@ fn t3_state_db_and_t3_review_refused_without_t3_feature() {
         res.stderr
     );
 
-    let help = Command::new(cli_bin()).args(["t3-review", "--help"]).output().unwrap();
-    assert!(!help.status.success(), "t3-review must be absent without the t3 feature");
+    let help = Command::new(cli_bin())
+        .args(["t3-review", "--help"])
+        .output()
+        .unwrap();
+    assert!(
+        !help.status.success(),
+        "t3-review must be absent without the t3 feature"
+    );
 }
 
 #[cfg(feature = "t3")]
@@ -2285,7 +2291,11 @@ fn guards_t3_projects_and_configured_repos_only() {
     for (ws, auto_pull, deleted) in [
         (project.laptop.to_str().unwrap(), 1i64, None::<&str>),
         (root.join("missing").to_str().unwrap(), 0, None),
-        (root.join("worktrees/project/t3-1").to_str().unwrap(), 0, None),
+        (
+            root.join("worktrees/project/t3-1").to_str().unwrap(),
+            0,
+            None,
+        ),
         (extra_wt.to_str().unwrap(), 0, None),
         (state_repo.to_str().unwrap(), 0, None),
         (root.join("gone").to_str().unwrap(), 0, Some("deleted")),

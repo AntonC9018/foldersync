@@ -159,11 +159,7 @@ pub fn load_config(path: Option<&Path>) -> Result<Config, GuardError> {
         },
     };
     #[cfg(not(feature = "t3"))]
-    if config
-        .t3_state_db
-        .as_deref()
-        .is_some_and(|s| !s.is_empty())
-    {
+    if config.t3_state_db.as_deref().is_some_and(|s| !s.is_empty()) {
         return Err(GuardError::refused(
             "t3StateDb is configured, but fetch-guard was built without the `t3` feature",
         ));

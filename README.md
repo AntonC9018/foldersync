@@ -12,6 +12,14 @@ the content or credentials that come from it.
   plugins that speak JSON on stdin and stdout.
 - **The tray:** one desktop indicator for everything waiting on you.
 
-Status: design only. See [docs/design.md](docs/design.md) and the issues.
+## Workspace layout
+
+- `crates/review-rules`: shared path and file-mode rules for flagging incoming changes.
+- `crates/review-view`: shared text sanitization, terminal paging, and `.diff` review file helpers.
+- `crates/fetch-guard`: `fetch-guard` CLI and tray. Reads repositories from configuration by
+  default (`$XDG_CONFIG_HOME/fetch-guard/config.json` or `--config`). Pass `--features t3` to
+  enable optional T3 project discovery and `t3-review`.
+
+See [docs/design.md](docs/design.md) and the issues for the full design and remaining components.
 
 License: MIT.

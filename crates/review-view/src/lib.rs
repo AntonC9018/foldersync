@@ -384,7 +384,8 @@ mod tests {
 
     #[test]
     fn render_comment_header_and_annotations_work() {
-        let header = render_comment_header(&["line one".to_owned(), String::new(), "two".to_owned()]);
+        let header =
+            render_comment_header(&["line one".to_owned(), String::new(), "two".to_owned()]);
         assert_eq!(header, "# line one\n#\n# two\n\n");
 
         let mut notes = HashMap::new();
