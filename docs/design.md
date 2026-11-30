@@ -185,8 +185,7 @@ folder. There is no LLM auto-clear for now.
 
 ### Secrets in folders
 
-- Secret files are never copied between hosts, are excluded from backups, and feed the credential
-  ledger's watch list.
+- Secret files are never copied between hosts and are excluded from backups.
 - Each host signs in separately. `foldersync status` lists the secrets each host is missing.
 - foldersync does not deliver secrets and does not run sign-ins. Delivery and the setup flow
   belong to the credential tooling below.
@@ -208,87 +207,135 @@ The repository ships a skill. It explains:
 
 ### One plugin system
 
-The same plugin system covers every account credential:
+The same plugin system covers every account credential the control center holds:
 
-- **delivered:** values that start on the laptop;
-- **host-created:** SSH keys, the tailnet identity, provider logins;
-- **folder secrets.**
+- **delivered:** values the laptop makes and copies over, such as API keys, tokens, and Codex and
+  Claude logins run on the laptop;
+- **host identities:** SSH keys and the tailnet identity;
+- **folder secrets:** logins an app makes on the host, such as ScheduleLib's Microsoft sign-in.
 
 | Caller | Uses plugins to |
 |---|---|
-| delivery and re-enroll (setup) | create missing credentials, then deliver them |
+| setup and re-enroll | create missing credentials on the laptop, then deliver them |
 | lockdown | revoke everything a host holds |
-| credential ledger | learn which files to watch |
 | `foldersync status` | report what each host is missing |
+| the agent skill | tell an agent which `credctl create` command to suggest |
+
+### Rules
+
+- **The control center can't create credentials.** No credential it holds may mint others, because
+  revoking a parent does not revoke what it created: SSH keys, deploy keys, access keys and auth
+  keys all outlive the token that made them. Each plugin's `create` asks for the narrowest scopes.
+- **Its own identity where possible:** an IAM user, a Tailscale tag, keys named `<host>/<id>`, and
+  a separate OAuth client ID for apps the user owns, such as ScheduleLib. Revoking it then leaves
+  the laptop signed in.
+- **No host files at lockdown.** Each plugin revokes either a value the laptop holds or everything
+  an identity or account holds. Nothing is read back from the host, so there is no credential
+  ledger.
+- **New credentials come from the laptop.** When an agent on the control center needs one, the
+  skill tells it to propose the inventory entry and ask the user to run
+  `credctl create <host> <id>` on the laptop.
+
+### How each provider is revoked
+
+| Plugin | Lockdown | Setup |
+|---|---|---|
+| `aws` | Attach `AWSDenyAll` to the host's IAM user, then delete its access keys. The deny policy also ends STS sessions, which deleting keys does not | API |
+| `tailscale` | Delete devices and auth keys carrying the host's tag | API |
+| `openrouter` | List keys with the management key, delete those named `<host>/…` | API |
+| `github` | Revoke the delivered fine-grained token by value; delete SSH keys named `<host>/…`; delete the Coder GitHub App installation with an App JWT | Token made by hand from a template (below) |
+| `codex` | Revoke the refresh token the laptop kept from login. This ends the whole session even after the host has rotated it, and the access token stops working at once | `codex login --device-auth` on the laptop into a temporary home; deliver `auth.json` |
+| `claude` | Revoke the token by value; it stops working at once | `claude setup-token` on the laptop; deliver the token |
+| `microsoft` | Account-wide: Graph `revokeSignInSessions` when the laptop holds a token with `User.RevokeSessions.All` (needs tenant admin consent), otherwise the "Sign out everywhere" step at mysignins.microsoft.com. The laptop signs in again afterwards | The app's paste-URL login through `ssh -t` |
+| `google` | Revoking any token revokes the whole grant for that user and client. With a client ID used only by the host, remove that app's access; otherwise revoke with the laptop's own token and sign in again | The app's login |
+| `report` | A manual step that names a value to change, such as a registry password | none |
+
+The Codex and Claude rows were tested on 2026-11-30 with throwaway logins. The laptop never
+refreshes the Codex copy it keeps, since refreshing would rotate the host's session.
+
+The control center's GitHub token is fine-grained, with no expiry:
+
+- all repositories the user owns, which covers repositories created later;
+- read and write on Contents, Pull requests and Issues; write on Repository creation, which also
+  allows forks; read on Metadata;
+- nothing else: no Administration (deploy keys, collaborators, rulesets, deleting repositories), no
+  Workflows, Secrets or Webhooks, no account permissions (SSH and GPG keys).
 
 ### Protocol
 
 A plugin is an executable named `credential-<name>`. It reads one JSON request on stdin and writes
-one JSON reply on stdout. The request carries:
+results as JSON Lines on stdout, one line per item as each finishes. Every request and every
+`describe` reply carries an integer `protocol` version, and `credctl` refuses a mismatch.
 
-- the operation;
-- the entry's `config`;
-- the host;
-- paths to the laptop values the plugin declared it needs.
+The request carries:
+
+- the operation and the host;
+- `items`: each with its ID, its own `config` and, for `revoke`, its handle;
+- `needs`: a map from each laptop value the plugin declared to that value's file.
 
 | Op | Does | Returns |
 |---|---|---|
-| `describe` | Says what the plugin can do | How it creates (`api`, `guided`, `none`), how it revokes (`api`, `api-or-manual`, `manual`), which laptop values it `needs`, and the manual-steps text |
-| `create` | Mints through an API into the laptop store; for guided creation, returns commands for the runner to run interactively, such as `ssh -t <host> <app> auth login --paste-url` | An identifier for later revocation |
-| `revoke` | Revokes the credential | `revoked`, `manual` (with steps and a link) or `failed` |
-| `check` | Optional validity check | `present`, `missing` or `expired` |
+| `describe` | Says what the plugin can do | How it creates (`api`, `guided`, `none`); how it revokes (`api`, `api-or-manual`, `manual`); whether it covers a whole identity or account; its `needs`; its endpoint hosts; manual-steps text |
+| `create` | Makes the credential on the laptop: through an API, or by running a guided login such as a device login in a temporary home | The value to deliver and the handle to keep |
+| `revoke` | Revokes every item of this plugin for one host in one call, batching provider requests | Per item: `revoked`, `manual` (steps and a link) or `failed` (a reason) |
+| `check` | Optional validity check through the provider's API | `valid`, `invalid` or `unknown` |
 
-- The plugin decides between API and manual revocation at run time. Lockdown records a `manual`
-  result as a pending manual step.
-  - *Example:* the Microsoft plugin calls Graph `revokeSignInSessions` only when the laptop holds a
-    token with `User.RevokeSessions.All`. That permission needs tenant admin consent. Otherwise it
-    returns the "Sign out everywhere" step for mysignins.microsoft.com.
-  - The control center's own tokens never get that permission.
-- Plugins run only on the laptop. They read the laptop values they declared in `needs`, by name,
-  from the laptop's private secret directory. A guided login reaches a host only through the
-  `ssh -t` command the runner executes.
+- `credctl` writes delivered values and handles atomically with mode 0600 into the laptop's
+  private secret directory. Plugins never learn the directory layout.
+- A missing `needs` value stops `credctl` before the plugin runs, naming the value.
+- `revoke` is idempotent: revoking something already revoked returns `revoked`.
+- Presence on a host comes from `foldersync status`, not from `check`.
+
+### Lockdown
+
+- Lockdown isolates the host first, then runs every plugin's `revoke` in parallel.
+- Each call times out after 60 seconds plus 1 second per item, at most 10 minutes. `credctl`
+  records each result line as it arrives. Items without one become `failed: timeout`, and
+  `credctl revoke --retry` runs them again.
+- Every `manual` or `failed` item becomes a pending row in `status.json`. The tray shows the rows
+  with a "Done" button, and `credctl pending` lists them. Lockdown counts as finished only when
+  every row is revoked or confirmed.
+
+### Plugin rules
+
+These hold for every plugin. The Rust SDK enforces what it can.
+
+- Endpoints and client IDs are compiled in. `describe` lists the endpoint hosts, and the SDK's HTTP
+  client refuses any other.
+- Account-wide actions target only accounts configured on the laptop.
+- No shell. Tokens never appear in results or logs.
+- A plugin sees only its own `needs` values, since each runs in its own process.
 
 ### Declaration
 
 There are two places, with one shape (`plugin` plus `config`):
 
-- **the host inventory** in nix-config, for delivered and host-created credentials;
-- **`[[secret]]` rules** in `.sync.toml`.
+- **The host inventory in nix-config**, for delivered credentials and host identities:
+  `credentials.hosts.<host>.<id> = { plugin; config; deliver ? { path; mode; owner; }; }`.
+  The attribute name is the ID. An entry with `deliver` is copied to the host. The `needs` names
+  map to laptop files in `credentials.laptopValues.<name>`. `nix eval --json` produces the
+  inventory that `credctl` reads.
+- **`[[secret]]` rules in `.sync.toml`**, for folder secrets. Each rule has a `name`; its full ID
+  is `<folder>/<name>`. `credctl` gets the rules from `foldersync secrets --json` on the laptop,
+  which reads only manifests the laptop has accepted. Incoming review holds the removal of a rule,
+  so a compromised control center can't hide one.
 
-Lockdown revokes the union of both. It finds the folder secrets on a host through the credential
-ledger.
+Lockdown revokes the union of both, grouped by plugin.
 
 ### Code
 
 - **This repository:**
   - the protocol;
-  - `credctl`, a Rust runner with `create`, `revoke` and `check` over an inventory JSON;
-  - the TypeScript SDK;
-  - the generic plugins: `microsoft`, `google`, `github`, `openrouter`, `aws`, `tailscale`,
-    `codex`, `claude`, and `report`, which lists a value for manual change.
-- **Each app's repository:** plugins for that app.
-- **nix-config:** packages the plugins onto `PATH`, produces the inventory JSON with `nix eval`,
-  and holds setup-specific values.
+  - `credctl`, the Rust runner, with `create`, `revoke`, `check` and `pending`;
+  - the plugin SDK crate;
+  - the generic plugins as one Rust binary, with a `credential-<name>` link for each.
+- **Each app's repository:** its plugin, in any language, as the flake output
+  `packages.<system>.credential-plugin`.
+- **nix-config:** puts the plugins on `PATH`, holds the inventory and the setup-specific values.
 - **Lockdown:** host isolation plus `credctl revoke`.
-- **Setup and re-enroll:** `credctl create` plus delivery. For each `login` secret that
-  `foldersync status` reports missing, setup runs the guided `ssh -t` login. This is the single
-  setup script per host.
-
-### Ledger watch
-
-The control center records each host-created credential file off-host, so lockdown always has the
-current one. `foldersync ledger-watch` feeds that ledger for folder secrets:
-
-- It runs on the control center as a systemd service. It is Linux-only for now.
-- It reads the folder list from the registry, never by rescanning the roots.
-- It uses inotify on each secret glob's fixed folder, such as `auth/microsoft/`.
-- It uploads only when a file's content hash changes, after 10 seconds without further writes.
-
-Why it is cheap:
-
-- inotify costs no CPU while nothing changes, and about 1 KB of kernel memory per watched folder.
-- Nothing is polled or rescanned.
-- One upload per token refresh is at most about 720 a month per secret.
+- **Setup and re-enroll:** `credctl create <host>` makes every missing credential and delivers it.
+  For each folder secret that `foldersync status` reports missing, it runs the app's login
+  through `ssh -t`. This is the single setup script per host.
 
 ## Repository layout
 
@@ -297,7 +344,7 @@ The repository is one MIT-licensed Cargo workspace:
 - **shared crates:** rules, the diff and review view, and the tray, which is a StatusNotifierItem
   with optional KDE integration;
 - **binaries:** `foldersync`, `fetch-guard` and `credctl`;
-- **a TypeScript package** with the plugin SDK and the generic plugins;
+- **the credential plugin SDK crate** and the generic plugins binary;
 - **the agent skill.**
 
 fetch-guard moves here from nix-config. Its T3 integration (repositories from T3's database,
