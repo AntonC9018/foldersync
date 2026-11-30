@@ -2,7 +2,6 @@
 
 This is the design settled in
 [aws-infra#26](https://github.com/AntonC9018/aws-infra/issues/26) on 2026-11-30.
-Points marked **Proposed** were put to the user in the last round and are not yet confirmed.
 
 ## Setting
 
@@ -78,7 +77,7 @@ plugin = "microsoft"
 allow = []        # files cleared as false positives
 # rules = [...]   # extra credential-scan rules
 
-[group]           # Proposed shape, see "Groups"
+[group]           # see "Groups"
 name    = "schedulelib"
 members = ["~/.config/ScheduleLib"]
 [group.hooks]
@@ -103,7 +102,6 @@ lock = "locks/foldersync.lock"
   - Unpushed commits or uncommitted tracked changes on either host show as a tray state saying
     the hosts may run different code.
   - The next sync clears that state once the work is pushed. Pushing triggers nothing.
-    **Proposed.**
 - **A repo without a remote:** `enroll` creates a bare repo on the control center under
   `~/.local/share/foldersync/git/<folder>.git` and sets it as the remote on both hosts. The rules
   for repos with a remote then apply.
@@ -122,7 +120,7 @@ One of three mechanisms keeps the app and the sync apart:
   - After 6 skipped hours in a row, foldersync notifies.
 - **`stop` / `start`:** shell commands run on both hosts. If `stop` fails, the folder is skipped.
   On the control center they run under a guard, so `start` still runs if the laptop disconnects.
-- **`check-running`** (**Proposed**): a command that exits 0 while the app runs. If it does, the
+- **`check-running`:** a command that exits 0 while the app runs. If it does, the
   folder is skipped. foldersync runs it before and after the sync and warns if the app started in
   between. The race in that gap is documented. It is meant for apps that start rarely.
 
@@ -133,7 +131,7 @@ A folder with `[databases]` must declare one of the three.
 Folders that belong to one app sync together, for example ScheduleLib's
 `~/.local/share/ScheduleLib` and `~/.config/ScheduleLib`.
 
-- **Proposed:** the primary folder's manifest has a `[group]` table with the members and the
+- The primary folder's manifest has a `[group]` table with the members and the
   hooks. Member folders keep their own `.sync.toml` only for `exclude` and `[[secret]]`.
 - A group syncs in one unison run, under one lock. If any member fails, the whole group is
   reported as failed.
@@ -176,7 +174,7 @@ the laptop or leak its secrets:
 - changes to `[hooks]` or `[group.hooks]` in a manifest;
 - removing or narrowing a `[[secret]]` rule, adding a `[scan] allow` entry, or adding an
   `exclude` that newly covers a secret path. Otherwise the laptop would send its own secret files
-  to the control center. **Proposed.**
+  to the control center.
 - `.envrc`;
 - new files with the executable bit set;
 - symlinks that point outside the folder.
@@ -207,8 +205,6 @@ The repository ships a skill. It explains:
 - the secret rules: never copy, print or refresh a secret by hand.
 
 ## Credentials
-
-**Proposed** as a whole; the user asked for plugins, and this is their shape.
 
 ### One plugin system
 
