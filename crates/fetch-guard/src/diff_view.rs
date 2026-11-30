@@ -193,6 +193,7 @@ fn print_log(repo: &Repo, revisions: &str) {
             "--date=short",
             "--format=  %h  %ad  %an <%ae>%n      %s",
             "--name-status",
+            "--diff-merges=first-parent",
             revisions,
         ],
         None,
@@ -208,10 +209,12 @@ fn print_log(repo: &Repo, revisions: &str) {
 }
 
 /// Pages git output with every terminal control sequence escaped (`less -FX`, without `-R`),
-/// falling back to stdout if `less` is unavailable.
-pub fn page(repo: &Repo, git_args: &[&str]) {
+/// falling back to stdout if `less` is unavailable. Incomplete output (git failed, timed out, or
+/// hit the capture limit) is paged with a warning at its end, since an error printed before the
+/// pager starts scrolls out of view.
+pub fn page<S: AsRef<str>>(repo: &Repo, git_args: &[S]) {
     let mut args = vec!["--no-pager", "-c", "color.ui=never"];
-    args.extend_from_slice(git_args);
+    args.extend(git_args.iter().map(AsRef::as_ref));
     let result = match repo.run_raw(&args, None, &[]) {
         Ok(res) => res,
         Err(err) => {
@@ -219,38 +222,42 @@ pub fn page(repo: &Repo, git_args: &[&str]) {
             return;
         }
     };
-    if !result.success() {
-        let msg = if result.timed_out {
-            "git timed out while generating diff".to_owned()
+    let failure = (!result.success()).then(|| {
+        if result.timed_out {
+            "git timed out while generating diff; output is incomplete".to_owned()
         } else if let Some(tail) = result.stderr_tail() {
-            format!("git failed: {}", safe(&tail, false))
+            format!(
+                "git failed, output may be incomplete: {}",
+                safe(&tail, false)
+            )
         } else {
             format!(
-                "git exited with {}",
+                "git exited with {}; output may be incomplete",
                 result
                     .code
                     .map_or_else(|| "signal".to_owned(), |c| c.to_string())
             )
-        };
-        eprintln!("{}", paint(&msg, &[RED, BOLD]));
+        }
+    });
+    if let Some(msg) = &failure {
+        eprintln!("{}", paint(msg, &[RED, BOLD]));
         if result.stdout.is_empty() {
             return;
         }
     }
-    if result.truncated {
-        let mut text = result.stdout;
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
-        }
-        text.push_str(review_view::TRUNCATED_BANNER);
-        review_view::page_text(&text);
-    } else {
-        review_view::page_text(&result.stdout);
+    let warnings: Vec<&str> = failure
+        .as_deref()
+        .into_iter()
+        .chain(result.truncated.then_some(TRUNCATED_WARNING))
+        .collect();
+    let mut text = result.stdout;
+    if !warnings.is_empty() && !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
     }
-}
-
-pub fn ensure_private_dir(path: &Path) -> Result<(), GuardError> {
-    Ok(review_view::ensure_private_dir(path)?)
+    for warning in warnings {
+        text.push_str(&review_view::warning_banner(warning));
+    }
+    review_view::page_text(&text);
 }
 
 pub fn review_dir() -> Result<PathBuf, GuardError> {
@@ -487,16 +494,169 @@ pub fn refresh_open_review_files(repo: &Repo) {
     }
 }
 
-fn run_diff_capture(repo: &Repo, args: &[&str]) -> Result<(String, bool), GuardError> {
-    let out = repo.run_raw(args, None, &[])?;
+/// Warning placed around a `.diff` file or pager view whose git output hit the capture limit.
+const TRUNCATED_WARNING: &str =
+    "diff output exceeded capture limit and was truncated; inspect with git";
+
+/// Global git options that pin the patch format of `.diff` files regardless of user config.
+const STABLE_PATCH_OPTIONS: &[&str] = &[
+    "--no-pager",
+    "-c",
+    "color.ui=never",
+    "-c",
+    "core.quotePath=false",
+    "-c",
+    "diff.noprefix=false",
+    "-c",
+    "diff.mnemonicPrefix=false",
+];
+
+/// Patch arguments shared by every `git log` review view: no external diff or textconv drivers,
+/// oldest commit first, and merges shown as their first-parent diff (as the classifier sees them).
+const LOG_PATCH_ARGS: &[&str] = &[
+    "log",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--diff-merges=first-parent",
+    "--reverse",
+    "--patch",
+];
+
+/// Patch arguments for a net `git diff` review view.
+const DIFF_PATCH_ARGS: &[&str] = &[
+    "diff",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--stat",
+    "--patch",
+];
+
+/// The incoming-change views shared by the interactive pager and the editor `.diff` files, so
+/// both always cover the same commits and paths.
+pub struct IncomingDiff<'a> {
+    remote: &'a str,
+    /// Base of the net flagged-files diff: the last reviewed commit, else the local branch.
+    base: Option<&'a str>,
+    /// Commits already local or reviewed, excluded from the incoming log.
+    exclusions: Vec<String>,
+}
+
+impl<'a> IncomingDiff<'a> {
+    #[must_use]
+    pub fn new(status: &'a Status) -> Self {
+        let exclusions = [status.local.as_deref(), status.reviewed.as_deref()]
+            .into_iter()
+            .flatten()
+            .map(|rev| format!("^{rev}"))
+            .collect();
+        Self {
+            remote: status.remote.as_deref().unwrap_or(""),
+            base: status.reviewed.as_deref().or(status.local.as_deref()),
+            exclusions,
+        }
+    }
+
+    /// Every incoming commit's patch with a diffstat.
+    #[must_use]
+    pub fn log_args(&self) -> Vec<String> {
+        let mut args = to_owned_args(LOG_PATCH_ARGS);
+        args.push("--stat".to_owned());
+        args.push(self.remote.to_owned());
+        args.extend(self.exclusions.iter().cloned());
+        args
+    }
+
+    /// The incoming changes limited to `paths`: a net diff from [`Self::base`] when there is one,
+    /// otherwise every commit's patch touching them.
+    #[must_use]
+    pub fn flagged_args(&self, paths: &[String]) -> Vec<String> {
+        let mut args = vec!["--literal-pathspecs".to_owned()];
+        match self.base {
+            Some(base) => {
+                args.extend(to_owned_args(DIFF_PATCH_ARGS));
+                args.push(base.to_owned());
+            }
+            None => args.extend(to_owned_args(LOG_PATCH_ARGS)),
+        }
+        args.push(self.remote.to_owned());
+        args.push("--".to_owned());
+        args.extend(paths.iter().cloned());
+        args
+    }
+
+    /// Paths [`Self::flagged_args`] could show.
+    pub fn changed_paths(&self, repo: &Repo) -> Result<BTreeSet<String>, GuardError> {
+        let out = match self.base {
+            Some(base) => repo.run_checked(&["diff", "-z", "--name-only", base, self.remote])?,
+            None => repo.run_checked(&[
+                "log",
+                "--format=",
+                "--name-only",
+                "-z",
+                "--diff-merges=first-parent",
+                self.remote,
+            ])?,
+        };
+        Ok(out
+            .stdout
+            .split('\0')
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect())
+    }
+
+    /// Paths worth a separate look: those flagged by the rules, plus those the LLM review or
+    /// pre-checks named for the current remote commit, restricted to `changed`.
+    #[must_use]
+    pub fn flagged_paths(status: &Status, changed: &BTreeSet<String>) -> Vec<String> {
+        let mut flagged: BTreeSet<String> = status
+            .incoming
+            .iter()
+            .flat_map(|c| c.flags.iter().map(|f| f.path.clone()))
+            .collect();
+        if status.llm.new.as_deref() == status.remote.as_deref() {
+            let finding_paths = status.llm.findings.iter().flatten().map(|f| &f.path);
+            let precheck_paths = status.llm.prechecks.iter().flatten().map(|f| &f.path);
+            let llm_paths = finding_paths.chain(precheck_paths);
+            flagged.extend(
+                llm_paths
+                    .filter(|path| !path.is_empty() && changed.contains(*path))
+                    .cloned(),
+            );
+        }
+        flagged.into_iter().collect()
+    }
+}
+
+fn to_owned_args(args: &[&str]) -> Vec<String> {
+    args.iter().map(|&arg| arg.to_owned()).collect()
+}
+
+/// Runs git with [`STABLE_PATCH_OPTIONS`] and returns its output and whether it was truncated.
+fn capture_patch<S: AsRef<str>>(repo: &Repo, args: &[S]) -> Result<(String, bool), GuardError> {
+    let mut full_args: Vec<&str> = STABLE_PATCH_OPTIONS.to_vec();
+    full_args.extend(args.iter().map(AsRef::as_ref));
+    let out = repo.run_raw(&full_args, None, &[])?;
     if !out.success() {
         return Err(GuardError::CommandFailed {
-            command: format!("git -C {} {}", repo.path_str(), args.join(" ")),
+            command: format!("git -C {} {}", repo.path_str(), full_args.join(" ")),
             code: out.code,
             stderr_tail: out.stderr_tail(),
         });
     }
     Ok((out.stdout, out.truncated))
+}
+
+/// Formats a sanitized `.diff` file body and writes it privately.
+fn write_diff_file(
+    path: &Path,
+    header: &str,
+    body: &str,
+    truncated: bool,
+) -> Result<(), GuardError> {
+    let warning = truncated.then_some(TRUNCATED_WARNING);
+    review_view::write_private_file(path, &review_view::format_diff_file(header, body, warning))?;
+    Ok(())
 }
 
 /// Writes sanitized `.diff` file(s) for an editor review and returns their paths.
@@ -513,7 +673,7 @@ pub fn build_review_files(
     }
     let target_dir = match out_dir {
         Some(dir) => {
-            ensure_private_dir(dir)?;
+            review_view::ensure_private_dir(dir)?;
             dir.to_path_buf()
         }
         None => review_dir()?,
@@ -525,178 +685,41 @@ pub fn build_review_files(
 
     if status.rewritten {
         let (diff_out, truncated) = if let Some(reviewed) = status.reviewed.as_deref() {
+            let mut args = DIFF_PATCH_ARGS.to_vec();
             let range = format!("{reviewed}..{remote}");
-            run_diff_capture(
-                repo,
-                &[
-                    "--no-pager",
-                    "-c",
-                    "color.ui=never",
-                    "-c",
-                    "core.quotePath=false",
-                    "-c",
-                    "diff.noprefix=false",
-                    "-c",
-                    "diff.mnemonicPrefix=false",
-                    "diff",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "--stat",
-                    "--patch",
-                    &range,
-                ],
-            )?
+            args.push(&range);
+            capture_patch(repo, &args)?
         } else {
             (String::new(), false)
         };
         let path = target_dir.join(format!("{prefix}-rewrite.diff"));
-        review_view::write_private_file(
-            &path,
-            &review_view::format_diff_file(&header, &sanitize_text(&diff_out), truncated),
-        )?;
+        write_diff_file(&path, &header, &sanitize_text(&diff_out), truncated)?;
         return Ok(vec![path]);
     }
 
-    let mut exclusions = Vec::new();
-    if let Some(local) = &status.local {
-        exclusions.push(format!("^{local}"));
-    }
-    if let Some(reviewed) = &status.reviewed {
-        exclusions.push(format!("^{reviewed}"));
-    }
-    let mut full_args = vec![
-        "--no-pager",
-        "-c",
-        "color.ui=never",
-        "-c",
-        "core.quotePath=false",
-        "-c",
-        "diff.noprefix=false",
-        "-c",
-        "diff.mnemonicPrefix=false",
-        "log",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--diff-merges=first-parent",
-        "--reverse",
-        "--patch",
-        "--stat",
-        remote,
-    ];
-    for ex in &exclusions {
-        full_args.push(ex);
-    }
-    let (full_out, full_truncated) = run_diff_capture(repo, &full_args)?;
-    let full_body = annotate_diff_with_llm(
-        &sanitize_text(&full_out),
-        &status.llm,
-        status.remote.as_deref(),
-    );
-    let full_path = target_dir.join(format!("{prefix}.diff"));
-    review_view::write_private_file(
-        &full_path,
-        &review_view::format_diff_file(&header, &full_body, full_truncated),
-    )?;
-    let mut files = vec![full_path];
-
-    let base = status.reviewed.as_deref().or(status.local.as_deref());
-    let all_changed: BTreeSet<String> = if let Some(base_rev) = base {
-        repo.run_checked(&["diff", "-z", "--name-only", base_rev, remote])?
-            .stdout
-            .split('\0')
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .collect()
-    } else {
-        repo.run_checked(&["log", "--format=", "--name-only", "-z", remote])?
-            .stdout
-            .split('\0')
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .collect()
+    let incoming = IncomingDiff::new(status);
+    let annotate = |text: &str| {
+        annotate_diff_with_llm(&sanitize_text(text), &status.llm, status.remote.as_deref())
     };
 
-    let mut flagged_set: BTreeSet<String> = status
-        .incoming
-        .iter()
-        .flat_map(|c| c.flags.iter().map(|f| f.path.clone()))
-        .collect();
-    if status.llm.new.as_deref() == status.remote.as_deref() {
-        for finding in status.llm.findings.as_deref().unwrap_or(&[]) {
-            if !finding.path.is_empty() && all_changed.contains(&finding.path) {
-                flagged_set.insert(finding.path.clone());
-            }
-        }
-        for finding in status.llm.prechecks.as_deref().unwrap_or(&[]) {
-            if !finding.path.is_empty() && all_changed.contains(&finding.path) {
-                flagged_set.insert(finding.path.clone());
-            }
-        }
-    }
+    let (full_out, full_truncated) = capture_patch(repo, &incoming.log_args())?;
+    let full_path = target_dir.join(format!("{prefix}.diff"));
+    write_diff_file(&full_path, &header, &annotate(&full_out), full_truncated)?;
+    let mut files = vec![full_path];
 
-    let flagged_paths: Vec<String> = flagged_set.into_iter().collect();
+    let all_changed = incoming.changed_paths(repo)?;
+    let flagged_paths = IncomingDiff::flagged_paths(status, &all_changed);
     if !flagged_paths.is_empty()
         && (all_changed.is_empty() || flagged_paths.len() < all_changed.len())
     {
-        let (flagged_out, flagged_truncated) = if let Some(base_rev) = base {
-            let mut args = vec![
-                "--literal-pathspecs",
-                "--no-pager",
-                "-c",
-                "color.ui=never",
-                "-c",
-                "core.quotePath=false",
-                "-c",
-                "diff.noprefix=false",
-                "-c",
-                "diff.mnemonicPrefix=false",
-                "diff",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--stat",
-                "--patch",
-                base_rev,
-                remote,
-                "--",
-            ];
-            for p in &flagged_paths {
-                args.push(p);
-            }
-            run_diff_capture(repo, &args)?
-        } else {
-            let mut args = vec![
-                "--literal-pathspecs",
-                "--no-pager",
-                "-c",
-                "color.ui=never",
-                "-c",
-                "core.quotePath=false",
-                "-c",
-                "diff.noprefix=false",
-                "-c",
-                "diff.mnemonicPrefix=false",
-                "log",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--reverse",
-                "--patch",
-                remote,
-                "--",
-            ];
-            for p in &flagged_paths {
-                args.push(p);
-            }
-            run_diff_capture(repo, &args)?
-        };
-        let flagged_body = annotate_diff_with_llm(
-            &sanitize_text(&flagged_out),
-            &status.llm,
-            status.remote.as_deref(),
-        );
+        let (flagged_out, flagged_truncated) =
+            capture_patch(repo, &incoming.flagged_args(&flagged_paths))?;
         let flagged_path = target_dir.join(format!("{prefix}-flagged.diff"));
-        review_view::write_private_file(
+        write_diff_file(
             &flagged_path,
-            &review_view::format_diff_file(&header, &flagged_body, flagged_truncated),
+            &header,
+            &annotate(&flagged_out),
+            flagged_truncated,
         )?;
         // VS Code focuses the first file argument when opening multiple tabs.
         files.insert(0, flagged_path);

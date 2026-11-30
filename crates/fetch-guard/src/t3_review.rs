@@ -117,37 +117,37 @@ const MAX_READ_PAGES: usize = 500;
 const MAX_PROJECT_PAGES: usize = 200;
 const MAX_ARCHIVE_PAGES: usize = 200;
 
-/// Extracts JSON-RPC payloads from an SSE body (joining multi-line `data:` blocks per event)
-/// or from a plain JSON response body.
-#[cfg(test)]
-fn parse_mcp_payloads(body: &str, streamed: bool) -> Result<Vec<Value>, GuardError> {
-    let mut payloads = Vec::new();
-    if streamed {
-        let mut current = Vec::new();
-        for raw_line in body.lines() {
-            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-            if line.is_empty() {
-                if !current.is_empty() {
-                    let joined = current.join("\n");
-                    current.clear();
-                    if !joined.trim().is_empty() {
-                        payloads.push(serde_json::from_str(&joined)?);
-                    }
-                }
-            } else if let Some(data) = line.strip_prefix("data:") {
-                current.push(data.strip_prefix(' ').unwrap_or(data));
-            }
+/// Incremental Server-Sent Events decoder that yields each event's joined `data:` lines.
+#[derive(Default)]
+struct SseEvents {
+    data: Vec<String>,
+}
+
+impl SseEvents {
+    /// Feeds one line (with or without its `\n` / `\r\n` terminator) and returns the completed
+    /// event's data when the line ends an event.
+    fn feed_line(&mut self, line: &str) -> Option<String> {
+        let line = line.strip_suffix('\n').unwrap_or(line);
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.is_empty() {
+            return self.finish();
         }
-        if !current.is_empty() {
-            let joined = current.join("\n");
-            if !joined.trim().is_empty() {
-                payloads.push(serde_json::from_str(&joined)?);
-            }
+        if let Some(data) = line.strip_prefix("data:") {
+            self.data
+                .push(data.strip_prefix(' ').unwrap_or(data).to_owned());
         }
-    } else if !body.trim().is_empty() {
-        payloads.push(serde_json::from_str(body)?);
+        None
     }
-    Ok(payloads)
+
+    /// Returns the data of an event left unterminated at the end of the stream.
+    fn finish(&mut self) -> Option<String> {
+        if self.data.is_empty() {
+            return None;
+        }
+        let joined = self.data.join("\n");
+        self.data.clear();
+        (!joined.trim().is_empty()).then_some(joined)
+    }
 }
 
 impl McpSession {
@@ -262,7 +262,7 @@ impl McpSession {
         let mut reader =
             BufReader::new(response.body_mut().as_reader().take(MAX_MCP_BODY_BYTES + 1));
         let mut payloads = Vec::new();
-        let mut current: Vec<String> = Vec::new();
+        let mut events = SseEvents::default();
         let mut raw_line = Vec::new();
         let mut total_bytes: u64 = 0;
 
@@ -271,39 +271,26 @@ impl McpSession {
             let read = reader
                 .read_until(b'\n', &mut raw_line)
                 .map_err(|e| GuardError::t3(format!("MCP response read error: {e}")))?;
-            if read == 0 {
-                break;
-            }
-            total_bytes = total_bytes.saturating_add(read as u64);
-            if total_bytes > MAX_MCP_BODY_BYTES {
-                return Err(GuardError::t3(
-                    "MCP response read error: body exceeded size limit",
-                ));
-            }
-            let line_str = std::str::from_utf8(&raw_line)
-                .map_err(|e| GuardError::t3(format!("MCP response read error: {e}")))?;
-            let without_lf = line_str.strip_suffix('\n').unwrap_or(line_str);
-            let line = without_lf.strip_suffix('\r').unwrap_or(without_lf);
-            if line.is_empty() {
-                if !current.is_empty() {
-                    let joined = current.join("\n");
-                    current.clear();
-                    if !joined.trim().is_empty() {
-                        let payload: Value = serde_json::from_str(&joined)?;
-                        self.dispatch_server_request(&payload, depth)?;
-                        payloads.push(payload);
-                    }
+            let event = if read == 0 {
+                events.finish()
+            } else {
+                total_bytes = total_bytes.saturating_add(read as u64);
+                if total_bytes > MAX_MCP_BODY_BYTES {
+                    return Err(GuardError::t3(
+                        "MCP response read error: body exceeded size limit",
+                    ));
                 }
-            } else if let Some(data) = line.strip_prefix("data:") {
-                current.push(data.strip_prefix(' ').unwrap_or(data).to_owned());
-            }
-        }
-        if !current.is_empty() {
-            let joined = current.join("\n");
-            if !joined.trim().is_empty() {
-                let payload: Value = serde_json::from_str(&joined)?;
+                let line = std::str::from_utf8(&raw_line)
+                    .map_err(|e| GuardError::t3(format!("MCP response read error: {e}")))?;
+                events.feed_line(line)
+            };
+            if let Some(data) = event {
+                let payload: Value = serde_json::from_str(&data)?;
                 self.dispatch_server_request(&payload, depth)?;
                 payloads.push(payload);
+            }
+            if read == 0 {
+                break;
             }
         }
         Ok(payloads)
@@ -1738,12 +1725,29 @@ mod tests {
         assert!(saw_delete, "expected session DELETE on drop");
     }
 
+    fn decode_sse(body: &str) -> Vec<String> {
+        let mut events = SseEvents::default();
+        let mut out: Vec<String> = body
+            .split_inclusive('\n')
+            .filter_map(|line| events.feed_line(line))
+            .collect();
+        out.extend(events.finish());
+        out
+    }
+
     #[test]
     fn sse_joins_multiline_data_events() {
         let body = "event: message\ndata: {\"jsonrpc\":\"2.0\",\ndata: \"id\":\"1\",\"result\":{\"ok\":true}}\n\n";
-        let parsed = parse_mcp_payloads(body, true).unwrap();
+        let parsed = decode_sse(body);
         assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0]["result"]["ok"], json!(true));
+        let value: Value = serde_json::from_str(&parsed[0]).unwrap();
+        assert_eq!(value["result"]["ok"], json!(true));
+    }
+
+    #[test]
+    fn sse_handles_crlf_blank_data_and_unterminated_final_event() {
+        let body = "data: 1\r\n\r\n: comment\r\ndata:\r\n\r\ndata:2\ndata: 3";
+        assert_eq!(decode_sse(body), vec!["1".to_owned(), "2\n3".to_owned()]);
     }
 
     #[test]

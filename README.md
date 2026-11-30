@@ -20,6 +20,15 @@ the content or credentials that come from it.
   default (`$XDG_CONFIG_HOME/fetch-guard/config.json` or `--config`). Pass `--features t3` to
   enable optional T3 project discovery and `t3-review`.
 
+## fetch-guard configuration notes
+
+- A build without the `t3` feature refuses a configuration that sets `t3StateDb`.
+  A `reviewer.command` that runs `fetch-guard t3-review` also needs that feature.
+  The flake builds it as `packages.<system>.fetch-guard-t3`; `fetch-guard` is the build without it.
+- `reviewer.timeoutMinutes` (default 30) is the limit fetch-guard enforces on a review:
+  it kills the reviewer and records a failure.
+  Keep any timeout inside `reviewer.command`, such as `t3-review --timeout-minutes`, no higher.
+
 See [docs/design.md](docs/design.md) and the issues for the full design and remaining components.
 
 License: MIT.

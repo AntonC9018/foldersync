@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use crate::diff_view::{plural_with, short as short_len, status_summary_lines};
-use crate::review_prompt::sanitize_line;
 use crate::status::StatusWire;
+use review_view::sanitize_line;
 
 pub const TITLE: &str = "Fetch guard";
 pub const MAX_LINE_WIDTH: usize = 64;

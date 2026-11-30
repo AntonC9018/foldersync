@@ -16,14 +16,14 @@ use serde_json::Value;
 
 use crate::config::ReviewerConfig;
 use crate::diff_view::{
-    BOLD, RED, ask, build_review_files, page, paint, plural, refresh_open_review_files, safe,
-    sanitize_text, short, show_review,
+    BOLD, IncomingDiff, RED, ask, build_review_files, page, paint, plural,
+    refresh_open_review_files, safe, sanitize_text, short, show_review,
 };
 use crate::error::GuardError;
 use crate::git::{
-    LEGACY_REVIEWED_REF, NO_HOOKS, Repo, Tracking, group_by_common_dir, is_linked_worktree,
-    noninteractive_git_env, run_command_captured, run_parallel_groups, sanitize_remote_url,
-    set_nonblocking,
+    LEGACY_REVIEWED_REF, MAX_DRAIN_BYTES_PER_TURN, NO_HOOKS, Repo, Tracking, group_by_common_dir,
+    is_linked_worktree, noninteractive_git_env, run_command_captured, run_parallel_groups,
+    sanitize_remote_url, set_nonblocking,
 };
 use crate::prechecks::{self, PrecheckFinding};
 use crate::review_grant::ReviewGrant;
@@ -262,15 +262,97 @@ fn merge_reviewed(repo: &Repo, record: &mut LlmState) -> Result<String, GuardErr
     Ok(record.note.clone().unwrap_or_default())
 }
 
-/// Snapshot captured before showing an interactive review so `apply` / `trust` can verify under
-/// lock that neither the checked-out branch/upstream, reviewed/local commits, nor the tag set
-/// changed while reading.
-struct ReviewSnapshot {
-    branch: Option<String>,
-    upstream: Option<String>,
+/// Repository state a person saw before deciding, re-checked under lock so `apply`, `trust`, and
+/// `push` refuse when anything they approved changed in the meantime.
+struct RepoSnapshot {
+    branch: String,
+    upstream: String,
+    /// The reviewed and local commits, when they were shown.
+    commits: Option<ShownCommits>,
+    /// The tag set, when it was shown; these are the tags accepted on success.
+    tags: Option<BTreeMap<String, String>>,
+    /// Completes a refusal such as "tags changed ...".
+    stale_hint: &'static str,
+}
+
+#[derive(PartialEq, Eq)]
+struct ShownCommits {
     reviewed: Option<String>,
     local: Option<String>,
-    tags: BTreeMap<String, String>,
+}
+
+const STALE_SINCE_REVIEW: &str = "since the review; review it again";
+const STALE_DURING_CONFIRMATION: &str = "during confirmation; inspect and try again";
+
+impl RepoSnapshot {
+    /// Everything `status` showed, plus `tags` if those were shown too.
+    fn shown(
+        status: &Status,
+        tags: Option<BTreeMap<String, String>>,
+        stale_hint: &'static str,
+    ) -> Self {
+        Self {
+            branch: status.branch.clone().unwrap_or_default(),
+            upstream: status.upstream.clone().unwrap_or_default(),
+            commits: Some(ShownCommits::of(status)),
+            tags,
+            stale_hint,
+        }
+    }
+
+    /// Only the checked-out branch and its upstream.
+    fn tracking(tracking: &Tracking, stale_hint: &'static str) -> Self {
+        Self {
+            branch: tracking.branch.clone(),
+            upstream: tracking.upstream.clone(),
+            commits: None,
+            tags: None,
+            stale_hint,
+        }
+    }
+
+    /// Refuses if the current tracking, commits, or tags differ from the snapshot.
+    fn verify(&self, repo: &Repo, tracking: &Tracking, status: &Status) -> Result<(), GuardError> {
+        let stale = |what: &str| {
+            Err(GuardError::refused(format!(
+                "{what} changed {}",
+                self.stale_hint
+            )))
+        };
+        if tracking.branch != self.branch || tracking.upstream != self.upstream {
+            return stale("checked-out branch or upstream");
+        }
+        if self
+            .commits
+            .as_ref()
+            .is_some_and(|commits| *commits != ShownCommits::of(status))
+        {
+            return stale("reviewed or local commit");
+        }
+        if let Some(tags) = &self.tags
+            && repo.tags()? != *tags
+        {
+            return stale("tags");
+        }
+        Ok(())
+    }
+
+    /// Accepts the tags that were shown, or every current tag if none were.
+    fn accept_tags(&self, repo: &Repo) -> Result<(), GuardError> {
+        match &self.tags {
+            Some(tags) => accept_tags_approved(repo, tags),
+            None => accept_tags(repo, true),
+        }
+    }
+}
+
+impl ShownCommits {
+    fn of(status: &Status) -> Self {
+        Self {
+            reviewed: status.reviewed.clone(),
+            local: status.local.clone(),
+        }
+    }
 }
 
 /// Integrates the reviewed commit and runs `afterApply` commands.
@@ -285,7 +367,7 @@ pub fn apply(
 fn apply_checked(
     repo: &Repo,
     target: &str,
-    snapshot: Option<&ReviewSnapshot>,
+    snapshot: Option<&RepoSnapshot>,
     reviewer: Option<&ReviewerConfig>,
 ) -> Result<(), GuardError> {
     {
@@ -295,23 +377,7 @@ fn apply_checked(
         let status = read_status(repo);
         check_applicable(&status)?;
         if let Some(snap) = snapshot {
-            if snap.branch.as_deref() != Some(tracking.branch.as_str())
-                || snap.upstream.as_deref() != Some(tracking.upstream.as_str())
-            {
-                return Err(GuardError::refused(
-                    "checked-out branch or upstream changed since the review; review it again",
-                ));
-            }
-            if snap.reviewed != status.reviewed || snap.local != status.local {
-                return Err(GuardError::refused(
-                    "reviewed or local commit changed since the review; review it again",
-                ));
-            }
-            if repo.tags()? != snap.tags {
-                return Err(GuardError::refused(
-                    "tags changed since the review; review again",
-                ));
-            }
+            snap.verify(repo, &tracking, &status)?;
         }
         let remote = status
             .remote
@@ -350,10 +416,9 @@ fn apply_checked(
             }
         }
         repo.set_reviewed(&tracking, &new_reviewed, "applied")?;
-        if let Some(snap) = snapshot {
-            accept_tags_approved(repo, &snap.tags)?;
-        } else {
-            accept_tags(repo, true)?;
+        match snapshot {
+            Some(snap) => snap.accept_tags(repo)?,
+            None => accept_tags(repo, true)?,
         }
     }
     settle_if_pulled(repo, reviewer);
@@ -446,67 +511,52 @@ fn trust_checked(
     repo: &Repo,
     commit: &str,
     confirm: bool,
-    snapshot: Option<&ReviewSnapshot>,
+    snapshot: Option<&RepoSnapshot>,
     reviewer: Option<&ReviewerConfig>,
 ) -> Result<(), GuardError> {
     // Resolve the target commit, tracking branch, and tag snapshot without holding any lock so
     // an unanswered terminal prompt cannot stall background fetches, pushes, or sibling worktrees.
     let tracking_before = repo.tracking()?;
-    let expected_branch = snapshot
-        .and_then(|s| s.branch.clone())
-        .unwrap_or_else(|| tracking_before.branch.clone());
-    let expected_upstream = snapshot
-        .and_then(|s| s.upstream.clone())
-        .unwrap_or_else(|| tracking_before.upstream.clone());
-    let tags_before = match snapshot {
-        Some(s) => s.tags.clone(),
-        None => repo.tags()?,
+    // Capture tags before the status a person confirms, so a tag fetched meanwhile fails closed.
+    let tags_before = if snapshot.is_none() && confirm {
+        Some(repo.tags()?)
+    } else {
+        None
     };
-    let Some(sha) = repo.rev(commit) else {
+    let expected_upstream = snapshot.map_or(tracking_before.upstream.as_str(), |s| &s.upstream);
+    let Some(sha) = repo
+        .rev(commit)
+        .filter(|sha| repo.is_ancestor(sha, expected_upstream))
+    else {
         return Err(GuardError::refused(format!(
             "{commit} is not a commit in {expected_upstream}"
         )));
     };
-    if !repo.is_ancestor(&sha, &expected_upstream) {
-        return Err(GuardError::refused(format!(
-            "{commit} is not a commit in {expected_upstream}"
-        )));
-    }
-    let mut expected_reviewed = snapshot.map(|s| s.reviewed.clone());
-    let mut expected_local = snapshot.map(|s| s.local.clone());
-    if confirm {
+    let confirmed;
+    let expected = if let Some(snap) = snapshot {
+        snap
+    } else if let Some(tags) = tags_before {
         let shown = read_status(repo);
-        if expected_reviewed.is_none() {
-            expected_reviewed = Some(shown.reviewed.clone());
-            expected_local = Some(shown.local.clone());
-        }
         show_review(repo, &shown);
-        if ask(&format!(
+        let question = format!(
             "\nMark {} and everything before it as reviewed? [y/N] ",
             short(Some(&sha), 10)
-        )) != "y"
-        {
+        );
+        if ask(&question) != "y" {
             return Err(GuardError::refused("not confirmed"));
         }
-    }
+        confirmed = RepoSnapshot::shown(&shown, Some(tags), STALE_DURING_CONFIRMATION);
+        &confirmed
+    } else {
+        confirmed = RepoSnapshot::tracking(&tracking_before, STALE_DURING_CONFIRMATION);
+        &confirmed
+    };
 
     {
         let _common_lock = repo.common_lock()?;
         let _lock = repo.lock()?;
         let tracking = repo.tracking()?;
-        if tracking.branch != expected_branch || tracking.upstream != expected_upstream {
-            return Err(GuardError::refused(
-                "checked-out branch or upstream changed during confirmation; inspect and try again",
-            ));
-        }
-        if let (Some(want_reviewed), Some(want_local)) = (&expected_reviewed, &expected_local) {
-            let status = read_status(repo);
-            if status.reviewed != *want_reviewed || status.local != *want_local {
-                return Err(GuardError::refused(
-                    "reviewed or local commit changed during confirmation; inspect and try again",
-                ));
-            }
-        }
+        expected.verify(repo, &tracking, &read_status(repo))?;
         if repo.rev(commit).as_deref() != Some(sha.as_str())
             || !repo.is_ancestor(&sha, &tracking.upstream)
         {
@@ -515,17 +565,8 @@ fn trust_checked(
                 tracking.upstream
             )));
         }
-        if (confirm || snapshot.is_some()) && repo.tags()? != tags_before {
-            return Err(GuardError::refused(
-                "tags changed while waiting for confirmation; inspect and try again",
-            ));
-        }
         repo.set_reviewed(&tracking, &sha, "trusted by a person")?;
-        if confirm || snapshot.is_some() {
-            accept_tags_approved(repo, &tags_before)?;
-        } else {
-            accept_tags(repo, true)?;
-        }
+        expected.accept_tags(repo)?;
     }
     settle_if_pulled(repo, reviewer);
     println!(
@@ -545,19 +586,12 @@ pub fn is_pushable(status: &Status) -> bool {
         && status.behind == 0
 }
 
-/// Confirmed push target captured before prompting in batch `push_many`.
-struct PushTarget {
-    branch: String,
-    upstream: String,
-    head: String,
-}
-
 /// Pushes local commits on the tracked branch as a fast-forward and updates reviewed.
 pub fn push(repo: &Repo) -> Result<String, GuardError> {
     push_checked(repo, None)
 }
 
-fn push_checked(repo: &Repo, expected: Option<&PushTarget>) -> Result<String, GuardError> {
+fn push_checked(repo: &Repo, expected: Option<&RepoSnapshot>) -> Result<String, GuardError> {
     let _common_lock = repo.common_lock()?;
     let _lock = repo.lock()?;
     let tracking = repo.tracking()?;
@@ -565,17 +599,8 @@ fn push_checked(repo: &Repo, expected: Option<&PushTarget>) -> Result<String, Gu
     if let Some(err) = status.error {
         return Err(GuardError::refused(err));
     }
-    if let Some(target) = expected {
-        if tracking.branch != target.branch || tracking.upstream != target.upstream {
-            return Err(GuardError::refused(
-                "checked-out branch or upstream changed during confirmation; inspect and try again",
-            ));
-        }
-        if status.local.as_deref() != Some(target.head.as_str()) {
-            return Err(GuardError::refused(
-                "local HEAD changed during confirmation; inspect and try again",
-            ));
-        }
+    if let Some(snap) = expected {
+        snap.verify(repo, &tracking, &status)?;
     }
     if status.rewritten {
         return Err(GuardError::refused(
@@ -599,10 +624,8 @@ fn push_checked(repo: &Repo, expected: Option<&PushTarget>) -> Result<String, Gu
     }
 
     let env_vars = noninteractive_git_env();
-    let source = expected
-        .map(|t| t.head.as_str())
-        .or(status.local.as_deref())
-        .unwrap_or("HEAD");
+    // Push the verified local commit, never whatever HEAD becomes while git runs.
+    let source = status.local.as_deref().unwrap_or("HEAD");
     let refspec = format!("{source}:{}", tracking.merge);
     let mut args = NO_HOOKS.to_vec();
     args.extend(["push", &tracking.remote, &refspec]);
@@ -643,10 +666,7 @@ fn push_checked(repo: &Repo, expected: Option<&PushTarget>) -> Result<String, Gu
         return Err(GuardError::refused(format!("push failed: {err}")));
     }
 
-    let pushed = expected
-        .map(|t| t.head.clone())
-        .or_else(|| status.local.clone())
-        .or_else(|| repo.rev("HEAD"));
+    let pushed = status.local.clone().or_else(|| repo.rev("HEAD"));
     if let Some(pushed_sha) = pushed.as_deref()
         && repo.rev(&tracking.upstream).as_deref() == Some(pushed_sha)
     {
@@ -707,18 +727,10 @@ pub fn push_many(repos: &[&Repo], confirm: bool) -> Result<i32, GuardError> {
         );
     }
 
-    let targets: Vec<Option<PushTarget>> = eligible
+    let targets: Vec<Option<RepoSnapshot>> = eligible
         .iter()
         .map(|(_, status)| {
-            if confirm {
-                Some(PushTarget {
-                    branch: status.branch.clone().unwrap_or_default(),
-                    upstream: status.upstream.clone().unwrap_or_default(),
-                    head: status.local.clone().unwrap_or_default(),
-                })
-            } else {
-                None
-            }
+            confirm.then(|| RepoSnapshot::shown(status, None, STALE_DURING_CONFIRMATION))
         })
         .collect();
 
@@ -1304,7 +1316,7 @@ fn run_reviewer_with_timeout(
                             &mut last_persist_attempt,
                         );
                     }
-                    if drained >= 256 * 1024 {
+                    if drained >= MAX_DRAIN_BYTES_PER_TURN {
                         break;
                     }
                 }
@@ -1330,49 +1342,33 @@ fn run_reviewer_with_timeout(
         }
     }
 
-    if interrupted || stop_flag.load(Ordering::Relaxed) {
-        // Reset the flag so a second signal during the 20 s grace window immediately escalates
-        // to SIGKILL without leaving the child process group orphaned.
-        stop_flag.store(false, Ordering::Relaxed);
-        guard.terminate(Some(stop_flag));
-        let _ = writer.join();
-        let _ = err_reader.join();
-        return Err(GuardError::Interrupted);
-    }
-
-    if timed_out {
-        guard.terminate(Some(stop_flag));
-        let _ = writer.join();
-        let _ = err_reader.join();
-        return Ok((
-            None,
-            Some(format!(
-                "the reviewer timed out after {}s",
-                timeout.as_secs()
-            )),
-        ));
-    }
-
-    let status = match guard.wait_interruptible(stop_flag, deadline)? {
+    let early_stop = if interrupted || stop_flag.load(Ordering::Relaxed) {
+        Some(WaitOutcome::Interrupted)
+    } else if timed_out {
+        Some(WaitOutcome::TimedOut)
+    } else {
+        None
+    };
+    let outcome = match early_stop {
+        Some(stop) => stop,
+        None => guard.wait_interruptible(stop_flag, deadline)?,
+    };
+    let status = match outcome {
         WaitOutcome::Exited(status) => status,
-        WaitOutcome::Interrupted => {
-            stop_flag.store(false, Ordering::Relaxed);
+        stop => {
+            if matches!(stop, WaitOutcome::Interrupted) {
+                // Reset the flag so a second signal during the 20 s grace window immediately
+                // escalates to SIGKILL without leaving the child process group orphaned.
+                stop_flag.store(false, Ordering::Relaxed);
+            }
             guard.terminate(Some(stop_flag));
             let _ = writer.join();
             let _ = err_reader.join();
-            return Err(GuardError::Interrupted);
-        }
-        WaitOutcome::TimedOut => {
-            guard.terminate(Some(stop_flag));
-            let _ = writer.join();
-            let _ = err_reader.join();
-            return Ok((
-                None,
-                Some(format!(
-                    "the reviewer timed out after {}s",
-                    timeout.as_secs()
-                )),
-            ));
+            if matches!(stop, WaitOutcome::Interrupted) {
+                return Err(GuardError::Interrupted);
+            }
+            let reason = format!("the reviewer timed out after {}s", timeout.as_secs());
+            return Ok((None, Some(reason)));
         }
     };
     let _ = writer.join();
@@ -1746,84 +1742,25 @@ pub fn review(
     if status.error.is_some() || !(status.pending() || status.behind > 0) {
         return Ok(0);
     }
-    let snapshot = ReviewSnapshot {
-        branch: status.branch.clone(),
-        upstream: status.upstream.clone(),
-        reviewed: status.reviewed.clone(),
-        local: status.local.clone(),
-        tags: tags_before.transpose()?.unwrap_or_default(),
-    };
+    let snapshot = RepoSnapshot::shown(
+        &status,
+        Some(tags_before.transpose()?.unwrap_or_default()),
+        STALE_SINCE_REVIEW,
+    );
 
-    let flagged_paths: Vec<String> = status
-        .incoming
-        .iter()
-        .flat_map(|c| c.flags.iter().map(|f| f.path.clone()))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    let incoming = IncomingDiff::new(&status);
+    let flagged_paths = IncomingDiff::flagged_paths(&status, &incoming.changed_paths(repo)?);
     let remote = status.remote.as_deref().unwrap_or("");
 
     loop {
         let choice =
             ask("\n[d]iff, [f]lagged files' diff, [a]pply, [t]rust (mark reviewed), [q]uit: ");
         match choice.as_str() {
-            "d" => {
-                let mut exclusions = Vec::new();
-                if let Some(local) = &status.local {
-                    exclusions.push(format!("^{local}"));
-                }
-                if let Some(reviewed) = &status.reviewed {
-                    exclusions.push(format!("^{reviewed}"));
-                }
-                let mut args = vec![
-                    "log",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "--diff-merges=first-parent",
-                    "--reverse",
-                    "--patch",
-                    "--stat",
-                    remote,
-                ];
-                for ex in &exclusions {
-                    args.push(ex);
-                }
-                page(repo, &args);
-            }
+            "d" => page(repo, &incoming.log_args()),
             "f" if !flagged_paths.is_empty() => {
-                if let Some(reviewed) = status.reviewed.as_deref() {
-                    let mut args = vec![
-                        "--literal-pathspecs",
-                        "diff",
-                        "--no-ext-diff",
-                        "--no-textconv",
-                        reviewed,
-                        remote,
-                        "--",
-                    ];
-                    for p in &flagged_paths {
-                        args.push(p);
-                    }
-                    page(repo, &args);
-                } else {
-                    let mut args = vec![
-                        "--literal-pathspecs",
-                        "log",
-                        "--no-ext-diff",
-                        "--no-textconv",
-                        "--diff-merges=first-parent",
-                        "--reverse",
-                        "--patch",
-                        remote,
-                        "--",
-                    ];
-                    for p in &flagged_paths {
-                        args.push(p);
-                    }
-                    page(repo, &args);
-                }
+                page(repo, &incoming.flagged_args(&flagged_paths));
             }
-            "f" => println!("No incoming commit is flagged."),
+            "f" => println!("No incoming file is flagged."),
             "a" => {
                 apply_checked(repo, remote, Some(&snapshot), reviewer)?;
                 return Ok(0);

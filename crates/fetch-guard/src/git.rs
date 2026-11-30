@@ -69,7 +69,7 @@ pub(crate) fn set_nonblocking<Fd: std::os::fd::AsFd>(fd: &Fd) {
 
 /// Maximum bytes drained per call to [`drain_nonblocking`] so a continuously readable pipe
 /// cannot starve the other pipe or delay deadline checks in the outer `poll` loop.
-const MAX_DRAIN_BYTES_PER_TURN: usize = 256 * 1024;
+pub(crate) const MAX_DRAIN_BYTES_PER_TURN: usize = 256 * 1024;
 
 /// Drains available bytes from a non-blocking pipe into `dest` (capping retained bytes at
 /// `max_bytes` while still discarding overflow to prevent pipe deadlocks).
@@ -800,11 +800,6 @@ pub fn noninteractive_git_env() -> Vec<(&'static str, String)> {
         ("SSH_ASKPASS_REQUIRE", "never".to_owned()),
         ("GIT_SSH_COMMAND", ssh),
     ]
-}
-
-/// Atomically writes `content` to `path` with mode `0600` (FD-based permissions before persist).
-pub fn write_private_file(path: &Path, content: &str) -> Result<(), GuardError> {
-    Ok(review_view::write_private_file(path, content)?)
 }
 
 fn format_git_cmd(repo_path: &Path, args: &[&str]) -> String {

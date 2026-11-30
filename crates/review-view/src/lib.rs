@@ -26,8 +26,11 @@ pub const BOLD: &str = "\x1b[1m";
 pub const DIM: &str = "\x1b[2m";
 pub const RESET: &str = "\x1b[0m";
 
-pub const TRUNCATED_BANNER: &str =
-    "# [WARNING: diff output exceeded capture limit and was truncated; inspect with git]\n";
+/// Formats `message` as a `# [WARNING: ...]` comment line for a diff view or `.diff` file.
+#[must_use]
+pub fn warning_banner(message: &str) -> String {
+    format!("# [WARNING: {message}]\n")
+}
 
 static SAFE_STEM: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[^A-Za-z0-9._-]+").expect("valid stem regex"));
@@ -275,14 +278,16 @@ pub fn render_comment_header(lines: &[String]) -> String {
     rendered
 }
 
-/// Combines a rendered comment header with a diff body, bracketing with a truncation warning if
-/// the captured diff exceeded its buffer limit.
+/// Combines a rendered comment header with a diff body, bracketing the body with a
+/// [`warning_banner`] when `warning` is set (for example, because the diff was truncated).
 #[must_use]
-pub fn format_diff_file(header: &str, body: &str, truncated: bool) -> String {
-    if truncated {
-        format!("{header}{TRUNCATED_BANNER}\n{body}\n{TRUNCATED_BANNER}")
-    } else {
-        format!("{header}{body}")
+pub fn format_diff_file(header: &str, body: &str, warning: Option<&str>) -> String {
+    match warning {
+        Some(message) => {
+            let banner = warning_banner(message);
+            format!("{header}{banner}\n{body}\n{banner}")
+        }
+        None => format!("{header}{body}"),
     }
 }
 

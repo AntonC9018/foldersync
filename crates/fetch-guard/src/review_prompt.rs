@@ -14,7 +14,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub use review_view::sanitize_line;
+use review_view::sanitize_line;
 
 pub const FLAGGED_BUDGET: usize = 4_000;
 

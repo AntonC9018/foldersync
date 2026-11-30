@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use uuid::Uuid;
 
-use crate::diff_view::{ensure_private_dir, review_dir};
+use crate::diff_view::review_dir;
 use crate::error::GuardError;
 
 /// The review timeout when the configuration names none, as in `fetch-guard t3-review`.
@@ -37,7 +37,7 @@ impl ReviewGrant {
     }
 
     fn issue_in(dir: &Path, repo: &Path, ttl: Duration) -> Result<Self, GuardError> {
-        ensure_private_dir(dir)?;
+        review_view::ensure_private_dir(dir)?;
         let repo = fs::canonicalize(repo)?;
         let expiry = (SystemTime::now() + ttl)
             .duration_since(UNIX_EPOCH)

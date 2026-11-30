@@ -148,7 +148,7 @@ pub struct StatusReport {
     pub repos: Vec<StatusWire>,
 }
 
-pub use review_view::prefix_chars;
+use review_view::prefix_chars;
 
 impl LlmState {
     /// Leniently parses an `llm-review.json` object so one malformed optional field never wipes
