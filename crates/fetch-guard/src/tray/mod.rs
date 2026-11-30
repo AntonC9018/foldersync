@@ -49,7 +49,7 @@ impl TrayConfig {
             .unwrap_or_else(|| "fetch-guard".to_owned());
         Self {
             cli: env::var("FETCH_GUARD").unwrap_or(default_cli),
-            config: config.map(Path::to_path_buf),
+            config: config.map(crate::config::realpath_lossy),
             fetch_unit: env::var("FETCH_GUARD_FETCH_UNIT")
                 .unwrap_or_else(|_| "fetch-guard.service".to_owned()),
             terminal: env::var("FETCH_GUARD_TERMINAL").unwrap_or_else(|_| "konsole".to_owned()),
@@ -979,5 +979,15 @@ mod tests {
             vec!["/bin/fetch-guard", "status", "--json"]
         );
         assert_eq!(default_cfg.cli_command().get_args().count(), 0);
+
+        let relative = TrayConfig::from_env(Some(Path::new("./custom.json")));
+        assert!(
+            relative
+                .config
+                .as_deref()
+                .is_some_and(|p| p.is_absolute() && p.ends_with("custom.json")),
+            "expected absolute config path, got {:?}",
+            relative.config
+        );
     }
 }

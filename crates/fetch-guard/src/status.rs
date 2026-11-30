@@ -580,6 +580,9 @@ fn attributes_fingerprint(repo: &Repo) -> String {
 
 /// `{sha: [Flag]}`, cached in the git directory per rule set and effective Git attributes.
 fn classified(repo: &Repo, shas: &[String]) -> Result<HashMap<String, Vec<Flag>>, GuardError> {
+    if shas.is_empty() {
+        return Ok(HashMap::new());
+    }
     let rule_set = repo.settings.rules();
     let fingerprint = format!(
         "{}:{}",

@@ -472,8 +472,15 @@ fn trust_checked(
             "{commit} is not a commit in {expected_upstream}"
         )));
     }
+    let mut expected_reviewed = snapshot.map(|s| s.reviewed.clone());
+    let mut expected_local = snapshot.map(|s| s.local.clone());
     if confirm {
-        show_review(repo, &read_status(repo));
+        let shown = read_status(repo);
+        if expected_reviewed.is_none() {
+            expected_reviewed = Some(shown.reviewed.clone());
+            expected_local = Some(shown.local.clone());
+        }
+        show_review(repo, &shown);
         if ask(&format!(
             "\nMark {} and everything before it as reviewed? [y/N] ",
             short(Some(&sha), 10)
@@ -491,6 +498,14 @@ fn trust_checked(
             return Err(GuardError::refused(
                 "checked-out branch or upstream changed during confirmation; inspect and try again",
             ));
+        }
+        if let (Some(want_reviewed), Some(want_local)) = (&expected_reviewed, &expected_local) {
+            let status = read_status(repo);
+            if status.reviewed != *want_reviewed || status.local != *want_local {
+                return Err(GuardError::refused(
+                    "reviewed or local commit changed during confirmation; inspect and try again",
+                ));
+            }
         }
         if repo.rev(commit).as_deref() != Some(sha.as_str())
             || !repo.is_ancestor(&sha, &tracking.upstream)

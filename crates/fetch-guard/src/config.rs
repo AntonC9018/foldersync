@@ -1,6 +1,6 @@
 //! Configuration loading and guarded-repository discovery.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io;
@@ -22,7 +22,7 @@ fn default_flag_reason() -> String {
 }
 
 /// A paired flag/routine rule from a merged duplicate repository entry.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct FlagRuleEntry {
     flag: Vec<String>,
     routine: Vec<String>,
@@ -92,30 +92,43 @@ impl RepoSettings {
     /// one alias cannot silence a flag rule from another entry.
     #[must_use]
     pub fn merge(&self, other: &Self) -> Self {
-        let (flag, routine, flag_reason, mut extra_flag_rules) = if self.flag.is_empty() {
+        let mut entries: Vec<FlagRuleEntry> = Vec::new();
+        let mut push_unique = |flag: &[String], routine: &[String], flag_reason: &str| {
+            if flag.is_empty() {
+                return;
+            }
+            let entry = FlagRuleEntry {
+                flag: flag.to_vec(),
+                routine: routine.to_vec(),
+                flag_reason: flag_reason.to_owned(),
+            };
+            if !entries.contains(&entry) {
+                entries.push(entry);
+            }
+        };
+        push_unique(&self.flag, &self.routine, &self.flag_reason);
+        for extra in &self.extra_flag_rules {
+            push_unique(&extra.flag, &extra.routine, &extra.flag_reason);
+        }
+        push_unique(&other.flag, &other.routine, &other.flag_reason);
+        for extra in &other.extra_flag_rules {
+            push_unique(&extra.flag, &extra.routine, &extra.flag_reason);
+        }
+        let (flag, routine, flag_reason, extra_flag_rules) = if entries.is_empty() {
             (
-                other.flag.clone(),
-                other.routine.clone(),
-                other.flag_reason.clone(),
-                self.extra_flag_rules.clone(),
+                Vec::new(),
+                Vec::new(),
+                if self.flag.is_empty() {
+                    other.flag_reason.clone()
+                } else {
+                    self.flag_reason.clone()
+                },
+                Vec::new(),
             )
         } else {
-            let mut extras = self.extra_flag_rules.clone();
-            if !other.flag.is_empty() {
-                extras.push(FlagRuleEntry {
-                    flag: other.flag.clone(),
-                    routine: other.routine.clone(),
-                    flag_reason: other.flag_reason.clone(),
-                });
-            }
-            (
-                self.flag.clone(),
-                self.routine.clone(),
-                self.flag_reason.clone(),
-                extras,
-            )
+            let first = entries.remove(0);
+            (first.flag, first.routine, first.flag_reason, entries)
         };
-        extra_flag_rules.extend(other.extra_flag_rules.iter().cloned());
 
         Self {
             manual_apply: self.manual_apply || other.manual_apply,
@@ -338,6 +351,7 @@ pub fn discover(config: &Config) -> Vec<Repo> {
 
     let mut repo_order: Vec<PathBuf> = Vec::new();
     let mut repos: HashMap<PathBuf, Repo> = HashMap::new();
+    let mut merged_roots: HashSet<(PathBuf, PathBuf)> = HashSet::new();
 
     for (root, auto_pull) in candidates {
         if !root.is_dir() || excluded.iter().any(|x| root == *x || root.starts_with(x)) {
@@ -363,16 +377,22 @@ pub fn discover(config: &Config) -> Vec<Repo> {
             continue;
         }
         if let Some(existing) = repos.get_mut(&top) {
-            if let Some(root_cfg) = configured.get(&root) {
+            if merged_roots.insert((top.clone(), root.clone()))
+                && let Some(root_cfg) = configured.get(&root)
+            {
                 existing.settings = existing.settings.merge(root_cfg);
             }
             existing.t3_auto_pull |= auto_pull;
             continue;
         }
         let mut settings = configured.get(&top).cloned();
+        if settings.is_some() {
+            merged_roots.insert((top.clone(), top.clone()));
+        }
         if root != top
             && let Some(root_cfg) = configured.get(&root)
         {
+            merged_roots.insert((top.clone(), root.clone()));
             settings = Some(match settings {
                 Some(s) => s.merge(root_cfg),
                 None => root_cfg.clone(),
@@ -462,5 +482,8 @@ mod tests {
                 .any(|r| r == "docs rule")
         );
         assert!(rules::path_reasons("docs/notes.md", &all_rules).is_empty());
+        // Re-merging identical settings must not duplicate rules or change the fingerprint.
+        let remerged = merged.merge(&merged);
+        assert_eq!(remerged.rules().len(), all_rules.len());
     }
 }

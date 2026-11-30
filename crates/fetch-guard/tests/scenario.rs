@@ -2559,3 +2559,85 @@ fn cached_flags_invalidate_when_git_attributes_change() {
         after.flagged
     );
 }
+
+#[test]
+fn trust_confirm_and_review_trust_refuse_when_reviewed_commit_changes() {
+    use std::io::Write;
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let e = Env::new();
+    let commit_a = git(&e.project.laptop, &["rev-parse", "HEAD"]);
+    let commit_b = commit_str(&e.project.server, "package.json", "{\"a\":1}\n", None);
+    let commit_c = commit_str(&e.project.server, "readme.txt", "ok\n", None);
+    git(&e.project.server, &["push", "-q", "origin", "main"]);
+    e.cli(&["fetch"]);
+
+    // Case 1: interactive `review` pressing `t` after reviewed moves back from B to A.
+    e.cli(&["trust", e.project.laptop.to_str().unwrap(), &commit_b]);
+    let mut review_cmd = Command::new(cli_bin());
+    review_cmd
+        .args([
+            "--config",
+            e.config.to_str().unwrap(),
+            "review",
+            e.project.laptop.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    apply_git_env(&mut review_cmd);
+    let mut child = review_cmd.spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(250));
+    e.cli(&["trust", e.project.laptop.to_str().unwrap(), &commit_a]);
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(b"t\n");
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        !out.status.success(),
+        "review trust should have been refused"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("reviewed or local commit changed"),
+        "expected reviewed-base refusal, got: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Case 2: `trust --confirm` after reviewed moves back from B to A.
+    e.cli(&["trust", e.project.laptop.to_str().unwrap(), &commit_b]);
+    let mut trust_cmd = Command::new(cli_bin());
+    trust_cmd
+        .args([
+            "--config",
+            e.config.to_str().unwrap(),
+            "trust",
+            e.project.laptop.to_str().unwrap(),
+            &commit_c,
+            "--confirm",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    apply_git_env(&mut trust_cmd);
+    let mut child = trust_cmd.spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(250));
+    e.cli(&["trust", e.project.laptop.to_str().unwrap(), &commit_a]);
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(b"y\n");
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        !out.status.success(),
+        "trust --confirm should have been refused"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("reviewed or local commit changed"),
+        "expected reviewed-base refusal, got: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        e.status(&e.project).status.reviewed.as_deref(),
+        Some(commit_a.as_str())
+    );
+}
