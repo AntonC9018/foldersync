@@ -4,7 +4,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -793,13 +792,7 @@ pub fn noninteractive_git_env() -> Vec<(&'static str, String)> {
 
 /// Atomically writes `content` to `path` with mode `0600` (FD-based permissions before persist).
 pub fn write_private_file(path: &Path, content: &str) -> Result<(), GuardError> {
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let mut temp = NamedTempFile::new_in(dir)?;
-    temp.as_file()
-        .set_permissions(fs::Permissions::from_mode(0o600))?;
-    std::io::Write::write_all(&mut temp, content.as_bytes())?;
-    temp.persist(path).map_err(|e| GuardError::Io(e.error))?;
-    Ok(())
+    Ok(review_view::write_private_file(path, content)?)
 }
 
 fn format_git_cmd(repo_path: &Path, args: &[&str]) -> String {

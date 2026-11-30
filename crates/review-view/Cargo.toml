@@ -1,0 +1,21 @@
+[package]
+name = "review-view"
+description = "Shared sanitized terminal and editor diff/review views"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+regex.workspace = true
+rustix = { version = "1", features = ["process"] }
+sha2.workspace = true
+shlex.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+unicode-general-category.workspace = true
+
+[lints]
+workspace = true

@@ -36,6 +36,20 @@ pub enum GuardError {
     Interrupted,
 }
 
+impl From<review_view::ReviewViewError> for GuardError {
+    fn from(err: review_view::ReviewViewError) -> Self {
+        match err {
+            review_view::ReviewViewError::Refused(msg) => Self::Refused(msg),
+            review_view::ReviewViewError::CommandFailed { command, code } => Self::CommandFailed {
+                command,
+                code,
+                stderr_tail: None,
+            },
+            review_view::ReviewViewError::Io(err) => Self::Io(err),
+        }
+    }
+}
+
 impl GuardError {
     pub fn refused(message: impl Into<String>) -> Self {
         Self::Refused(message.into())

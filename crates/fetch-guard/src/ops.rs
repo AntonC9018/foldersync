@@ -1600,24 +1600,7 @@ pub fn review(
     }
     if let Some(editor_cmd) = editor {
         let files = build_review_files(repo, &status, None)?;
-        let parts = shlex::split(editor_cmd)
-            .ok_or_else(|| GuardError::refused(format!("invalid editor command: {editor_cmd}")))?;
-        let Some((program, rest)) = parts.split_first() else {
-            return Err(GuardError::refused("empty editor command"));
-        };
-        let exit = Command::new(program)
-            .args(rest)
-            .args(&files)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .status()?;
-        if !exit.success() {
-            return Err(GuardError::CommandFailed {
-                command: editor_cmd.to_owned(),
-                code: exit.code(),
-                stderr_tail: None,
-            });
-        }
+        review_view::open_in_editor(editor_cmd, &files)?;
         return Ok(if status.rewritten { 2 } else { 0 });
     }
 

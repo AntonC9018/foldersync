@@ -357,7 +357,7 @@ pub fn classifier_fingerprint(rules: &[Rule]) -> String {
         hasher.update(b"\0");
     }
     hasher.update(b"\0");
-    hasher.update(include_str!("rules.rs").as_bytes());
+    hasher.update(include_str!("lib.rs").as_bytes());
     let digest = hasher.finalize();
     let mut hex = String::with_capacity(16);
     for byte in &digest[..8] {

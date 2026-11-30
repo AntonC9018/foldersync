@@ -13,7 +13,8 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use unicode_general_category::{GeneralCategory, get_general_category};
+
+pub use review_view::sanitize_line;
 
 pub const FLAGGED_BUDGET: usize = 4_000;
 
@@ -106,35 +107,6 @@ pub fn truncate_utf16(text: &str, budget: usize) -> (String, bool) {
         used += units;
     }
     (out, true)
-}
-
-/// Escapes control, format, and line-separator characters so untrusted strings stay inert.
-#[must_use]
-pub fn sanitize_line(text: &str, allow_tab: bool) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        if allow_tab && ch == '\t' {
-            out.push(ch);
-        } else if ch < ' '
-            || matches!(
-                get_general_category(ch),
-                GeneralCategory::Control
-                    | GeneralCategory::Format
-                    | GeneralCategory::LineSeparator
-                    | GeneralCategory::ParagraphSeparator
-            )
-        {
-            let code = ch as u32;
-            if code <= 0xFFFF {
-                let _ = write!(&mut out, "\\u{code:04x}");
-            } else {
-                let _ = write!(&mut out, "\\U{code:08x}");
-            }
-        } else {
-            out.push(ch);
-        }
-    }
-    out
 }
 
 fn generate_nonce() -> String {

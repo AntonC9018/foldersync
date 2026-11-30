@@ -1,69 +1,16 @@
-//! Human-readable status output, terminal paging, and VS Code / editor `.diff` review files.
+//! Human-readable git status output, terminal paging, and editor `.diff` review files built on
+//! the shared [`review_view`] crate.
 
 use std::collections::{BTreeSet, HashMap};
-use std::env;
-use std::fs::{self, DirBuilder};
-use std::io::{self, IsTerminal, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::LazyLock;
 
-use regex::Regex;
-use rustix::process::geteuid;
-use sha2::{Digest, Sha256};
+pub use review_view::{
+    BOLD, DIM, RED, RESET, ask, paint, plural, plural_with, sanitize_text, short,
+};
 
 use crate::error::GuardError;
-use crate::git::{Repo, write_private_file};
-use crate::review_prompt;
-use crate::status::{LlmState, Status, prefix_chars, read_status};
-
-pub const RED: &str = "\x1b[31m";
-pub const BOLD: &str = "\x1b[1m";
-pub const DIM: &str = "\x1b[2m";
-pub const RESET: &str = "\x1b[0m";
-
-static SAFE_STEM: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"[^A-Za-z0-9._-]+").expect("valid stem regex"));
-
-#[must_use]
-pub fn short(sha: Option<&str>, length: usize) -> &str {
-    match sha {
-        Some(s) if !s.is_empty() => prefix_chars(s, length),
-        _ => "none",
-    }
-}
-
-#[must_use]
-pub fn paint(text: &str, styles: &[&str]) -> String {
-    if io::stdout().is_terminal() {
-        let mut out = String::new();
-        for style in styles {
-            out.push_str(style);
-        }
-        out.push_str(text);
-        out.push_str(RESET);
-        out
-    } else {
-        text.to_owned()
-    }
-}
-
-#[must_use]
-pub fn plural_with(count: usize, noun: &str, nouns: Option<&str>) -> String {
-    if count == 1 {
-        format!("{count} {noun}")
-    } else if let Some(p) = nouns {
-        format!("{count} {p}")
-    } else {
-        format!("{count} {noun}s")
-    }
-}
-
-#[must_use]
-pub fn plural(count: usize, noun: &str) -> String {
-    plural_with(count, noun, None)
-}
+use crate::git::Repo;
+use crate::status::{LlmState, Status, read_status};
 
 /// Shared incoming/tags/held status summary lines used by CLI `describe`, diff headers, and tray.
 #[must_use]
@@ -103,15 +50,7 @@ pub fn status_summary_lines(status: &Status) -> Vec<String> {
 
 #[must_use]
 pub fn safe(text: &str, allow_tab: bool) -> String {
-    review_prompt::sanitize_line(text, allow_tab)
-}
-
-#[must_use]
-pub fn sanitize_text(text: &str) -> String {
-    text.split('\n')
-        .map(|line| safe(line, true))
-        .collect::<Vec<_>>()
-        .join("\n")
+    review_view::sanitize_line(text, allow_tab)
 }
 
 #[must_use]
@@ -276,81 +215,15 @@ pub fn page(repo: &Repo, git_args: &[&str]) {
     let Ok(result) = repo.run_raw(&args, None, &[]) else {
         return;
     };
-    let cleaned = sanitize_text(&result.stdout);
-    if io::stdout().is_terminal()
-        && let Ok(mut child) = Command::new("less")
-            .arg("-FX")
-            .stdin(Stdio::piped())
-            .spawn()
-    {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(cleaned.as_bytes());
-        }
-        let _ = child.wait();
-        return;
-    }
-    let _ = io::stdout().write_all(cleaned.as_bytes());
-    let _ = io::stdout().flush();
+    review_view::page_text(&result.stdout);
 }
 
-#[must_use]
-pub fn ask(prompt: &str) -> String {
-    let _ = io::stdout().write_all(prompt.as_bytes());
-    let _ = io::stdout().flush();
-    let mut line = String::new();
-    match io::stdin().read_line(&mut line) {
-        Ok(0) | Err(_) => "q".to_owned(),
-        Ok(_) => line.trim().to_lowercase(),
-    }
-}
-
-/// Creates (with mode `0700`) and verifies that `path` is a real directory owned by the current
-/// effective UID with no group or world access (refusing symlinks and hijacked `/tmp` dirs).
 pub fn ensure_private_dir(path: &Path) -> Result<(), GuardError> {
-    if let Err(err) = DirBuilder::new().recursive(true).mode(0o700).create(path)
-        && err.kind() != io::ErrorKind::AlreadyExists
-    {
-        return Err(GuardError::Io(err));
-    }
-    let meta = fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Err(GuardError::refused(format!(
-            "refusing non-directory or symlink review directory: {}",
-            path.display()
-        )));
-    }
-    let euid = geteuid().as_raw();
-    if meta.uid() != euid {
-        return Err(GuardError::refused(format!(
-            "refusing review directory not owned by current user: {}",
-            path.display()
-        )));
-    }
-    if (meta.mode() & 0o077) != 0 {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-        let recheck = fs::symlink_metadata(path)?;
-        if recheck.file_type().is_symlink()
-            || !recheck.is_dir()
-            || recheck.uid() != euid
-            || (recheck.mode() & 0o077) != 0
-        {
-            return Err(GuardError::refused(format!(
-                "refusing review directory with unsafe permissions: {}",
-                path.display()
-            )));
-        }
-    }
-    Ok(())
+    Ok(review_view::ensure_private_dir(path)?)
 }
 
 pub fn review_dir() -> Result<PathBuf, GuardError> {
-    let path = if let Some(base) = env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-        PathBuf::from(base).join("fetch-guard")
-    } else {
-        env::temp_dir().join(format!("fetch-guard-{}", geteuid().as_raw()))
-    };
-    ensure_private_dir(&path)?;
-    Ok(path)
+    Ok(review_view::runtime_review_dir("fetch-guard")?)
 }
 
 /// Plain, comment-prefixed summary placed at the top of a review `.diff` file.
@@ -502,19 +375,7 @@ pub fn review_header(repo: &Repo, status: &Status) -> String {
         ));
     }
 
-    let mut rendered = lines
-        .into_iter()
-        .map(|line| {
-            if line.is_empty() {
-                "#".to_owned()
-            } else {
-                format!("# {line}")
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    rendered.push_str("\n\n");
-    rendered
+    review_view::render_comment_header(&lines)
 }
 
 fn append_short_log(repo: &Repo, range: &str, lines: &mut Vec<String>) {
@@ -570,40 +431,12 @@ pub fn annotate_diff_with_llm(diff_text: &str, llm: &LlmState, remote: Option<&s
             .or_default()
             .push(format!("# [PRE-CHECK] {}", safe(&finding.concern, false)));
     }
-    if by_path.is_empty() {
-        return diff_text.to_owned();
-    }
-
-    let mut out = Vec::new();
-    for line in diff_text.split('\n') {
-        if line.starts_with("diff --git ")
-            && let Some((_, path)) = line.split_once(" b/")
-            && let Some(notes) = by_path.get(path)
-        {
-            out.extend(notes.iter().cloned());
-        }
-        out.push(line.to_owned());
-    }
-    out.join("\n")
+    review_view::annotate_unified_diff(diff_text, &by_path)
 }
 
 #[must_use]
 pub fn review_file_prefix(repo: &Repo, remote: Option<&str>) -> String {
-    let base = repo
-        .path
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let replaced = SAFE_STEM.replace_all(&base, "_");
-    let stem = replaced.trim_matches(['.', '_', '-']);
-    let stem = if stem.is_empty() { "repo" } else { stem };
-    let digest = Sha256::digest(repo.path_str().as_bytes());
-    let mut path_hash = String::with_capacity(8);
-    for b in &digest[..4] {
-        use std::fmt::Write as _;
-        let _ = write!(&mut path_hash, "{b:02x}");
-    }
-    format!("{stem}-{path_hash}-{}", short(remote, 10))
+    review_view::review_file_prefix(&repo.path, "repo", short(remote, 10))
 }
 
 /// If the user already opened review `.diff` file(s) for this remote, refresh them in place.
@@ -623,9 +456,6 @@ pub fn refresh_open_review_files(repo: &Repo) {
     }
 }
 
-const TRUNCATED_BANNER: &str =
-    "# [WARNING: diff output exceeded capture limit and was truncated; inspect with git]\n";
-
 fn run_diff_capture(repo: &Repo, args: &[&str]) -> Result<(String, bool), GuardError> {
     let out = repo.run_raw(args, None, &[])?;
     if !out.success() {
@@ -636,14 +466,6 @@ fn run_diff_capture(repo: &Repo, args: &[&str]) -> Result<(String, bool), GuardE
         });
     }
     Ok((out.stdout, out.truncated))
-}
-
-fn format_diff_file(header: &str, body: &str, truncated: bool) -> String {
-    if truncated {
-        format!("{header}{TRUNCATED_BANNER}\n{body}\n{TRUNCATED_BANNER}")
-    } else {
-        format!("{header}{body}")
-    }
 }
 
 /// Writes sanitized `.diff` file(s) for an editor review and returns their paths.
@@ -697,9 +519,9 @@ pub fn build_review_files(
             (String::new(), false)
         };
         let path = target_dir.join(format!("{prefix}-rewrite.diff"));
-        write_private_file(
+        review_view::write_private_file(
             &path,
-            &format_diff_file(&header, &sanitize_text(&diff_out), truncated),
+            &review_view::format_diff_file(&header, &sanitize_text(&diff_out), truncated),
         )?;
         return Ok(vec![path]);
     }
@@ -739,9 +561,9 @@ pub fn build_review_files(
         status.remote.as_deref(),
     );
     let full_path = target_dir.join(format!("{prefix}.diff"));
-    write_private_file(
+    review_view::write_private_file(
         &full_path,
-        &format_diff_file(&header, &full_body, full_truncated),
+        &review_view::format_diff_file(&header, &full_body, full_truncated),
     )?;
     let mut files = vec![full_path];
 
@@ -840,9 +662,9 @@ pub fn build_review_files(
             status.remote.as_deref(),
         );
         let flagged_path = target_dir.join(format!("{prefix}-flagged.diff"));
-        write_private_file(
+        review_view::write_private_file(
             &flagged_path,
-            &format_diff_file(&header, &flagged_body, flagged_truncated),
+            &review_view::format_diff_file(&header, &flagged_body, flagged_truncated),
         )?;
         // VS Code focuses the first file argument when opening multiple tabs.
         files.insert(0, flagged_path);
@@ -854,27 +676,10 @@ pub fn build_review_files(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::symlink;
-
-    #[test]
-    fn ensure_private_dir_rejects_symlink() {
-        let tmp = tempfile::tempdir().unwrap();
-        let target = tmp.path().join("real");
-        fs::create_dir(&target).unwrap();
-        let link = tmp.path().join("link");
-        symlink(&target, &link).unwrap();
-        assert!(ensure_private_dir(&link).is_err());
-    }
-
-    #[test]
-    fn short_handles_non_ascii_without_panicking() {
-        assert_eq!(short(Some("🚀✨🔥🎉🌟"), 3), "🚀✨🔥");
-        assert_eq!(short(None, 10), "none");
-    }
+    use crate::config::RepoSettings;
 
     #[test]
     fn review_file_prefix_disambiguates_same_basename_clones() {
-        use crate::config::RepoSettings;
         let a = Repo::new(PathBuf::from("/tmp/work-a/app"), RepoSettings::default());
         let b = Repo::new(PathBuf::from("/tmp/work-b/app"), RepoSettings::default());
         let pa = review_file_prefix(&a, Some("abcdef123456"));

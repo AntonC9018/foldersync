@@ -143,14 +143,7 @@ pub struct StatusReport {
     pub repos: Vec<StatusWire>,
 }
 
-/// Safely truncates `text` to at most `max_chars` Unicode scalar values without panicking.
-#[must_use]
-pub fn prefix_chars(text: &str, max_chars: usize) -> &str {
-    match text.char_indices().nth(max_chars) {
-        Some((idx, _)) => &text[..idx],
-        None => text,
-    }
-}
+pub use review_view::prefix_chars;
 
 impl LlmState {
     /// Leniently parses an `llm-review.json` object so one malformed optional field never wipes
