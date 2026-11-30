@@ -10,5 +10,6 @@ pub mod review_grant;
 pub mod review_prompt;
 pub use review_rules as rules;
 pub mod status;
+#[cfg(feature = "t3")]
 pub mod t3_review;
 pub mod tray;

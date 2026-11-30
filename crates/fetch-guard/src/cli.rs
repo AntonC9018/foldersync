@@ -1,12 +1,15 @@
 //! Command-line interface and subcommand dispatch for `fetch-guard`.
 
+#[cfg(feature = "t3")]
 use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
-use crate::config::{discover, expand_tilde, load_config, select};
+#[cfg(feature = "t3")]
+use crate::config::expand_tilde;
+use crate::config::{discover, load_config, select};
 use crate::diff_view::{BOLD, RED, ask, describe, paint, safe};
 use crate::error::GuardError;
 use crate::git::{group_by_common_dir, run_parallel_groups};
@@ -16,6 +19,7 @@ use crate::ops::{
 };
 use crate::repo_actions;
 use crate::status::{StatusReport, read_status};
+#[cfg(feature = "t3")]
 use crate::t3_review::{self, T3ReviewArgs};
 use crate::tray;
 
@@ -25,7 +29,7 @@ use crate::tray;
     about = "Fetch every project repository on the laptop and merge only low-risk or reviewed commits"
 )]
 pub struct Cli {
-    /// JSON configuration written by modules/home/fetch-guard.nix
+    /// JSON configuration file (defaults to $XDG_CONFIG_HOME/fetch-guard/config.json)
     #[arg(long, global = true, overrides_with = "config")]
     pub config: Option<PathBuf>,
 
@@ -107,7 +111,7 @@ pub enum Command {
         /// Every repository with flagged incoming commits not reviewed yet
         #[arg(long)]
         flagged: bool,
-        /// Show the thread's project in T3
+        /// Ask the reviewer to open its UI (if supported)
         #[arg(long)]
         open: bool,
         /// Wait for Enter before exiting
@@ -120,6 +124,7 @@ pub enum Command {
     DumpPrompt { repo: String },
 
     /// Run a review prompt on the local T3 Code server over MCP, or settle a thread
+    #[cfg(feature = "t3")]
     #[command(name = "t3-review")]
     T3Review {
         /// Settle this T3 review thread and exit
@@ -178,6 +183,7 @@ impl Command {
 pub fn run() -> ExitCode {
     let cli = Cli::parse();
     let pause = cli.command.pause();
+    #[cfg(feature = "t3")]
     let is_t3_review = matches!(cli.command, Command::T3Review { .. });
 
     let code = match dispatch(cli) {
@@ -189,6 +195,7 @@ pub fn run() -> ExitCode {
             );
             1
         }
+        #[cfg(feature = "t3")]
         Err(GuardError::T3(msg)) if is_t3_review => {
             eprintln!("t3 review failed: {}", safe(&msg, false));
             1
@@ -216,6 +223,7 @@ fn dispatch(cli: Cli) -> Result<i32, GuardError> {
             tray::run()?;
             Ok(0)
         }
+        #[cfg(feature = "t3")]
         Command::T3Review {
             settle,
             archive_title,

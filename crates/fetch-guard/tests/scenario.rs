@@ -1,5 +1,5 @@
 //! End-to-end scenario tests driving the real `fetch-guard` binary against throwaway git
-//! repositories (bare remote, laptop clone, and control-center clone) plus a stand-in T3 `SQLite` DB.
+//! repositories (bare remote, laptop clone, and control-center clone) and optional T3 `SQLite` DB.
 
 use std::collections::HashSet;
 use std::fs;
@@ -10,6 +10,7 @@ use std::process::{Command, Stdio};
 
 use fetch_guard::status::{StatusReport, StatusWire};
 use fetch_guard::tray::format as tray_fmt;
+#[cfg(feature = "t3")]
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -182,7 +183,6 @@ struct Env {
     project: Remote,
     switched: PathBuf,
     regenerated: PathBuf,
-    state_db: PathBuf,
     settled_log: PathBuf,
     config: PathBuf,
     fake_editor: PathBuf,
@@ -197,27 +197,6 @@ impl Env {
         let switched = root.join("switched");
         let regenerated = root.join("regenerated");
 
-        let state_db = root.join("statev2.sqlite");
-        let conn = Connection::open(&state_db).unwrap();
-        conn.execute(
-            "CREATE TABLE projection_projects (workspace_root TEXT, auto_pull INTEGER, deleted_at TEXT)",
-            [],
-        )
-        .unwrap();
-        for (ws, deleted) in [
-            (project.laptop.to_str().unwrap(), None::<&str>),
-            (root.join("missing").to_str().unwrap(), None),
-            (root.join("worktrees/project/t3-1").to_str().unwrap(), None),
-            (root.join("gone").to_str().unwrap(), Some("deleted")),
-        ] {
-            conn.execute(
-                "INSERT INTO projection_projects VALUES (?1, 0, ?2)",
-                rusqlite::params![ws, deleted],
-            )
-            .unwrap();
-        }
-        drop(conn);
-
         fs::create_dir_all(root.join("worktrees/project")).unwrap();
         git(
             &project.laptop,
@@ -225,7 +204,7 @@ impl Env {
                 "worktree",
                 "add",
                 "-q",
-                root.join("worktrees/project/t3-1").to_str().unwrap(),
+                root.join("worktrees/project/wt-1").to_str().unwrap(),
             ],
         );
 
@@ -239,7 +218,6 @@ impl Env {
 
         let config = root.join("config.json");
         let cfg = json!({
-            "t3StateDb": state_db.to_str().unwrap(),
             "excludeUnder": [root.join("worktrees").to_str().unwrap()],
             "repos": {
                 nix.laptop.to_str().unwrap(): {
@@ -252,7 +230,10 @@ impl Env {
                         ["touch", regenerated.to_str().unwrap()],
                         ["touch", switched.to_str().unwrap()]
                     ]
-                }
+                },
+                project.laptop.to_str().unwrap(): {},
+                root.join("missing").to_str().unwrap(): {},
+                root.join("worktrees/project/wt-1").to_str().unwrap(): {}
             },
             "reviewer": {
                 "command": [reviewer.to_str().unwrap()],
@@ -267,7 +248,6 @@ impl Env {
             project,
             switched,
             regenerated,
-            state_db,
             settled_log,
             config,
             fake_editor,
@@ -345,7 +325,7 @@ impl Env {
 }
 
 #[test]
-fn guards_t3_projects_and_configured_repos_only() {
+fn guards_configured_repos_only() {
     let e = Env::new();
     let lines: Vec<String> = e
         .cli(&["repos"])
@@ -376,12 +356,9 @@ fn self_pointing_remote_is_skipped() {
         &state_repo,
         &["remote", "add", "origin", state_repo.to_str().unwrap()],
     );
-    let conn = Connection::open(&e.state_db).unwrap();
-    conn.execute(
-        "INSERT INTO projection_projects VALUES (?1, 0, NULL)",
-        [state_repo.to_str().unwrap()],
-    )
-    .unwrap();
+    let mut cfg: Value = serde_json::from_str(&fs::read_to_string(&e.config).unwrap()).unwrap();
+    cfg["repos"][state_repo.to_str().unwrap()] = json!({});
+    fs::write(&e.config, cfg.to_string()).unwrap();
     let lines: Vec<String> = e
         .cli(&["repos"])
         .stdout
@@ -1499,12 +1476,6 @@ fn linked_worktree_is_skipped_unless_configured_and_isolated() {
         ],
     );
 
-    let conn = Connection::open(&e.state_db).unwrap();
-    conn.execute(
-        "INSERT INTO projection_projects VALUES (?1, 0, NULL)",
-        [wt.to_str().unwrap()],
-    )
-    .unwrap();
     assert!(!e.cli(&["repos"]).stdout.contains(wt.to_str().unwrap()));
 
     // Explicitly configuring the worktree guards it with its own per-worktree reviewed ref.
@@ -2216,4 +2187,163 @@ fn interactive_review_apply_refuses_when_new_tag_arrives() {
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("tags changed"), "{stderr}");
+}
+
+#[test]
+fn default_config_loaded_from_xdg_config_home() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repo = Remote::new(root, "standalone", "main");
+    let xdg = root.join("xdg");
+    let cfg_dir = xdg.join("fetch-guard");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::write(
+        cfg_dir.join("config.json"),
+        json!({ "repos": { repo.laptop.to_str().unwrap(): {} } }).to_string(),
+    )
+    .unwrap();
+
+    let mut cmd = Command::new(cli_bin());
+    cmd.arg("repos")
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env("HOME", root);
+    apply_git_env(&mut cmd);
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .map(ToOwned::to_owned)
+        .collect();
+    assert_eq!(lines, vec![repo.laptop.to_str().unwrap().to_owned()]);
+}
+
+#[cfg(not(feature = "t3"))]
+#[test]
+fn t3_state_db_and_t3_review_refused_without_t3_feature() {
+    let e = Env::new();
+    let mut cfg: Value = serde_json::from_str(&fs::read_to_string(&e.config).unwrap()).unwrap();
+    cfg["t3StateDb"] = json!(e.dir.path().join("statev2.sqlite").to_str().unwrap());
+    fs::write(&e.config, cfg.to_string()).unwrap();
+
+    let res = e.cli_full(&["repos"], 1, &[], None);
+    assert!(
+        res.stderr.contains("without the `t3` feature"),
+        "expected feature error, got: {}",
+        res.stderr
+    );
+
+    let help = Command::new(cli_bin()).args(["t3-review", "--help"]).output().unwrap();
+    assert!(!help.status.success(), "t3-review must be absent without the t3 feature");
+}
+
+#[cfg(feature = "t3")]
+#[test]
+fn guards_t3_projects_and_configured_repos_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let nix = Remote::new(root, "nix-config", "master");
+    let project = Remote::new(root, "project", "main");
+    let state_repo = root.join("local-state");
+    fs::create_dir_all(&state_repo).unwrap();
+    let mut init = Command::new("git");
+    init.args(["init", "-q", "-b", "main"]).arg(&state_repo);
+    apply_git_env(&mut init);
+    assert!(init.status().unwrap().success());
+    commit_str(&state_repo, "README", "local state\n", None);
+    git(
+        &state_repo,
+        &["remote", "add", "origin", state_repo.to_str().unwrap()],
+    );
+
+    fs::create_dir_all(root.join("worktrees/project")).unwrap();
+    git(
+        &project.laptop,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            root.join("worktrees/project/t3-1").to_str().unwrap(),
+        ],
+    );
+    let extra_wt = root.join("unconfigured-wt");
+    git(
+        &project.laptop,
+        &["worktree", "add", "-q", extra_wt.to_str().unwrap()],
+    );
+
+    let state_db = root.join("statev2.sqlite");
+    let conn = Connection::open(&state_db).unwrap();
+    conn.execute(
+        "CREATE TABLE projection_projects (workspace_root TEXT, auto_pull INTEGER, deleted_at TEXT)",
+        [],
+    )
+    .unwrap();
+    for (ws, auto_pull, deleted) in [
+        (project.laptop.to_str().unwrap(), 1i64, None::<&str>),
+        (root.join("missing").to_str().unwrap(), 0, None),
+        (root.join("worktrees/project/t3-1").to_str().unwrap(), 0, None),
+        (extra_wt.to_str().unwrap(), 0, None),
+        (state_repo.to_str().unwrap(), 0, None),
+        (root.join("gone").to_str().unwrap(), 0, Some("deleted")),
+    ] {
+        conn.execute(
+            "INSERT INTO projection_projects VALUES (?1, ?2, ?3)",
+            rusqlite::params![ws, auto_pull, deleted],
+        )
+        .unwrap();
+    }
+    drop(conn);
+
+    let config = root.join("config.json");
+    let cfg = json!({
+        "t3StateDb": state_db.to_str().unwrap(),
+        "excludeUnder": [root.join("worktrees").to_str().unwrap()],
+        "repos": {
+            nix.laptop.to_str().unwrap(): { "manualApply": true }
+        }
+    });
+    fs::write(&config, cfg.to_string()).unwrap();
+
+    let mut cmd = Command::new(cli_bin());
+    cmd.args(["--config", config.to_str().unwrap(), "repos"]);
+    apply_git_env(&mut cmd);
+    let out = cmd.output().unwrap();
+    assert!(out.status.success());
+    let lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .map(ToOwned::to_owned)
+        .collect();
+    assert_eq!(
+        lines,
+        vec![
+            nix.laptop.to_str().unwrap().to_owned(),
+            project.laptop.to_str().unwrap().to_owned(),
+        ]
+    );
+
+    // T3's auto_pull flag propagates into status --json.
+    let mut st_cmd = Command::new(cli_bin());
+    st_cmd.args([
+        "--config",
+        config.to_str().unwrap(),
+        "status",
+        "--json",
+        project.laptop.to_str().unwrap(),
+    ]);
+    apply_git_env(&mut st_cmd);
+    let st_out = st_cmd.output().unwrap();
+    assert!(st_out.status.success());
+    let report: StatusReport = serde_json::from_slice(&st_out.stdout).unwrap();
+    assert!(report.repos[0].status.t3_auto_pull);
+
+    // t3-review subcommand is exposed when the t3 feature is enabled.
+    let help = Command::new(cli_bin())
+        .args(["t3-review", "--help"])
+        .output()
+        .unwrap();
+    assert!(help.status.success());
 }

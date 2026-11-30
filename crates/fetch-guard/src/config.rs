@@ -3,10 +3,13 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fs;
+use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+#[cfg(feature = "t3")]
 use std::time::Duration;
 
+#[cfg(feature = "t3")]
 use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
 
@@ -97,7 +100,7 @@ fn dedup_strings(a: &[String], b: &[String]) -> Vec<String> {
     out
 }
 
-/// Reviewer commands baked into the JSON config by `modules/home/fetch-guard.nix`.
+/// External LLM reviewer command configuration.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReviewerConfig {
@@ -127,15 +130,45 @@ pub struct Config {
     pub reviewer: ReviewerConfig,
 }
 
-/// Loads configuration from a JSON file, or returns defaults when `path` is `None`.
+/// Default JSON configuration path (`$XDG_CONFIG_HOME/fetch-guard/config.json`, falling back to
+/// `$HOME/.config/fetch-guard/config.json`).
+#[must_use]
+pub fn default_config_path() -> PathBuf {
+    if let Some(base) = env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        PathBuf::from(base).join("fetch-guard").join("config.json")
+    } else {
+        home_dir()
+            .join(".config")
+            .join("fetch-guard")
+            .join("config.json")
+    }
+}
+
+/// Loads configuration from `path`, or from [`default_config_path`] when `path` is `None`
+/// (returning defaults if the default file does not exist).
 pub fn load_config(path: Option<&Path>) -> Result<Config, GuardError> {
-    match path {
+    let config: Config = match path {
         Some(p) => {
             let content = fs::read_to_string(p)?;
-            Ok(serde_json::from_str(&content)?)
+            serde_json::from_str(&content)?
         }
-        None => Ok(Config::default()),
+        None => match fs::read_to_string(default_config_path()) {
+            Ok(content) => serde_json::from_str(&content)?,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Config::default(),
+            Err(err) => return Err(GuardError::Io(err)),
+        },
+    };
+    #[cfg(not(feature = "t3"))]
+    if config
+        .t3_state_db
+        .as_deref()
+        .is_some_and(|s| !s.is_empty())
+    {
+        return Err(GuardError::refused(
+            "t3StateDb is configured, but fetch-guard was built without the `t3` feature",
+        ));
     }
+    Ok(config)
 }
 
 /// Returns the user's home directory from `$HOME`.
@@ -212,6 +245,7 @@ fn normalize_lexical(path: &Path) -> PathBuf {
 }
 
 /// Workspace roots of T3 projects and whether T3 auto-pulls them, read without writing.
+#[cfg(feature = "t3")]
 #[must_use]
 pub fn t3_projects(database: Option<&str>) -> Vec<(String, bool)> {
     let Some(db_str) = database else {
@@ -241,7 +275,8 @@ pub fn t3_projects(database: Option<&str>) -> Vec<(String, bool)> {
     rows.flatten().collect()
 }
 
-/// Discovers all guarded repositories: configured ones first, then T3 projects' git roots.
+/// Discovers all guarded repositories from configuration (and optional T3 projects when the `t3`
+/// feature is enabled and `t3StateDb` is set).
 #[must_use]
 pub fn discover(config: &Config) -> Vec<Repo> {
     let mut configured_order: Vec<PathBuf> = Vec::new();
@@ -262,10 +297,12 @@ pub fn discover(config: &Config) -> Vec<Repo> {
         .map(|p| expand_path(p))
         .collect();
 
+    #[cfg_attr(not(feature = "t3"), allow(unused_mut))]
     let mut candidates: Vec<(PathBuf, bool)> = configured_order
         .iter()
         .map(|p| (p.clone(), false))
         .collect();
+    #[cfg(feature = "t3")]
     for (root, auto_pull) in t3_projects(config.t3_state_db.as_deref()) {
         candidates.push((expand_path(&root), auto_pull));
     }

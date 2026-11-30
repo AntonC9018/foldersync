@@ -24,6 +24,7 @@ pub enum GuardError {
     Json(#[from] serde_json::Error),
 
     /// Error communicating with the local T3 server or CLI.
+    #[cfg(feature = "t3")]
     #[error("{0}")]
     T3(String),
 
@@ -55,6 +56,7 @@ impl GuardError {
         Self::Refused(message.into())
     }
 
+    #[cfg(feature = "t3")]
     pub fn t3(message: impl Into<String>) -> Self {
         Self::T3(message.into())
     }
@@ -67,7 +69,9 @@ impl GuardError {
     #[must_use]
     pub fn detail(&self) -> String {
         match self {
-            Self::Refused(msg) | Self::T3(msg) | Self::Internal(msg) => msg.clone(),
+            Self::Refused(msg) | Self::Internal(msg) => msg.clone(),
+            #[cfg(feature = "t3")]
+            Self::T3(msg) => msg.clone(),
             Self::Interrupted => "interrupted".to_owned(),
             Self::CommandFailed {
                 code, stderr_tail, ..

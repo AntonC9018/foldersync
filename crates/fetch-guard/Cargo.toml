@@ -16,6 +16,10 @@ path = "src/lib.rs"
 name = "fetch-guard"
 path = "src/main.rs"
 
+[features]
+default = []
+t3 = ["dep:rusqlite", "dep:ureq"]
+
 [dependencies]
 clap.workspace = true
 getrandom.workspace = true
@@ -23,7 +27,7 @@ ksni.workspace = true
 regex.workspace = true
 review-rules.workspace = true
 review-view.workspace = true
-rusqlite.workspace = true
+rusqlite = { workspace = true, optional = true }
 rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -36,7 +40,7 @@ tiny-skia.workspace = true
 unicode-general-category.workspace = true
 unicode-normalization.workspace = true
 unicode-script.workspace = true
-ureq.workspace = true
+ureq = { workspace = true, optional = true }
 url.workspace = true
 uuid.workspace = true
 zbus.workspace = true
