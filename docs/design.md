@@ -45,7 +45,8 @@ A design that adds daily prompts is a bug.
 - A file changed on one side only is copied to the other side.
 - When a file changed on both sides, the control center's version wins. The laptop's version goes
   to `~/.local/state/foldersync/discarded/<folder>/<timestamp>/` for 30 days. One summary
-  notification is sent per sync. Confirmation or a manual merge comes later ([#1](https://github.com/AntonC9018/foldersync/issues/1)).
+  notification is sent per sync. Confirmation or a manual merge comes later
+  ([#1](https://github.com/AntonC9018/foldersync/issues/1)).
 - `enroll` adds a folder: it pushes the folder from the laptop once.
 - After a lockdown or a reinstall, re-enroll runs `enroll` from the laptop, and the laptop's copy
   becomes the truth.
