@@ -1,6 +1,6 @@
 //! Configuration loading and guarded-repository discovery.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::fs;
 use std::io;
@@ -21,6 +21,14 @@ fn default_flag_reason() -> String {
     "listed for this repository".to_owned()
 }
 
+/// A paired flag/routine rule from a merged duplicate repository entry.
+#[derive(Debug, Clone)]
+struct FlagRuleEntry {
+    flag: Vec<String>,
+    routine: Vec<String>,
+    flag_reason: String,
+}
+
 /// Per-repository behaviour beyond the defaults.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -37,6 +45,8 @@ pub struct RepoSettings {
     pub routine: Vec<String>,
     #[serde(default = "default_flag_reason")]
     pub flag_reason: String,
+    #[serde(skip)]
+    extra_flag_rules: Vec<FlagRuleEntry>,
 }
 
 impl Default for RepoSettings {
@@ -48,12 +58,13 @@ impl Default for RepoSettings {
             flag: Vec::new(),
             routine: Vec::new(),
             flag_reason: default_flag_reason(),
+            extra_flag_rules: Vec::new(),
         }
     }
 }
 
 impl RepoSettings {
-    /// Returns the shared default rules plus this repository's own flag rule (if any).
+    /// Returns the shared default rules plus this repository's own flag rules (if any).
     #[must_use]
     pub fn rules(&self) -> Vec<Rule> {
         let mut all = rules::default_rules();
@@ -64,12 +75,48 @@ impl RepoSettings {
                 &self.flag_reason,
             ));
         }
+        for extra in &self.extra_flag_rules {
+            if !extra.flag.is_empty() {
+                all.push(rules::repository_rule(
+                    &extra.flag,
+                    &extra.routine,
+                    &extra.flag_reason,
+                ));
+            }
+        }
         all
     }
 
     /// Combines duplicate config entries for the same realpath without losing protections.
+    /// Each entry keeps its own `(flag, routine, flag_reason)` pairing so a routine exception on
+    /// one alias cannot silence a flag rule from another entry.
     #[must_use]
     pub fn merge(&self, other: &Self) -> Self {
+        let (flag, routine, flag_reason, mut extra_flag_rules) = if self.flag.is_empty() {
+            (
+                other.flag.clone(),
+                other.routine.clone(),
+                other.flag_reason.clone(),
+                self.extra_flag_rules.clone(),
+            )
+        } else {
+            let mut extras = self.extra_flag_rules.clone();
+            if !other.flag.is_empty() {
+                extras.push(FlagRuleEntry {
+                    flag: other.flag.clone(),
+                    routine: other.routine.clone(),
+                    flag_reason: other.flag_reason.clone(),
+                });
+            }
+            (
+                self.flag.clone(),
+                self.routine.clone(),
+                self.flag_reason.clone(),
+                extras,
+            )
+        };
+        extra_flag_rules.extend(other.extra_flag_rules.iter().cloned());
+
         Self {
             manual_apply: self.manual_apply || other.manual_apply,
             rebase_held: self.rebase_held || other.rebase_held,
@@ -78,26 +125,12 @@ impl RepoSettings {
             } else {
                 self.after_apply.clone()
             },
-            flag: dedup_strings(&self.flag, &other.flag),
-            routine: dedup_strings(&self.routine, &other.routine),
-            flag_reason: if self.flag.is_empty() {
-                other.flag_reason.clone()
-            } else {
-                self.flag_reason.clone()
-            },
+            flag,
+            routine,
+            flag_reason,
+            extra_flag_rules,
         }
     }
-}
-
-fn dedup_strings(a: &[String], b: &[String]) -> Vec<String> {
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for item in a.iter().chain(b.iter()) {
-        if seen.insert(item.clone()) {
-            out.push(item.clone());
-        }
-    }
-    out
 }
 
 /// External LLM reviewer command configuration.
@@ -396,4 +429,38 @@ pub fn select<'a>(repos: &'a [Repo], paths: &[String]) -> Result<Vec<&'a Repo>, 
         chosen.push(repo);
     }
     Ok(chosen)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_keeps_routine_exceptions_scoped_to_their_own_entry() {
+        let protected = RepoSettings {
+            flag: vec!["docs/private.md".to_owned()],
+            routine: Vec::new(),
+            flag_reason: "private doc".to_owned(),
+            ..RepoSettings::default()
+        };
+        let alias = RepoSettings {
+            flag: vec!["docs/*".to_owned()],
+            routine: vec!["docs/private.md".to_owned(), "docs/notes.md".to_owned()],
+            flag_reason: "docs rule".to_owned(),
+            ..RepoSettings::default()
+        };
+        let merged = protected.merge(&alias);
+        let all_rules = merged.rules();
+        assert!(
+            rules::path_reasons("docs/private.md", &all_rules)
+                .iter()
+                .any(|r| r == "private doc")
+        );
+        assert!(
+            rules::path_reasons("docs/other.md", &all_rules)
+                .iter()
+                .any(|r| r == "docs rule")
+        );
+        assert!(rules::path_reasons("docs/notes.md", &all_rules).is_empty());
+    }
 }

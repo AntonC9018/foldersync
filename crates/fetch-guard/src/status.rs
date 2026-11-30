@@ -1,12 +1,17 @@
 //! Reading repository state: incoming commits, flags, tags, and persisted LLM/fetch/push records.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::env;
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use rustix::process::{Pid, test_kill_process};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
+use crate::config::home_dir;
 use crate::error::GuardError;
 use crate::git::{LEGACY_REVIEWED_REF, Repo, Tracking, is_linked_worktree};
 use crate::prechecks::PrecheckFinding;
@@ -489,10 +494,98 @@ fn incoming_commits(
     Ok(commits)
 }
 
-/// `{sha: [Flag]}`, cached in the git directory per rule set, since commits never change.
+fn hash_optional_file(hasher: &mut Sha256, label: &str, path: &Path) {
+    hasher.update(label.as_bytes());
+    hasher.update([0]);
+    match fs::read(path) {
+        Ok(bytes) => {
+            hasher.update(b"present:");
+            hasher.update((bytes.len() as u64).to_le_bytes());
+            hasher.update(&bytes);
+        }
+        Err(_) => {
+            hasher.update(b"missing");
+        }
+    }
+    hasher.update([0]);
+}
+
+fn default_global_attributes_path() -> PathBuf {
+    if let Some(xdg) = env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        PathBuf::from(xdg).join("git").join("attributes")
+    } else {
+        home_dir().join(".config").join("git").join("attributes")
+    }
+}
+
+/// Fingerprints Git's effective attribute inputs (`info/attributes`, `core.attributesFile` /
+/// global attributes, and worktree `.gitattributes` files) so cached per-commit binary flags
+/// invalidate whenever attributes change.
+fn attributes_fingerprint(repo: &Repo) -> String {
+    let mut hasher = Sha256::new();
+    if let Ok(out) = repo.run_raw(
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "info/attributes",
+        ],
+        None,
+        &[],
+    ) && out.success()
+    {
+        let info_path = PathBuf::from(out.stdout.trim());
+        hash_optional_file(&mut hasher, "info/attributes", &info_path);
+    }
+
+    let global_attr = repo
+        .run_raw(&["config", "--path", "core.attributesFile"], None, &[])
+        .ok()
+        .filter(|o| o.success() && !o.stdout.trim().is_empty())
+        .map_or_else(default_global_attributes_path, |o| {
+            PathBuf::from(o.stdout.trim())
+        });
+    hash_optional_file(&mut hasher, "global", &global_attr);
+
+    if let Ok(out) = repo.run_raw(
+        &[
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "--",
+            ":(top).gitattributes",
+            ":(glob)**/.gitattributes",
+        ],
+        None,
+        &[],
+    ) && out.success()
+    {
+        let mut rels: Vec<&str> = out.stdout.split('\0').filter(|s| !s.is_empty()).collect();
+        rels.sort_unstable();
+        rels.dedup();
+        for rel in rels {
+            hash_optional_file(&mut hasher, rel, &repo.path.join(rel));
+        }
+    }
+
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+/// `{sha: [Flag]}`, cached in the git directory per rule set and effective Git attributes.
 fn classified(repo: &Repo, shas: &[String]) -> Result<HashMap<String, Vec<Flag>>, GuardError> {
     let rule_set = repo.settings.rules();
-    let fingerprint = rules::classifier_fingerprint(&rule_set);
+    let fingerprint = format!(
+        "{}:{}",
+        rules::classifier_fingerprint(&rule_set),
+        attributes_fingerprint(repo)
+    );
     let cache: FlagsCache = repo.read_state("flags.json");
     let cache_valid = cache.rules == fingerprint;
     let mut known: BTreeMap<String, Vec<Flag>> = if cache_valid {

@@ -232,17 +232,27 @@ fn inspect_instructions(git_wrapper: Option<&str>, old: &str, new: &str) -> Stri
     }
 }
 
+fn trailing_verdict_capture<'a>(text: &'a str, nonce: &str) -> Option<regex::Captures<'a>> {
+    let expected = format!("verdict-{nonce}");
+    let last = FENCE.captures_iter(text).last()?;
+    let info = last.get(1).map_or("", |m| m.as_str().trim());
+    if info != expected {
+        return None;
+    }
+    let end = last.get(0)?.end();
+    if !text[end..].trim().is_empty() {
+        return None;
+    }
+    Some(last)
+}
+
 /// The reviewer's prose summary before the final nonce-tagged verdict block.
 #[must_use]
 pub fn summary_text(reply: &str, nonce: &str) -> String {
     if reply.is_empty() {
         return String::new();
     }
-    let expected = format!("verdict-{nonce}");
-    let last = FENCE.captures_iter(reply).last();
-    if let Some(cap) = last
-        && cap.get(1).is_some_and(|m| m.as_str().trim() == expected)
-    {
+    if let Some(cap) = trailing_verdict_capture(reply, nonce) {
         let start = cap.get(0).map_or(0, |m| m.start());
         return reply[..start].trim().to_owned();
     }
@@ -250,20 +260,16 @@ pub fn summary_text(reply: &str, nonce: &str) -> String {
 }
 
 /// Parses `(verdict, findings)` from the reviewer's reply, or returns an error explaining why it
-/// is unusable. Only the reply's last fenced block counts, and only if tagged with this run's nonce.
+/// is unusable. Only the reply's last fenced block counts, only if tagged with this run's nonce,
+/// and only if followed by nothing other than whitespace.
 pub fn parse_verdict(
     reply: Option<&str>,
     nonce: &str,
 ) -> Result<(VerdictDecision, Vec<LlmFinding>), String> {
     let text = reply.unwrap_or("");
-    let expected = format!("verdict-{nonce}");
-    let Some(last) = FENCE.captures_iter(text).last() else {
+    let Some(last) = trailing_verdict_capture(text, nonce) else {
         return Err("the reviewer's reply does not end with this run's verdict block".to_owned());
     };
-    let info = last.get(1).map_or("", |m| m.as_str().trim());
-    if info != expected {
-        return Err("the reviewer's reply does not end with this run's verdict block".to_owned());
-    }
     let body = last.get(2).map_or("", |m| m.as_str());
     let output: Value =
         serde_json::from_str(body).map_err(|_| "the verdict block is not JSON".to_owned())?;
@@ -424,5 +430,20 @@ mod tests {
         assert!(prompt.contains("Do not call `git` directly"));
         assert!(prompt.contains("pipes"));
         assert!(!prompt.contains("--no-ext-diff"));
+    }
+
+    #[test]
+    fn verdict_followed_by_non_whitespace_is_refused_and_kept_in_summary() {
+        let tag = format!("verdict-{NONCE}");
+        assert!(
+            parse_blocks(&[(&tag, CLEAN)], "Wait, actually check line 12.").is_err(),
+            "trailing prose must invalidate the verdict"
+        );
+        assert_eq!(
+            parse_blocks(&[(&tag, CLEAN)], "  \n\t\r\n"),
+            Ok((VerdictDecision::Clean, Vec::new()))
+        );
+        let reply = format!("Summary.\n```{tag}\n{CLEAN}\n```\nWait, actually check line 12.");
+        assert_eq!(summary_text(&reply, NONCE), reply.trim());
     }
 }

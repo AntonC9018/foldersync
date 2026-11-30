@@ -212,10 +212,41 @@ fn print_log(repo: &Repo, revisions: &str) {
 pub fn page(repo: &Repo, git_args: &[&str]) {
     let mut args = vec!["--no-pager", "-c", "color.ui=never"];
     args.extend_from_slice(git_args);
-    let Ok(result) = repo.run_raw(&args, None, &[]) else {
-        return;
+    let result = match repo.run_raw(&args, None, &[]) {
+        Ok(res) => res,
+        Err(err) => {
+            eprintln!("{}", paint(&safe(&err.to_string(), false), &[RED, BOLD]));
+            return;
+        }
     };
-    review_view::page_text(&result.stdout);
+    if !result.success() {
+        let msg = if result.timed_out {
+            "git timed out while generating diff".to_owned()
+        } else if let Some(tail) = result.stderr_tail() {
+            format!("git failed: {}", safe(&tail, false))
+        } else {
+            format!(
+                "git exited with {}",
+                result
+                    .code
+                    .map_or_else(|| "signal".to_owned(), |c| c.to_string())
+            )
+        };
+        eprintln!("{}", paint(&msg, &[RED, BOLD]));
+        if result.stdout.is_empty() {
+            return;
+        }
+    }
+    if result.truncated {
+        let mut text = result.stdout;
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(review_view::TRUNCATED_BANNER);
+        review_view::page_text(&text);
+    } else {
+        review_view::page_text(&result.stdout);
+    }
 }
 
 pub fn ensure_private_dir(path: &Path) -> Result<(), GuardError> {
@@ -546,6 +577,7 @@ pub fn build_review_files(
         "log",
         "--no-ext-diff",
         "--no-textconv",
+        "--diff-merges=first-parent",
         "--reverse",
         "--patch",
         "--stat",

@@ -28,7 +28,7 @@ for arg in "$@"; do
 done
 
 export GIT_OPTIONAL_LOCKS=0
-top="$(git rev-parse --show-toplevel)" || die "not inside a git repository"
+top="$(git -c core.fsmonitor=false rev-parse --show-toplevel)" || die "not inside a git repository"
 top="$(realpath -- "$top")"
 
 # The same directory as fetch-guard's review_dir().
@@ -50,6 +50,7 @@ done
 [[ -n "$granted" ]] || die "no fetch-guard review is running for $top"
 
 case "$sub" in
-  log | diff | show) exec git --no-pager "$sub" --no-ext-diff --no-textconv "$@" ;;
-  *) exec git --no-pager "$sub" "$@" ;;
+  log | diff | show) exec git --no-pager -c core.fsmonitor=false "$sub" --no-ext-diff --no-textconv "$@" ;;
+  blame) exec git --no-pager -c core.fsmonitor=false "$sub" --no-textconv "$@" ;;
+  *) exec git --no-pager -c core.fsmonitor=false "$sub" "$@" ;;
 esac

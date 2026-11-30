@@ -67,6 +67,10 @@ pub(crate) fn set_nonblocking<Fd: std::os::fd::AsFd>(fd: &Fd) {
     }
 }
 
+/// Maximum bytes drained per call to [`drain_nonblocking`] so a continuously readable pipe
+/// cannot starve the other pipe or delay deadline checks in the outer `poll` loop.
+const MAX_DRAIN_BYTES_PER_TURN: usize = 256 * 1024;
+
 /// Drains available bytes from a non-blocking pipe into `dest` (capping retained bytes at
 /// `max_bytes` while still discarding overflow to prevent pipe deadlocks).
 /// Sets `*truncated = true` if any bytes were discarded.
@@ -78,10 +82,12 @@ fn drain_nonblocking<R: Read>(
     truncated: &mut bool,
 ) -> bool {
     let mut chunk = [0u8; 8192];
+    let mut drained = 0usize;
     loop {
         match pipe.read(&mut chunk) {
             Ok(0) => return true,
             Ok(n) => {
+                drained += n;
                 if dest.len() < max_bytes {
                     let keep = (max_bytes - dest.len()).min(n);
                     dest.extend_from_slice(&chunk[..keep]);
@@ -90,6 +96,9 @@ fn drain_nonblocking<R: Read>(
                     }
                 } else if n > 0 {
                     *truncated = true;
+                }
+                if drained >= MAX_DRAIN_BYTES_PER_TURN {
+                    return false;
                 }
             }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => return false,
@@ -393,11 +402,14 @@ impl Repo {
     }
 
     pub fn tracking(&self) -> Result<Tracking, GuardError> {
-        let branch = self
-            .run_raw(&["symbolic-ref", "--quiet", "--short", "HEAD"], None, &[])?
+        let full_ref = self
+            .run_raw(&["symbolic-ref", "--quiet", "HEAD"], None, &[])?
             .stdout
             .trim()
             .to_owned();
+        let Some(branch) = full_ref.strip_prefix("refs/heads/").map(ToOwned::to_owned) else {
+            return Err(GuardError::refused("the checkout is not on a branch"));
+        };
         if branch.is_empty() {
             return Err(GuardError::refused("the checkout is not on a branch"));
         }
@@ -902,5 +914,68 @@ mod tests {
         repo.run_checked(&["remote", "add", "ext", "https://github.com/org/repo.git"])
             .unwrap();
         assert!(repo.has_external_remote());
+    }
+
+    #[test]
+    fn run_command_captured_times_out_under_continuous_stdout_flood() {
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            "while true; do printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n'; done",
+        ]);
+        let start = Instant::now();
+        let out =
+            run_command_captured_limit(&mut cmd, Some(Duration::from_millis(200)), 1024).unwrap();
+        assert!(out.timed_out, "expected command to time out");
+        assert!(out.truncated, "expected stdout to be marked truncated");
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "flooded pipe starved timeout check: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn tracking_handles_branch_with_same_name_as_tag() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("origin.git");
+        let work = tmp.path().join("work");
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let status = Command::new("git")
+                .args(["-C", cwd.to_str().unwrap()])
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        fs::create_dir_all(&bare).unwrap();
+        run_git(&bare, &["init", "-q", "--bare", "-b", "main"]);
+        run_git(
+            tmp.path(),
+            &[
+                "clone",
+                "-q",
+                bare.to_str().unwrap(),
+                work.to_str().unwrap(),
+            ],
+        );
+        fs::write(work.join("a.txt"), "hello\n").unwrap();
+        run_git(&work, &["add", "a.txt"]);
+        run_git(&work, &["commit", "-q", "-m", "init"]);
+        run_git(&work, &["push", "-q", "-u", "origin", "main"]);
+        // Create a tag with the exact same name as the branch.
+        run_git(&work, &["tag", "main"]);
+
+        let repo = Repo::new(work, RepoSettings::default());
+        let tracking = repo.tracking().unwrap();
+        assert_eq!(tracking.branch, "main");
+        assert_eq!(tracking.remote, "origin");
+        assert_eq!(tracking.upstream, "refs/remotes/origin/main");
     }
 }

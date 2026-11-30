@@ -5,6 +5,7 @@ pub mod icon;
 
 use std::collections::HashMap;
 use std::env;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,24 +35,44 @@ const NOTIFY_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Debug, Clone)]
 struct TrayConfig {
     cli: String,
+    config: Option<PathBuf>,
     fetch_unit: String,
     terminal: String,
     editor: String,
 }
 
 impl TrayConfig {
-    fn from_env() -> Self {
+    fn from_env(config: Option<&Path>) -> Self {
         let default_cli = env::current_exe()
             .ok()
             .and_then(|p| p.to_str().map(ToOwned::to_owned))
             .unwrap_or_else(|| "fetch-guard".to_owned());
         Self {
             cli: env::var("FETCH_GUARD").unwrap_or(default_cli),
+            config: config.map(Path::to_path_buf),
             fetch_unit: env::var("FETCH_GUARD_FETCH_UNIT")
                 .unwrap_or_else(|_| "fetch-guard.service".to_owned()),
             terminal: env::var("FETCH_GUARD_TERMINAL").unwrap_or_else(|_| "konsole".to_owned()),
             editor: env::var("FETCH_GUARD_EDITOR").unwrap_or_else(|_| "code".to_owned()),
         }
+    }
+
+    fn cli_command(&self) -> Command {
+        let mut cmd = Command::new(&self.cli);
+        if let Some(cfg) = &self.config {
+            cmd.arg("--config").arg(cfg);
+        }
+        cmd
+    }
+
+    fn cli_argv(&self, extra: &[&str]) -> Vec<String> {
+        let mut argv = vec![self.cli.clone()];
+        if let Some(cfg) = &self.config {
+            argv.push("--config".to_owned());
+            argv.push(cfg.to_string_lossy().into_owned());
+        }
+        argv.extend(extra.iter().map(|s| (*s).to_owned()));
+        argv
     }
 }
 
@@ -154,21 +175,13 @@ impl FetchGuardTray {
         // Apply… / Apply and switch…
         {
             let tx = self.tx.clone();
-            let cli = self.cfg.cli.clone();
-            let path_c = path.clone();
-            let remote_c = remote.clone();
+            let argv = self.cfg.cli_argv(&["apply", &path, &remote, "--pause"]);
             items.push(
                 StandardItem {
                     label: actions.apply_label.to_owned(),
                     enabled: actions.apply,
                     activate: Box::new(move |_| {
-                        let _ = tx.send(TrayEvent::InTerminal(vec![
-                            cli.clone(),
-                            "apply".to_owned(),
-                            path_c.clone(),
-                            remote_c.clone(),
-                            "--pause".to_owned(),
-                        ]));
+                        let _ = tx.send(TrayEvent::InTerminal(argv.clone()));
                     }),
                     ..Default::default()
                 }
@@ -179,21 +192,14 @@ impl FetchGuardTray {
         // Trust / Mark reviewed…
         if let Some(label) = actions.trust {
             let tx = self.tx.clone();
-            let cli = self.cfg.cli.clone();
-            let path_c = path.clone();
-            let remote_c = remote;
+            let argv = self
+                .cfg
+                .cli_argv(&["trust", &path, &remote, "--confirm", "--pause"]);
             items.push(
                 StandardItem {
                     label: label.to_owned(),
                     activate: Box::new(move |_| {
-                        let _ = tx.send(TrayEvent::InTerminal(vec![
-                            cli.clone(),
-                            "trust".to_owned(),
-                            path_c.clone(),
-                            remote_c.clone(),
-                            "--confirm".to_owned(),
-                            "--pause".to_owned(),
-                        ]));
+                        let _ = tx.send(TrayEvent::InTerminal(argv.clone()));
                     }),
                     ..Default::default()
                 }
@@ -718,8 +724,8 @@ fn unit_hash_12(path: &str) -> String {
 }
 
 /// Starts the native KDE Plasma system tray indicator and blocks until quit or signal.
-pub fn run() -> Result<(), GuardError> {
-    let cfg = TrayConfig::from_env();
+pub fn run(config: Option<&Path>) -> Result<(), GuardError> {
+    let cfg = TrayConfig::from_env(config);
     let (tx, rx) = mpsc::channel::<TrayEvent>();
     let notifier = start_notifier();
 
@@ -739,7 +745,7 @@ pub fn run() -> Result<(), GuardError> {
     let mut last_repos: Option<HashMap<String, StatusWire>> = None;
 
     let start_poll =
-        |polling: &mut bool, poll_queued: &mut bool, tx: &Sender<TrayEvent>, cli: &str| {
+        |polling: &mut bool, poll_queued: &mut bool, tx: &Sender<TrayEvent>, cfg: &TrayConfig| {
             if *polling {
                 *poll_queued = true;
                 return;
@@ -747,9 +753,9 @@ pub fn run() -> Result<(), GuardError> {
             *polling = true;
             *poll_queued = false;
             let tx_c = tx.clone();
-            let cli_c = cli.to_owned();
+            let cfg_c = cfg.clone();
             thread::spawn(move || {
-                let mut cmd = Command::new(&cli_c);
+                let mut cmd = cfg_c.cli_command();
                 cmd.args(["status", "--json"]);
                 let result = match run_command_captured(&mut cmd, Some(STATUS_TIMEOUT)) {
                     Ok(out) if out.success() => serde_json::from_str::<StatusReport>(&out.stdout)
@@ -757,7 +763,7 @@ pub fn run() -> Result<(), GuardError> {
                         .map_err(|e| e.to_string()),
                     Ok(out) => Err(out
                         .stderr_tail()
-                        .unwrap_or_else(|| format!("{cli_c} did not finish"))),
+                        .unwrap_or_else(|| format!("{} did not finish", cfg_c.cli))),
                     Err(err) => Err(err.to_string()),
                 };
                 let _ = tx_c.send(TrayEvent::PollDone(result));
@@ -765,7 +771,7 @@ pub fn run() -> Result<(), GuardError> {
         };
 
     // Initial poll immediately.
-    start_poll(&mut polling, &mut poll_queued, &tx, &cfg.cli);
+    start_poll(&mut polling, &mut poll_queued, &tx, &cfg);
     let mut next_poll = Instant::now() + POLL_INTERVAL;
 
     loop {
@@ -779,7 +785,7 @@ pub fn run() -> Result<(), GuardError> {
         match rx.recv_timeout(wait) {
             Ok(TrayEvent::Quit) | Err(RecvTimeoutError::Disconnected) => break,
             Ok(TrayEvent::Poll) => {
-                start_poll(&mut polling, &mut poll_queued, &tx, &cfg.cli);
+                start_poll(&mut polling, &mut poll_queued, &tx, &cfg);
                 next_poll = Instant::now() + POLL_INTERVAL;
             }
             Ok(TrayEvent::PollDone(result)) => {
@@ -811,7 +817,7 @@ pub fn run() -> Result<(), GuardError> {
                     }
                 }
                 if poll_queued {
-                    start_poll(&mut polling, &mut poll_queued, &tx, &cfg.cli);
+                    start_poll(&mut polling, &mut poll_queued, &tx, &cfg);
                     next_poll = Instant::now() + POLL_INTERVAL;
                 }
             }
@@ -824,9 +830,9 @@ pub fn run() -> Result<(), GuardError> {
                     t.pushing = true;
                 });
                 let tx_c = tx.clone();
-                let cli_c = cfg.cli.clone();
+                let cfg_c = cfg.clone();
                 thread::spawn(move || {
-                    let mut cmd = Command::new(&cli_c);
+                    let mut cmd = cfg_c.cli_command();
                     cmd.arg("push");
                     if let Some(list) = paths {
                         cmd.args(&list);
@@ -839,7 +845,7 @@ pub fn run() -> Result<(), GuardError> {
                             Some("Push timed out; check the tray menu.".to_owned())
                         }
                         Ok(_) => Some("One or more pushes failed; check the tray menu.".to_owned()),
-                        Err(_) => Some(format!("Failed to start {cli_c}")),
+                        Err(_) => Some(format!("Failed to start {}", cfg_c.cli)),
                     };
                     let _ = tx_c.send(TrayEvent::PushDone { failed_msg });
                 });
@@ -849,34 +855,34 @@ pub fn run() -> Result<(), GuardError> {
                 handle.update(|t| {
                     t.pushing = false;
                 });
-                start_poll(&mut polling, &mut poll_queued, &tx, &cfg.cli);
+                start_poll(&mut polling, &mut poll_queued, &tx, &cfg);
                 if let Some(msg) = failed_msg {
                     send_notification(&notifier, msg, NotifyLevel::Warning, false);
                 }
             }
             Ok(TrayEvent::ReviewInEditor { name, path }) => {
                 let tx_c = tx.clone();
-                let cli_c = cfg.cli.clone();
-                let editor_c = cfg.editor.clone();
+                let cfg_c = cfg.clone();
                 thread::spawn(move || {
-                    let mut cmd = Command::new(&cli_c);
+                    let mut cmd = cfg_c.cli_command();
                     cmd.args(["review", &path, "--print-files"]);
                     let error = match run_command_captured(&mut cmd, Some(Duration::from_secs(30)))
                     {
                         Ok(out) if matches!(out.code, Some(0 | 2)) => {
                             match serde_json::from_str::<Vec<String>>(&out.stdout) {
-                                Ok(files) => spawn_editor_isolated(&editor_c, &files).err(),
+                                Ok(files) => spawn_editor_isolated(&cfg_c.editor, &files).err(),
                                 Err(err) => Some(format!("invalid review file list: {err}")),
                             }
                         }
                         Ok(out) => Some(out.stderr_tail().unwrap_or_else(|| {
                             format!(
-                                "{cli_c} exited with {}",
+                                "{} exited with {}",
+                                cfg_c.cli,
                                 out.code
                                     .map_or_else(|| "signal".to_owned(), |c| c.to_string())
                             )
                         })),
-                        Err(_) => Some(format!("failed to start {cli_c}")),
+                        Err(_) => Some(format!("failed to start {}", cfg_c.cli)),
                     };
                     let _ = tx_c.send(TrayEvent::ReviewDone { name, error });
                 });
@@ -900,11 +906,8 @@ pub fn run() -> Result<(), GuardError> {
                     format!("--unit={unit}"),
                     "--property=KillMode=mixed".to_owned(),
                     "--".to_owned(),
-                    cfg.cli.clone(),
-                    "review-llm".to_owned(),
-                    path,
-                    "--open".to_owned(),
                 ]);
+                args.extend(cfg.cli_argv(&["review-llm", &path, "--open"]));
                 let _ = spawn_reaped("systemd-run", &args);
                 schedule_delayed_poll(tx.clone(), Duration::from_secs(5));
             }
@@ -924,7 +927,7 @@ pub fn run() -> Result<(), GuardError> {
             }
             Err(RecvTimeoutError::Timeout) => {
                 if Instant::now() >= next_poll {
-                    start_poll(&mut polling, &mut poll_queued, &tx, &cfg.cli);
+                    start_poll(&mut polling, &mut poll_queued, &tx, &cfg);
                     next_poll = Instant::now() + POLL_INTERVAL;
                 }
             }
@@ -933,4 +936,48 @@ pub fn run() -> Result<(), GuardError> {
 
     handle.shutdown().wait();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_config_forwards_config_override_when_present() {
+        let cfg = TrayConfig {
+            cli: "/bin/fetch-guard".to_owned(),
+            config: Some(PathBuf::from("/tmp/custom.json")),
+            fetch_unit: "fetch-guard.service".to_owned(),
+            terminal: "konsole".to_owned(),
+            editor: "code".to_owned(),
+        };
+        assert_eq!(
+            cfg.cli_argv(&["apply", "/repo", "abc123", "--pause"]),
+            vec![
+                "/bin/fetch-guard",
+                "--config",
+                "/tmp/custom.json",
+                "apply",
+                "/repo",
+                "abc123",
+                "--pause",
+            ]
+        );
+        let args: Vec<String> = cfg
+            .cli_command()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, vec!["--config", "/tmp/custom.json"]);
+
+        let default_cfg = TrayConfig {
+            config: None,
+            ..cfg
+        };
+        assert_eq!(
+            default_cfg.cli_argv(&["status", "--json"]),
+            vec!["/bin/fetch-guard", "status", "--json"]
+        );
+        assert_eq!(default_cfg.cli_command().get_args().count(), 0);
+    }
 }

@@ -263,10 +263,13 @@ fn merge_reviewed(repo: &Repo, record: &mut LlmState) -> Result<String, GuardErr
 }
 
 /// Snapshot captured before showing an interactive review so `apply` / `trust` can verify under
-/// lock that neither the checked-out branch/upstream nor the tag set changed while reading.
+/// lock that neither the checked-out branch/upstream, reviewed/local commits, nor the tag set
+/// changed while reading.
 struct ReviewSnapshot {
     branch: Option<String>,
     upstream: Option<String>,
+    reviewed: Option<String>,
+    local: Option<String>,
     tags: BTreeMap<String, String>,
 }
 
@@ -297,6 +300,11 @@ fn apply_checked(
             {
                 return Err(GuardError::refused(
                     "checked-out branch or upstream changed since the review; review it again",
+                ));
+            }
+            if snap.reviewed != status.reviewed || snap.local != status.local {
+                return Err(GuardError::refused(
+                    "reviewed or local commit changed since the review; review it again",
                 ));
             }
             if repo.tags()? != snap.tags {
@@ -522,14 +530,37 @@ pub fn is_pushable(status: &Status) -> bool {
         && status.behind == 0
 }
 
+/// Confirmed push target captured before prompting in batch `push_many`.
+struct PushTarget {
+    branch: String,
+    upstream: String,
+    head: String,
+}
+
 /// Pushes local commits on the tracked branch as a fast-forward and updates reviewed.
 pub fn push(repo: &Repo) -> Result<String, GuardError> {
+    push_checked(repo, None)
+}
+
+fn push_checked(repo: &Repo, expected: Option<&PushTarget>) -> Result<String, GuardError> {
     let _common_lock = repo.common_lock()?;
     let _lock = repo.lock()?;
     let tracking = repo.tracking()?;
     let status = read_status(repo);
     if let Some(err) = status.error {
         return Err(GuardError::refused(err));
+    }
+    if let Some(target) = expected {
+        if tracking.branch != target.branch || tracking.upstream != target.upstream {
+            return Err(GuardError::refused(
+                "checked-out branch or upstream changed during confirmation; inspect and try again",
+            ));
+        }
+        if status.local.as_deref() != Some(target.head.as_str()) {
+            return Err(GuardError::refused(
+                "local HEAD changed during confirmation; inspect and try again",
+            ));
+        }
     }
     if status.rewritten {
         return Err(GuardError::refused(
@@ -553,7 +584,11 @@ pub fn push(repo: &Repo) -> Result<String, GuardError> {
     }
 
     let env_vars = noninteractive_git_env();
-    let refspec = format!("HEAD:{}", tracking.merge);
+    let source = expected
+        .map(|t| t.head.as_str())
+        .or(status.local.as_deref())
+        .unwrap_or("HEAD");
+    let refspec = format!("{source}:{}", tracking.merge);
     let mut args = NO_HOOKS.to_vec();
     args.extend(["push", &tracking.remote, &refspec]);
     let res = repo.run_raw(&args, Some(Duration::from_secs(120)), &env_vars)?;
@@ -593,17 +628,20 @@ pub fn push(repo: &Repo) -> Result<String, GuardError> {
         return Err(GuardError::refused(format!("push failed: {err}")));
     }
 
-    let head = repo.rev("HEAD");
-    if let Some(head_sha) = head.as_deref()
-        && repo.rev(&tracking.upstream).as_deref() == Some(head_sha)
+    let pushed = expected
+        .map(|t| t.head.clone())
+        .or_else(|| status.local.clone())
+        .or_else(|| repo.rev("HEAD"));
+    if let Some(pushed_sha) = pushed.as_deref()
+        && repo.rev(&tracking.upstream).as_deref() == Some(pushed_sha)
     {
-        repo.set_reviewed(&tracking, head_sha, "pushed")?;
+        repo.set_reviewed(&tracking, pushed_sha, "pushed")?;
         accept_tags(repo, false)?;
     }
     Ok(format!(
         "pushed {} ({})",
         plural(status.held, "commit"),
-        short(head.as_deref(), 10)
+        short(pushed.as_deref(), 10)
     ))
 }
 
@@ -654,6 +692,21 @@ pub fn push_many(repos: &[&Repo], confirm: bool) -> Result<i32, GuardError> {
         );
     }
 
+    let targets: Vec<Option<PushTarget>> = eligible
+        .iter()
+        .map(|(_, status)| {
+            if confirm {
+                Some(PushTarget {
+                    branch: status.branch.clone().unwrap_or_default(),
+                    upstream: status.upstream.clone().unwrap_or_default(),
+                    head: status.local.clone().unwrap_or_default(),
+                })
+            } else {
+                None
+            }
+        })
+        .collect();
+
     if confirm {
         let noun = if eligible.len() == 1 {
             "repository"
@@ -667,7 +720,9 @@ pub fn push_many(repos: &[&Repo], confirm: bool) -> Result<i32, GuardError> {
 
     let eligible_repos: Vec<&Repo> = eligible.iter().map(|(r, _)| *r).collect();
     let groups = group_by_common_dir(&eligible_repos);
-    let ordered = run_parallel_groups(groups, 8, |idx| push(eligible_repos[idx]));
+    let ordered = run_parallel_groups(groups, 8, |idx| {
+        push_checked(eligible_repos[idx], targets[idx].as_ref())
+    });
     let mut code = 0;
     for (idx, res) in ordered {
         let repo = eligible_repos[idx];
@@ -964,30 +1019,40 @@ struct ChildGuard {
     child: Option<Child>,
 }
 
+enum WaitOutcome {
+    Exited(std::process::ExitStatus),
+    Interrupted,
+    TimedOut,
+}
+
 impl ChildGuard {
     fn new(child: Child) -> Self {
         Self { child: Some(child) }
     }
 
-    /// Polls for child exit while remaining responsive to `stop_flag`. Returns `Ok(None)` if
-    /// `stop_flag` fired before the child exited (leaving the child armed for `terminate`).
+    /// Polls for child exit while remaining responsive to `stop_flag` and `deadline`.
     fn wait_interruptible(
         &mut self,
         stop_flag: &AtomicBool,
-    ) -> Result<Option<std::process::ExitStatus>, std::io::Error> {
+        deadline: Instant,
+    ) -> Result<WaitOutcome, std::io::Error> {
         loop {
             if let Some(child) = self.child.as_mut() {
                 if let Some(status) = child.try_wait()? {
                     self.child = None;
-                    return Ok(Some(status));
+                    return Ok(WaitOutcome::Exited(status));
                 }
             } else {
-                return Ok(None);
+                return Ok(WaitOutcome::Interrupted);
             }
             if stop_flag.load(Ordering::Relaxed) {
-                return Ok(None);
+                return Ok(WaitOutcome::Interrupted);
             }
-            thread::sleep(Duration::from_millis(25));
+            if Instant::now() >= deadline {
+                return Ok(WaitOutcome::TimedOut);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            thread::sleep(remaining.min(Duration::from_millis(25)));
         }
     }
 
@@ -1059,6 +1124,22 @@ fn run_reviewer(
     record: &mut LlmState,
     open_ui: bool,
 ) -> Result<(Option<String>, Option<String>), GuardError> {
+    let minutes = reviewer
+        .timeout_minutes
+        .unwrap_or(crate::review_grant::DEFAULT_TIMEOUT_MINUTES);
+    let timeout = Duration::from_secs(minutes.saturating_mul(60));
+    run_reviewer_with_timeout(repo, reviewer, prompt, title, record, open_ui, timeout)
+}
+
+fn run_reviewer_with_timeout(
+    repo: &Repo,
+    reviewer: &ReviewerConfig,
+    prompt: &str,
+    title: &str,
+    record: &mut LlmState,
+    open_ui: bool,
+    timeout: Duration,
+) -> Result<(Option<String>, Option<String>), GuardError> {
     let Some((program, rest)) = reviewer.command.split_first() else {
         return Ok((None, Some("no reviewer command configured".to_owned())));
     };
@@ -1075,6 +1156,7 @@ fn run_reviewer(
 
     let signal_guard = SignalGuard::enter();
     let stop_flag = signal_guard.stop_flag();
+    let deadline = Instant::now() + timeout;
 
     // Lets the reviewer run the pre-approved read-only git wrapper in this repository, and only
     // while this review runs; dropped (removed) when this function returns.
@@ -1164,23 +1246,31 @@ fn run_reviewer(
             }
         };
 
+    let mut timed_out = false;
     loop {
         if stop_flag.load(Ordering::Relaxed) {
             interrupted = true;
+            break;
+        }
+        if Instant::now() >= deadline {
+            timed_out = true;
             break;
         }
         if progress_dirty && last_persist_attempt.elapsed() >= Duration::from_millis(500) {
             progress_dirty = !persist_reviewer_progress(repo, record);
             last_persist_attempt = Instant::now();
         }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let wait = remaining.min(Duration::from_millis(100));
         let slice = Timespec {
-            tv_sec: 0,
-            tv_nsec: 100_000_000,
+            tv_sec: wait.as_secs().try_into().unwrap_or(0),
+            tv_nsec: i64::from(wait.subsec_nanos()),
         };
         let mut fds = [PollFd::new(&stdout, PollFlags::IN)];
         let _ = poll(&mut fds, Some(&slice));
 
         let mut eof = false;
+        let mut drained = 0usize;
         loop {
             match stdout.read(&mut chunk) {
                 Ok(0) => {
@@ -1188,6 +1278,7 @@ fn run_reviewer(
                     break;
                 }
                 Ok(n) => {
+                    drained += n;
                     pending_buf.extend_from_slice(&chunk[..n]);
                     while let Some(pos) = pending_buf.iter().position(|&b| b == b'\n') {
                         let line: Vec<u8> = pending_buf.drain(..=pos).collect();
@@ -1197,6 +1288,9 @@ fn run_reviewer(
                             &mut progress_dirty,
                             &mut last_persist_attempt,
                         );
+                    }
+                    if drained >= 256 * 1024 {
+                        break;
                     }
                 }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
@@ -1231,13 +1325,42 @@ fn run_reviewer(
         return Err(GuardError::Interrupted);
     }
 
-    let _ = writer.join();
-    let Some(status) = guard.wait_interruptible(stop_flag)? else {
-        stop_flag.store(false, Ordering::Relaxed);
+    if timed_out {
         guard.terminate(Some(stop_flag));
+        let _ = writer.join();
         let _ = err_reader.join();
-        return Err(GuardError::Interrupted);
+        return Ok((
+            None,
+            Some(format!(
+                "the reviewer timed out after {}s",
+                timeout.as_secs()
+            )),
+        ));
+    }
+
+    let status = match guard.wait_interruptible(stop_flag, deadline)? {
+        WaitOutcome::Exited(status) => status,
+        WaitOutcome::Interrupted => {
+            stop_flag.store(false, Ordering::Relaxed);
+            guard.terminate(Some(stop_flag));
+            let _ = writer.join();
+            let _ = err_reader.join();
+            return Err(GuardError::Interrupted);
+        }
+        WaitOutcome::TimedOut => {
+            guard.terminate(Some(stop_flag));
+            let _ = writer.join();
+            let _ = err_reader.join();
+            return Ok((
+                None,
+                Some(format!(
+                    "the reviewer timed out after {}s",
+                    timeout.as_secs()
+                )),
+            ));
+        }
     };
+    let _ = writer.join();
     let errors = err_reader.join().unwrap_or_default();
     if stop_flag.load(Ordering::Relaxed) {
         return Err(GuardError::Interrupted);
@@ -1611,6 +1734,8 @@ pub fn review(
     let snapshot = ReviewSnapshot {
         branch: status.branch.clone(),
         upstream: status.upstream.clone(),
+        reviewed: status.reviewed.clone(),
+        local: status.local.clone(),
         tags: tags_before.transpose()?.unwrap_or_default(),
     };
 
@@ -1639,6 +1764,7 @@ pub fn review(
                     "log",
                     "--no-ext-diff",
                     "--no-textconv",
+                    "--diff-merges=first-parent",
                     "--reverse",
                     "--patch",
                     "--stat",
@@ -1670,6 +1796,7 @@ pub fn review(
                         "log",
                         "--no-ext-diff",
                         "--no-textconv",
+                        "--diff-merges=first-parent",
                         "--reverse",
                         "--patch",
                         remote,
@@ -1766,5 +1893,79 @@ pub fn report_result(repo: &Repo, result: Result<String, GuardError>) -> i32 {
             );
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn run_reviewer_times_out_when_stdout_hangs_or_child_stays_alive_after_eof() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["-C", repo_dir.to_str().unwrap(), "init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let repo = Repo::new(repo_dir, crate::config::RepoSettings::default());
+
+        // Case 1: reviewer reads stdin and keeps stdout open forever.
+        let hang_stdout = tmp.path().join("hang_stdout.sh");
+        fs::write(&hang_stdout, "#!/bin/sh\ncat >/dev/null\nexec sleep 30\n").unwrap();
+        fs::set_permissions(&hang_stdout, fs::Permissions::from_mode(0o755)).unwrap();
+        let cfg1 = ReviewerConfig {
+            command: vec![hang_stdout.to_string_lossy().into_owned()],
+            ..ReviewerConfig::default()
+        };
+        let mut rec1 = LlmState::default();
+        let start1 = Instant::now();
+        let (reply1, err1) = run_reviewer_with_timeout(
+            &repo,
+            &cfg1,
+            "prompt",
+            "title",
+            &mut rec1,
+            false,
+            Duration::from_millis(200),
+        )
+        .unwrap();
+        assert!(reply1.is_none());
+        assert!(err1.as_deref().is_some_and(|m| m.contains("timed out")));
+        assert!(start1.elapsed() < Duration::from_secs(5));
+
+        // Case 2: reviewer closes stdout immediately but remains alive in wait_interruptible.
+        let hang_wait = tmp.path().join("hang_wait.sh");
+        fs::write(
+            &hang_wait,
+            "#!/bin/sh\ncat >/dev/null\nexec 1>&-\nexec sleep 30\n",
+        )
+        .unwrap();
+        fs::set_permissions(&hang_wait, fs::Permissions::from_mode(0o755)).unwrap();
+        let cfg2 = ReviewerConfig {
+            command: vec![hang_wait.to_string_lossy().into_owned()],
+            ..ReviewerConfig::default()
+        };
+        let mut rec2 = LlmState::default();
+        let start2 = Instant::now();
+        let (reply2, err2) = run_reviewer_with_timeout(
+            &repo,
+            &cfg2,
+            "prompt",
+            "title",
+            &mut rec2,
+            false,
+            Duration::from_millis(200),
+        )
+        .unwrap();
+        assert!(reply2.is_none());
+        assert!(err2.as_deref().is_some_and(|m| m.contains("timed out")));
+        assert!(start2.elapsed() < Duration::from_secs(5));
     }
 }

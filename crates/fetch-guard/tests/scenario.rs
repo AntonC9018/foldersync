@@ -1862,13 +1862,35 @@ fn trust_confirm_does_not_block_concurrent_fetch() {
     std::thread::sleep(Duration::from_millis(250));
 
     // Concurrent `fetch` must complete promptly without blocking on the confirm prompt.
-    let start = Instant::now();
-    e.cli(&["fetch", e.project.laptop.to_str().unwrap()]);
-    assert!(
-        start.elapsed() < Duration::from_secs(5),
-        "fetch blocked on trust --confirm prompt: {:?}",
-        start.elapsed()
-    );
+    let mut fetch_cmd = Command::new(env!("CARGO_BIN_EXE_fetch-guard"));
+    fetch_cmd
+        .args([
+            "--config",
+            e.config.to_str().unwrap(),
+            "fetch",
+            e.project.laptop.to_str().unwrap(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    apply_git_env(&mut fetch_cmd);
+    let mut fetch_child = fetch_cmd.spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let fetch_status = loop {
+        if let Some(status) = fetch_child.try_wait().unwrap() {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            let _ = fetch_child.kill();
+            let _ = fetch_child.wait();
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let fetch_status = fetch_status.expect("fetch blocked on trust --confirm prompt for >5s");
+    assert!(fetch_status.success(), "concurrent fetch failed");
 
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(b"y\n");
@@ -2356,4 +2378,184 @@ fn guards_t3_projects_and_configured_repos_only() {
         .output()
         .unwrap();
     assert!(help.status.success());
+}
+
+#[test]
+fn full_review_diff_includes_merge_resolution_changes() {
+    let e = Env::new();
+    // Create a side branch off the initial commit and a main commit that both touch nothing
+    // sensitive, then merge with a resolution that introduces a flagged change in package.json.
+    git(&e.project.server, &["checkout", "-q", "-b", "side"]);
+    commit_str(&e.project.server, "side.txt", "side\n", None);
+    git(&e.project.server, &["checkout", "-q", "main"]);
+    commit_str(&e.project.server, "main.txt", "main\n", None);
+    git(
+        &e.project.server,
+        &["merge", "--no-ff", "--no-commit", "side"],
+    );
+    fs::write(
+        e.project.server.join("package.json"),
+        "{\"scripts\":{\"postinstall\":\"echo hi\"}}\n",
+    )
+    .unwrap();
+    git(&e.project.server, &["add", "package.json"]);
+    git(&e.project.server, &["commit", "-q", "-m", "merge side"]);
+    git(&e.project.server, &["push", "-q", "origin", "main"]);
+    e.cli(&["fetch"]);
+
+    let res = e.cli(&[
+        "review",
+        e.project.laptop.to_str().unwrap(),
+        "--print-files",
+    ]);
+    let files: Vec<String> = serde_json::from_str(&res.stdout).unwrap();
+    let full_diff = fs::read_to_string(&files[0]).unwrap();
+    assert!(
+        full_diff.contains("package.json") && full_diff.contains("postinstall"),
+        "expected merge resolution change in full review diff:\n{full_diff}"
+    );
+}
+
+#[test]
+fn interactive_review_apply_refuses_when_reviewed_commit_changes() {
+    use std::io::Write;
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let e = Env::new();
+    let commit_a = git(&e.project.laptop, &["rev-parse", "HEAD"]);
+    let commit_b = commit_str(&e.project.server, "package.json", "{\"a\":1}\n", None);
+    let _commit_c = commit_str(&e.project.server, "readme.txt", "ok\n", None);
+    git(&e.project.server, &["push", "-q", "origin", "main"]);
+    e.cli(&["fetch"]);
+    // Mark commit B reviewed while local HEAD is still A, so interactive review only shows B..C.
+    e.cli(&["trust", e.project.laptop.to_str().unwrap(), &commit_b]);
+
+    let mut cmd = Command::new(cli_bin());
+    cmd.args([
+        "--config",
+        e.config.to_str().unwrap(),
+        "review",
+        e.project.laptop.to_str().unwrap(),
+    ])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    apply_git_env(&mut cmd);
+    let mut child = cmd.spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(250));
+
+    // Move reviewed back to A while the interactive review prompt is open.
+    e.cli(&["trust", e.project.laptop.to_str().unwrap(), &commit_a]);
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(b"a\n");
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success(), "apply should have been refused");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("reviewed or local commit changed"),
+        "expected reviewed-base refusal, got: {stderr}"
+    );
+    assert_eq!(git(&e.project.laptop, &["rev-parse", "HEAD"]), commit_a);
+}
+
+#[test]
+fn batch_push_confirm_refuses_when_branch_switches_during_prompt() {
+    use std::io::Write;
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let e = Env::new();
+    // Create a second tracked branch `topic` with a local commit ahead of origin/topic.
+    git(&e.project.server, &["checkout", "-q", "-b", "topic"]);
+    commit_str(&e.project.server, "t.txt", "base\n", None);
+    git(&e.project.server, &["push", "-q", "origin", "topic"]);
+    git(&e.project.server, &["checkout", "-q", "main"]);
+    git(&e.project.laptop, &["fetch", "-q", "origin"]);
+    git(
+        &e.project.laptop,
+        &["checkout", "-q", "-b", "topic", "--track", "origin/topic"],
+    );
+    let topic_tip = commit_str(&e.project.laptop, "t2.txt", "local topic\n", None);
+
+    // Switch back to main and add a local commit ahead of origin/main.
+    git(&e.project.laptop, &["checkout", "-q", "main"]);
+    let main_tip = commit_str(&e.project.laptop, "m.txt", "local main\n", None);
+
+    let mut cmd = Command::new(cli_bin());
+    cmd.args([
+        "--config",
+        e.config.to_str().unwrap(),
+        "push",
+        "--all",
+        "--confirm",
+    ])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    apply_git_env(&mut cmd);
+    let mut child = cmd.spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(250));
+
+    // Switch to `topic` before confirming the prompt that displayed `main -> origin/main`.
+    git(&e.project.laptop, &["checkout", "-q", "topic"]);
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(b"y\n");
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success(), "push should refuse switched branch");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("branch or upstream changed"),
+        "expected branch-changed refusal, got: {stderr}"
+    );
+    assert_ne!(
+        git(&e.project.bare, &["rev-parse", "refs/heads/topic"]),
+        topic_tip
+    );
+    assert_ne!(
+        git(&e.project.bare, &["rev-parse", "refs/heads/main"]),
+        main_tip
+    );
+}
+
+#[test]
+fn cached_flags_invalidate_when_git_attributes_change() {
+    let e = Env::new();
+    // Commit 1 adds sample.txt, commit 2 deletes it so the net diff does not include sample.txt.
+    commit_str(&e.project.server, "sample.txt", "plain text\n", None);
+    fs::remove_file(e.project.server.join("sample.txt")).unwrap();
+    git(&e.project.server, &["add", "-A"]);
+    git(&e.project.server, &["commit", "-q", "-m", "remove sample"]);
+    git(&e.project.server, &["push", "-q", "origin", "main"]);
+    // Use manualApply so the unflagged commits stay incoming rather than auto-merging on fetch.
+    let mut cfg: Value = serde_json::from_str(&fs::read_to_string(&e.config).unwrap()).unwrap();
+    cfg["repos"][e.project.laptop.to_str().unwrap()] = json!({"manualApply": true});
+    fs::write(&e.config, cfg.to_string()).unwrap();
+    e.cli(&["fetch"]);
+
+    // First status caches per-commit flags with sample.txt classified as clean text.
+    let before = e.status(&e.project);
+    assert!(
+        before.flagged.is_empty(),
+        "expected clean before attributes"
+    );
+
+    // Mark sample.txt as binary (-diff) in .git/info/attributes.
+    let info_dir = e.project.laptop.join(".git").join("info");
+    fs::create_dir_all(&info_dir).unwrap();
+    fs::write(info_dir.join("attributes"), "sample.txt -diff\n").unwrap();
+
+    // Second status must invalidate the cache and flag sample.txt as binary.
+    let after = e.status(&e.project);
+    assert!(
+        after
+            .flagged
+            .iter()
+            .any(|f| f.contains("sample.txt") && f.contains("binary")),
+        "expected binary flag after .git/info/attributes change, got: {:?}",
+        after.flagged
+    );
 }

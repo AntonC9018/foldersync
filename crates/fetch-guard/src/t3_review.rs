@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -112,12 +112,14 @@ pub struct McpSession {
 }
 
 const MAX_MCP_BODY_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_SERVER_REQUEST_DEPTH: usize = 8;
 const MAX_READ_PAGES: usize = 500;
 const MAX_PROJECT_PAGES: usize = 200;
 const MAX_ARCHIVE_PAGES: usize = 200;
 
 /// Extracts JSON-RPC payloads from an SSE body (joining multi-line `data:` blocks per event)
 /// or from a plain JSON response body.
+#[cfg(test)]
 fn parse_mcp_payloads(body: &str, streamed: bool) -> Result<Vec<Value>, GuardError> {
     let mut payloads = Vec::new();
     if streamed {
@@ -178,6 +180,31 @@ impl McpSession {
     }
 
     fn send(&mut self, message: &Value) -> Result<Vec<Value>, GuardError> {
+        self.send_depth(message, 0)
+    }
+
+    fn dispatch_server_request(&mut self, payload: &Value, depth: usize) -> Result<(), GuardError> {
+        if payload.get("id").is_some()
+            && let Some(method) = payload.get("method").and_then(Value::as_str)
+        {
+            if depth >= MAX_SERVER_REQUEST_DEPTH {
+                return Err(GuardError::t3("nested MCP server request limit exceeded"));
+            }
+            let reply = if method == "ping" {
+                json!({"jsonrpc": "2.0", "id": payload["id"], "result": {}})
+            } else {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "error": {"code": -32601, "message": "not supported"}
+                })
+            };
+            let _ = self.send_depth(&reply, depth + 1)?;
+        }
+        Ok(())
+    }
+
+    fn send_depth(&mut self, message: &Value, depth: usize) -> Result<Vec<Value>, GuardError> {
         let mut req = self
             .agent
             .post(&self.endpoint)
@@ -213,29 +240,70 @@ impl McpSession {
             .get("content-type")
             .and_then(|h| h.to_str().ok())
             .is_some_and(|ct| ct.contains("text/event-stream"));
-        let body = response
-            .body_mut()
-            .with_config()
-            .limit(MAX_MCP_BODY_BYTES)
-            .read_to_string()
-            .map_err(|e| GuardError::t3(format!("MCP response read error: {e}")))?;
 
-        let payloads = parse_mcp_payloads(&body, streamed)?;
+        if !streamed {
+            let body = response
+                .body_mut()
+                .with_config()
+                .limit(MAX_MCP_BODY_BYTES)
+                .read_to_string()
+                .map_err(|e| GuardError::t3(format!("MCP response read error: {e}")))?;
+            let mut payloads = Vec::new();
+            if !body.trim().is_empty() {
+                let payload: Value = serde_json::from_str(&body)?;
+                self.dispatch_server_request(&payload, depth)?;
+                payloads.push(payload);
+            }
+            return Ok(payloads);
+        }
 
-        for payload in &payloads {
-            if payload.get("id").is_some()
-                && let Some(method) = payload.get("method").and_then(Value::as_str)
-            {
-                let reply = if method == "ping" {
-                    json!({"jsonrpc": "2.0", "id": payload["id"], "result": {}})
-                } else {
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": payload["id"],
-                        "error": {"code": -32601, "message": "not supported"}
-                    })
-                };
-                let _ = self.send(&reply)?;
+        // Process SSE events incrementally while the stream stays open so server-initiated
+        // requests (such as `ping`) receive their reply before the server sends the final result.
+        let mut reader =
+            BufReader::new(response.body_mut().as_reader().take(MAX_MCP_BODY_BYTES + 1));
+        let mut payloads = Vec::new();
+        let mut current: Vec<String> = Vec::new();
+        let mut raw_line = Vec::new();
+        let mut total_bytes: u64 = 0;
+
+        loop {
+            raw_line.clear();
+            let read = reader
+                .read_until(b'\n', &mut raw_line)
+                .map_err(|e| GuardError::t3(format!("MCP response read error: {e}")))?;
+            if read == 0 {
+                break;
+            }
+            total_bytes = total_bytes.saturating_add(read as u64);
+            if total_bytes > MAX_MCP_BODY_BYTES {
+                return Err(GuardError::t3(
+                    "MCP response read error: body exceeded size limit",
+                ));
+            }
+            let line_str = std::str::from_utf8(&raw_line)
+                .map_err(|e| GuardError::t3(format!("MCP response read error: {e}")))?;
+            let without_lf = line_str.strip_suffix('\n').unwrap_or(line_str);
+            let line = without_lf.strip_suffix('\r').unwrap_or(without_lf);
+            if line.is_empty() {
+                if !current.is_empty() {
+                    let joined = current.join("\n");
+                    current.clear();
+                    if !joined.trim().is_empty() {
+                        let payload: Value = serde_json::from_str(&joined)?;
+                        self.dispatch_server_request(&payload, depth)?;
+                        payloads.push(payload);
+                    }
+                }
+            } else if let Some(data) = line.strip_prefix("data:") {
+                current.push(data.strip_prefix(' ').unwrap_or(data).to_owned());
+            }
+        }
+        if !current.is_empty() {
+            let joined = current.join("\n");
+            if !joined.trim().is_empty() {
+                let payload: Value = serde_json::from_str(&joined)?;
+                self.dispatch_server_request(&payload, depth)?;
+                payloads.push(payload);
             }
         }
         Ok(payloads)
@@ -1865,5 +1933,107 @@ mod tests {
             server_origin(tmp.path().to_str().unwrap()).unwrap(),
             "http://127.0.0.1:3773"
         );
+    }
+
+    #[test]
+    fn mcp_session_replies_to_ping_while_sse_stream_stays_open() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+
+        fn read_http_body(stream: &mut std::net::TcpStream) -> String {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut req_line = String::new();
+            reader.read_line(&mut req_line).unwrap();
+            let mut content_len = 0usize;
+            loop {
+                let mut hdr = String::new();
+                reader.read_line(&mut hdr).unwrap();
+                if hdr == "\r\n" || hdr.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = hdr.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            reader.read_exact(&mut body).unwrap();
+            String::from_utf8(body).unwrap()
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (pong_tx, pong_rx) = mpsc::channel::<Value>();
+
+        let server = thread::spawn(move || {
+            // 1. initialize -> plain JSON
+            let (mut s1, _) = listener.accept().unwrap();
+            let init_req: Value = serde_json::from_str(&read_http_body(&mut s1)).unwrap();
+            let init_resp = json!({
+                "jsonrpc": "2.0",
+                "id": init_req["id"],
+                "result": {"protocolVersion": PROTOCOL_VERSION}
+            })
+            .to_string();
+            let _ = write!(
+                s1,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sess-sse\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                init_resp.len(),
+                init_resp
+            );
+            drop(s1);
+
+            // 2. notifications/initialized -> 202 empty
+            let (mut s2, _) = listener.accept().unwrap();
+            let _ = read_http_body(&mut s2);
+            let _ = write!(
+                s2,
+                "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            drop(s2);
+
+            // 3. tools/call -> open SSE stream, send ping, WAIT for pong on separate connection,
+            // then send final result and close SSE stream.
+            let (mut sse, _) = listener.accept().unwrap();
+            let call_req: Value = serde_json::from_str(&read_http_body(&mut sse)).unwrap();
+            let call_id = call_req["id"].clone();
+            let _ = write!(
+                sse,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+                 data: {{\"jsonrpc\":\"2.0\",\"id\":\"srv-ping-1\",\"method\":\"ping\"}}\n\n"
+            );
+            let _ = sse.flush();
+
+            // Accept the client's pong POST while keeping `sse` open.
+            let (mut pong_conn, _) = listener.accept().unwrap();
+            let pong_body: Value = serde_json::from_str(&read_http_body(&mut pong_conn)).unwrap();
+            let _ = write!(
+                pong_conn,
+                "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            drop(pong_conn);
+            let _ = pong_tx.send(pong_body);
+
+            // Now deliver the final tools/call result over the still-open SSE stream.
+            let result_event = json!({
+                "jsonrpc": "2.0",
+                "id": call_id,
+                "result": {"structuredContent": {"ok": true}}
+            });
+            let _ = write!(sse, "data: {result_event}\n\n");
+            let _ = sse.flush();
+            drop(sse);
+        });
+
+        let mut session =
+            McpSession::connect(format!("http://{addr}/mcp"), "tok".to_owned()).unwrap();
+        let res = session.call("demo_tool", json!({})).unwrap();
+        assert_eq!(res, json!({"ok": true}));
+        let pong = pong_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(pong["id"], "srv-ping-1");
+        assert_eq!(pong["result"], json!({}));
+        server.join().unwrap();
     }
 }

@@ -1,6 +1,6 @@
 //! Review grants: while a grant names a repository, `fetch-guard-review-git` runs read-only git in
-//! it. Provider allow rules pre-approve that wrapper for every thread, so the grant is what limits
-//! it to the reviewer of one repository for the length of one review.
+//! it. Provider allow rules pre-approve that wrapper for every thread, so the grant limits it to
+//! one repository for the duration of an active review.
 
 use std::fs;
 use std::io::Write;

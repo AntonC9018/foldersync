@@ -220,7 +220,7 @@ fn dispatch(cli: Cli) -> Result<i32, GuardError> {
     let config_path = cli.config;
     match cli.command {
         Command::Tray => {
-            tray::run()?;
+            tray::run(config_path.as_deref())?;
             Ok(0)
         }
         #[cfg(feature = "t3")]
