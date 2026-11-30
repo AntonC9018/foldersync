@@ -201,7 +201,12 @@ itself is set up outside this repository.
 The repository ships a skill. It explains:
 
 - synced folders, status and resync;
-- the secret rules: never copy, print or refresh a secret by hand.
+- held items and the tray;
+- the secret rules: never copy, print or refresh a secret by hand;
+- adding a `[[secret]]` rule instead of working around the credential scan;
+- when a new credential is needed: propose the inventory entry and ask the user to run
+  `credctl create <host> <id>` on the laptop;
+- browser sign-ins use only the control center's own Google and Microsoft accounts.
 
 ## Credentials
 
@@ -218,8 +223,10 @@ The same plugin system covers every account credential the control center holds:
 |---|---|
 | setup and re-enroll | create missing credentials on the laptop, then deliver them |
 | lockdown | revoke everything a host holds |
-| `foldersync status` | report what each host is missing |
 | the agent skill | tell an agent which `credctl create` command to suggest |
+
+`foldersync status` needs no plugin: a credential is missing on a host when its delivered file or
+its `[[secret]]` path is absent there.
 
 ### Rules
 
@@ -234,7 +241,8 @@ The same plugin system covers every account credential the control center holds:
   ledger.
 - **New credentials come from the laptop.** When an agent on the control center needs one, the
   skill tells it to propose the inventory entry and ask the user to run
-  `credctl create <host> <id>` on the laptop.
+  `credctl create <host> <id>` on the laptop. Browser sign-ins are the one exception; see
+  [Browser sign-ins](#browser-sign-ins).
 
 ### How each provider is revoked
 
@@ -296,6 +304,33 @@ The request carries:
   with a "Done" button, and `credctl pending` lists them. Lockdown counts as finished only when
   every row is revoked or confirmed.
 
+### Browser sign-ins
+
+The control center's browser may sign in to other sites with "Sign in with Google" or "Sign in
+with Microsoft", started from anywhere, the phone included. Nothing records these logins, and the
+laptop can't revoke them reliably:
+
+- Removing a provider grant doesn't end the site's own session.
+- No provider offers a normal user an API that signs out one device.
+- Only sites in Google's Cross-Account Protection end their sessions on Google's signal.
+
+So browser sign-ins are best effort, and some leaks are accepted:
+
+- The browser signs in only with a Google account and a Microsoft personal account used for
+  nothing else. Lockdown then signs them out everywhere without touching the laptop's accounts.
+- Work or school accounts stay off the control center. One used there anyway is signed out
+  everywhere at lockdown, the laptop included.
+- The control center is never a 2-Step Verification device and never stores passwords.
+- `report` entries in the inventory make these lockdown steps:
+  - change the separate accounts' passwords and sign out their sessions;
+  - remove added recovery methods, second factors and mail forwarding;
+  - sign out all sessions on each site that matters;
+  - remove the grants last: the linked apps list is the inventory of sites to visit, and removing
+    a grant sends Google's final signal.
+
+Research:
+[aws-infra docs/browser-signin-revocation.md](https://github.com/AntonC9018/aws-infra/blob/master/docs/browser-signin-revocation.md).
+
 ### Plugin rules
 
 These hold for every plugin. The Rust SDK enforces what it can.
@@ -316,11 +351,13 @@ There are two places, with one shape (`plugin` plus `config`):
   map to laptop files in `credentials.laptopValues.<name>`. `nix eval --json` produces the
   inventory that `credctl` reads.
 - **`[[secret]]` rules in `.sync.toml`**, for folder secrets. Each rule has a `name`; its full ID
-  is `<folder>/<name>`. `credctl` gets the rules from `foldersync secrets --json` on the laptop,
-  which reads only manifests the laptop has accepted. Incoming review holds the removal of a rule,
-  so a compromised control center can't hide one.
+  is `<folder>/<name>`. `credctl create` gets the rules from `foldersync secrets --json` on the
+  laptop, which reads only manifests the laptop has accepted. When it runs a rule's login, it
+  records the rule's `plugin` and `config` in the laptop's private secret directory.
 
-Lockdown revokes the union of both, grouped by plugin.
+Lockdown revokes the inventory entries and the recorded folder secrets, grouped by plugin. It never
+reads the current `.sync.toml`, so a control center that edits or removes a rule can't redirect or
+hide a revocation.
 
 ### Code
 
