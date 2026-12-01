@@ -34,9 +34,9 @@ pub const STATE_DIR: &str = "fetch-guard";
 /// Guard merges must not run hooks that incoming commits could have changed (husky, lefthook).
 pub const NO_HOOKS: [&str; 2] = ["-c", "core.hooksPath=/dev/null"];
 /// Global options for reading logs and patches of untrusted commits regardless of user config:
-/// no pager or colour, unquoted paths, the `a/`/`b/` header prefixes that patch parsers rely on,
-/// and no configured command run through signature checks or submodule diffs (which ignore
-/// `--no-ext-diff`).
+/// no pager or colour, the default log format, unquoted paths, the `a/`/`b/` header prefixes
+/// that patch parsers rely on, and no configured command run through signature checks or
+/// submodule diffs (which ignore `--no-ext-diff`).
 pub const STABLE_PATCH_OPTIONS: &[&str] = &[
     "--no-pager",
     "-c",
@@ -53,6 +53,14 @@ pub const STABLE_PATCH_OPTIONS: &[&str] = &[
     "diff.submodule=short",
     "-c",
     "color.ui=never",
+    "-c",
+    "color.diff=never",
+    "-c",
+    "color.decorate=never",
+    "-c",
+    "format.pretty=medium",
+    "-c",
+    "log.decorate=false",
     "-c",
     "core.quotePath=false",
     "-c",
