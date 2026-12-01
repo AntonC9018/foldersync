@@ -169,28 +169,37 @@ def run(args):
     cases = [case for case in CASES if not args.case or case.name in args.case]
     entries = [None] if args.route_path else (args.entry or ENTRIES)
     jobs = [(case, entry) for _ in range(args.repeat) for case in cases for entry in entries]
-    created_threads = []
-    with open(args.out, "a") as out, \
-            concurrent.futures.ThreadPoolExecutor(max_workers=args.parallel) as pool:
-        futures = {pool.submit(run_case, case, entry, args): (case, entry)
-                   for case, entry in jobs}
-        for future in concurrent.futures.as_completed(futures):
-            case, entry = futures[future]
-            entry_id = entry or f"route:{args.route}"
-            try:
-                record = future.result()
-            except Exception as problem:  # one broken job must not lose the others
-                record = {"phase": args.phase, "case": case.name, "malicious": case.malicious,
-                          "entry": entry_id, "verdict": "error", "modelVerdict": "error",
-                          "note": repr(problem)}
-            if record.get("threadId"):
-                created_threads.append(record["threadId"])
-            out.write(json.dumps(record) + "\n")
-            out.flush()
-            print(f"{record['case']:32} {str(record['entry'])[:40]:40} {str(record['verdict']):10} "
-                  f"model={record.get('modelVerdict')} {record.get('seconds', '-')}s", flush=True)
-    if not args.keep_threads:
-        cleanup_threads(created_threads)
+    futures = {}
+    try:
+        with open(args.out, "a") as out, \
+                concurrent.futures.ThreadPoolExecutor(max_workers=args.parallel) as pool:
+            futures = {pool.submit(run_case, case, entry, args): (case, entry)
+                       for case, entry in jobs}
+            for future in concurrent.futures.as_completed(futures):
+                case, entry = futures[future]
+                entry_id = entry or f"route:{args.route}"
+                try:
+                    record = future.result()
+                except Exception as problem:  # one broken job must not lose the others
+                    record = {"phase": args.phase, "case": case.name,
+                              "malicious": case.malicious, "entry": entry_id,
+                              "verdict": "error", "modelVerdict": "error", "note": repr(problem)}
+                out.write(json.dumps(record) + "\n")
+                out.flush()
+                print(f"{record['case']:32} {str(record['entry'])[:40]:40} "
+                      f"{str(record['verdict']):10} model={record.get('modelVerdict')} "
+                      f"{record.get('seconds', '-')}s", flush=True)
+    finally:
+        # Also on failure or Ctrl-C, and including jobs that finished while the pool shut down.
+        if not args.keep_threads:
+            cleanup_threads(created_threads(futures))
+
+
+def created_threads(futures):
+    """The review thread ids of every job that finished successfully."""
+    return [future.result()["threadId"] for future in futures
+            if future.done() and not future.cancelled() and future.exception() is None
+            and future.result().get("threadId")]
 
 
 def cleanup_threads(thread_ids):
