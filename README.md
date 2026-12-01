@@ -1,8 +1,9 @@
 # foldersync
 
 This repository currently contains `fetch-guard`, a Linux tool that fetches project repositories
-and merges only low-risk or reviewed commits. The broader system design is in
-[docs/design.md](docs/design.md).
+and merges only low-risk or reviewed commits. It is intended to grow into tools for syncing
+stateful folders and safely handling code and credentials between a trusted laptop and a potentially
+compromised server. The broader system design is in [docs/design.md](docs/design.md).
 
 ## Develop
 
