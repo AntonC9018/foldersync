@@ -309,3 +309,16 @@ fn ignores_symlinked_grants() {
     f.grant();
     assert!(f.run(&["rev-parse", "HEAD"]).status.success());
 }
+
+/// The wrapper pins the same config as fetch-guard's own reads of untrusted history.
+#[test]
+fn pins_the_untrusted_history_config() {
+    let script =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("review-git.sh")).unwrap();
+    for pair in fetch_guard::git::UNTRUSTED_HISTORY_CONFIG {
+        assert!(
+            script.contains(&format!("-c {pair}")),
+            "review-git.sh lacks {pair}"
+        );
+    }
+}

@@ -9,7 +9,7 @@ pub use review_view::{
 };
 
 use crate::error::GuardError;
-use crate::git::{Repo, SHOW_SUBMODULES, STABLE_PATCH_OPTIONS};
+use crate::git::{Repo, SHOW_SUBMODULES, stable_patch_args};
 use crate::status::{LlmState, Status, read_status};
 
 /// Shared incoming/tags/held status summary lines used by CLI `describe`, diff headers, and tray.
@@ -582,7 +582,7 @@ impl<'a> IncomingDiff<'a> {
                 self.remote,
             ],
         };
-        let out = repo.run_checked(&[STABLE_PATCH_OPTIONS, args].concat())?;
+        let out = repo.run_checked(&stable_patch_args(args))?;
         Ok(out
             .stdout
             .split('\0')

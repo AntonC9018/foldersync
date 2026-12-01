@@ -33,45 +33,46 @@ pub const LEGACY_REVIEWED_REF: &str = "refs/nix-config-updates/reviewed";
 pub const STATE_DIR: &str = "fetch-guard";
 /// Guard merges must not run hooks that incoming commits could have changed (husky, lefthook).
 pub const NO_HOOKS: [&str; 2] = ["-c", "core.hooksPath=/dev/null"];
-/// Global options for reading logs and patches of untrusted commits regardless of user config:
-/// no pager or colour, the default log format, unquoted paths, the `a/`/`b/` header prefixes
-/// that patch parsers rely on, and no configured command run through signature checks or
-/// submodule diffs (which ignore `--no-ext-diff`).
-pub const STABLE_PATCH_OPTIONS: &[&str] = &[
-    "--no-pager",
-    "-c",
+/// Config for reading untrusted history whatever the user's config says: no configured command
+/// runs through signature checks, submodule diffs (which ignore `--no-ext-diff`) or re-merge
+/// diffs, and root commits' patches stay visible. The reviewer's `review-git.sh` repeats it,
+/// which `tests/review_git.rs` checks.
+pub const UNTRUSTED_HISTORY_CONFIG: &[&str] = &[
     "log.showSignature=false",
-    "-c",
     "gpg.program=false",
-    "-c",
     "gpg.openpgp.program=false",
-    "-c",
     "gpg.ssh.program=false",
-    "-c",
     "gpg.x509.program=false",
-    "-c",
     "diff.submodule=short",
-    "-c",
+    "log.diffMerges=first-parent",
+    "log.showRoot=true",
+];
+/// Config that keeps logs and patches in the shape their parsers expect: no colour, the default
+/// log format, unquoted paths and the `a/`/`b/` header prefixes.
+const STABLE_OUTPUT_CONFIG: &[&str] = &[
     "color.ui=never",
-    "-c",
     "color.diff=never",
-    "-c",
     "color.decorate=never",
-    "-c",
     "format.pretty=medium",
-    "-c",
     "log.decorate=false",
-    "-c",
     "core.quotePath=false",
-    "-c",
     "diff.noprefix=false",
-    "-c",
     "diff.mnemonicPrefix=false",
-    "-c",
     "diff.srcPrefix=a/",
-    "-c",
     "diff.dstPrefix=b/",
 ];
+
+/// `args` behind the global options for reading logs and patches of untrusted commits: no pager,
+/// [`UNTRUSTED_HISTORY_CONFIG`] and [`STABLE_OUTPUT_CONFIG`].
+#[must_use]
+pub fn stable_patch_args<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let config = UNTRUSTED_HISTORY_CONFIG.iter().chain(STABLE_OUTPUT_CONFIG);
+    let mut full = vec!["--no-pager"];
+    full.extend(config.flat_map(|&pair| ["-c", pair]));
+    full.extend_from_slice(args);
+    full
+}
+
 /// Diff option reporting submodule pointer changes even when user config or a fetched
 /// `.gitmodules` (`submodule.<name>.ignore`) hides them from porcelain diffs.
 pub const SHOW_SUBMODULES: &str = "--ignore-submodules=none";
@@ -363,11 +364,10 @@ impl Repo {
         Ok(out)
     }
 
-    /// Runs git with [`STABLE_PATCH_OPTIONS`] prepended, capturing stdout and stderr.
+    /// Runs git with [`stable_patch_args`], capturing stdout and stderr.
     pub fn run_patch<S: AsRef<str>>(&self, args: &[S]) -> Result<CmdOutput, GuardError> {
-        let mut full_args = STABLE_PATCH_OPTIONS.to_vec();
-        full_args.extend(args.iter().map(AsRef::as_ref));
-        self.run_raw(&full_args, None, &[])
+        let args: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
+        self.run_raw(&stable_patch_args(&args), None, &[])
     }
 
     /// Runs git, capturing stdout and stderr, with optional timeout and extra env vars.
