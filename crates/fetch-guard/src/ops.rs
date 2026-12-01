@@ -21,7 +21,8 @@ use crate::diff_view::{
 };
 use crate::error::GuardError;
 use crate::git::{
-    LEGACY_REVIEWED_REF, MAX_DRAIN_BYTES_PER_TURN, NO_HOOKS, Repo, Tracking, group_by_common_dir,
+    LEGACY_REVIEWED_REF, MAX_DRAIN_BYTES_PER_TURN, NO_HOOKS, Repo, SHOW_SUBMODULES, Tracking,
+    group_by_common_dir,
     is_linked_worktree, noninteractive_git_env, run_command_captured, run_parallel_groups,
     sanitize_remote_url, set_nonblocking,
 };
@@ -1418,7 +1419,7 @@ pub fn unseen_in_diff(
 ) -> Result<Vec<PrecheckFinding>, GuardError> {
     let range = format!("{old}..{new}");
     let raw_out = repo
-        .run_checked(&["diff", "-z", "--no-renames", "--raw", &range])?
+        .run_checked(&["diff", "-z", "--no-renames", SHOW_SUBMODULES, "--raw", &range])?
         .stdout;
     let raw_parts: Vec<&str> = raw_out.split('\0').collect();
 
@@ -1449,7 +1450,7 @@ pub fn unseen_in_diff(
     }
 
     let numstat_out = repo
-        .run_checked(&["diff", "-z", "--no-renames", "--numstat", &range])?
+        .run_checked(&["diff", "-z", "--no-renames", SHOW_SUBMODULES, "--numstat", &range])?
         .stdout;
     for entry in numstat_out.split('\0') {
         let Some((added, rest)) = entry.split_once('\t') else {
@@ -1490,10 +1491,7 @@ pub fn llm_prompt(
     let range = format!("{old}..{new}");
 
     let mut truncated_findings = Vec::new();
-    let log_out = repo.run_raw(
-        &[
-            "-c",
-            "core.quotePath=false",
+    let log_out = repo.run_patch(&[
             "log",
             "--no-color",
             "--no-ext-diff",
@@ -1501,11 +1499,10 @@ pub fn llm_prompt(
             "--reverse",
             "--date=iso",
             "--format=%H %an <%ae> %ad%n    %s%n%b",
+            SHOW_SUBMODULES,
             "--stat",
             &range,
         ],
-        None,
-        &[],
     )?;
     if !log_out.success() {
         return Err(GuardError::CommandFailed {
@@ -1523,22 +1520,14 @@ pub fn llm_prompt(
     }
     let log_text = log_out.stdout;
 
-    let diff_out = repo.run_raw(
-        &[
-            "-c",
-            "core.quotePath=false",
-            "-c",
-            "diff.noprefix=false",
-            "-c",
-            "diff.mnemonicPrefix=false",
+    let diff_out = repo.run_patch(&[
             "diff",
             "--no-color",
             "--no-ext-diff",
             "--no-textconv",
+            SHOW_SUBMODULES,
             &range,
         ],
-        None,
-        &[],
     )?;
     if !diff_out.success() {
         return Err(GuardError::CommandFailed {
@@ -1558,25 +1547,17 @@ pub fn llm_prompt(
     // Also scan per-commit patches (including side-branch commits of merges) so prompt injections
     // added in an intermediate commit and reverted before HEAD cannot bypass pre-checks while
     // still being visible to `git show`.
-    let per_commit_out = repo.run_raw(
-        &[
-            "-c",
-            "core.quotePath=false",
-            "-c",
-            "diff.noprefix=false",
-            "-c",
-            "diff.mnemonicPrefix=false",
+    let per_commit_out = repo.run_patch(&[
             "log",
             "--no-color",
             "--no-ext-diff",
             "--no-textconv",
+            SHOW_SUBMODULES,
             "--diff-merges=first-parent",
             "-p",
             "--reverse",
             &range,
         ],
-        None,
-        &[],
     )?;
     if !per_commit_out.success() {
         return Err(GuardError::CommandFailed {
@@ -1595,7 +1576,11 @@ pub fn llm_prompt(
     }
     let per_commit_diff = per_commit_out.stdout;
 
-    let paths_out = repo.run_raw(&["diff", "-z", "--name-only", &range], None, &[])?;
+    let paths_out = repo.run_raw(
+        &["diff", "-z", "--name-only", SHOW_SUBMODULES, &range],
+        None,
+        &[],
+    )?;
     if !paths_out.success() {
         return Err(GuardError::CommandFailed {
             command: format!("git -C {} diff -z --name-only {range}", repo.path_str()),
@@ -1623,6 +1608,7 @@ pub fn llm_prompt(
             "--name-only",
             "-z",
             "--diff-merges=first-parent",
+            SHOW_SUBMODULES,
             &range,
         ],
         None,

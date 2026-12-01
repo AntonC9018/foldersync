@@ -9,7 +9,7 @@ pub use review_view::{
 };
 
 use crate::error::GuardError;
-use crate::git::Repo;
+use crate::git::{Repo, SHOW_SUBMODULES};
 use crate::status::{LlmState, Status, read_status};
 
 /// Shared incoming/tags/held status summary lines used by CLI `describe`, diff headers, and tray.
@@ -213,9 +213,7 @@ fn print_log(repo: &Repo, revisions: &str) {
 /// hit the capture limit) is paged with a warning at its end, since an error printed before the
 /// pager starts scrolls out of view.
 pub fn page<S: AsRef<str>>(repo: &Repo, git_args: &[S]) {
-    let mut args = vec!["--no-pager", "-c", "color.ui=never"];
-    args.extend(git_args.iter().map(AsRef::as_ref));
-    let result = match repo.run_raw(&args, None, &[]) {
+    let result = match repo.run_patch(git_args) {
         Ok(res) => res,
         Err(err) => {
             eprintln!("{}", paint(&safe(&err.to_string(), false), &[RED, BOLD]));
@@ -498,25 +496,14 @@ pub fn refresh_open_review_files(repo: &Repo) {
 const TRUNCATED_WARNING: &str =
     "diff output exceeded capture limit and was truncated; inspect with git";
 
-/// Global git options that pin the patch format of `.diff` files regardless of user config.
-const STABLE_PATCH_OPTIONS: &[&str] = &[
-    "--no-pager",
-    "-c",
-    "color.ui=never",
-    "-c",
-    "core.quotePath=false",
-    "-c",
-    "diff.noprefix=false",
-    "-c",
-    "diff.mnemonicPrefix=false",
-];
-
 /// Patch arguments shared by every `git log` review view: no external diff or textconv drivers,
-/// oldest commit first, and merges shown as their first-parent diff (as the classifier sees them).
+/// every submodule bump, oldest commit first, and merges shown as their first-parent diff (as the
+/// classifier sees them).
 const LOG_PATCH_ARGS: &[&str] = &[
     "log",
     "--no-ext-diff",
     "--no-textconv",
+    SHOW_SUBMODULES,
     "--diff-merges=first-parent",
     "--reverse",
     "--patch",
@@ -527,6 +514,7 @@ const DIFF_PATCH_ARGS: &[&str] = &[
     "diff",
     "--no-ext-diff",
     "--no-textconv",
+    SHOW_SUBMODULES,
     "--stat",
     "--patch",
 ];
@@ -587,13 +575,21 @@ impl<'a> IncomingDiff<'a> {
     /// Paths [`Self::flagged_args`] could show.
     pub fn changed_paths(&self, repo: &Repo) -> Result<BTreeSet<String>, GuardError> {
         let out = match self.base {
-            Some(base) => repo.run_checked(&["diff", "-z", "--name-only", base, self.remote])?,
+            Some(base) => repo.run_checked(&[
+                "diff",
+                "-z",
+                "--name-only",
+                SHOW_SUBMODULES,
+                base,
+                self.remote,
+            ])?,
             None => repo.run_checked(&[
                 "log",
                 "--format=",
                 "--name-only",
                 "-z",
                 "--diff-merges=first-parent",
+                SHOW_SUBMODULES,
                 self.remote,
             ])?,
         };
@@ -632,14 +628,13 @@ fn to_owned_args(args: &[&str]) -> Vec<String> {
     args.iter().map(|&arg| arg.to_owned()).collect()
 }
 
-/// Runs git with [`STABLE_PATCH_OPTIONS`] and returns its output and whether it was truncated.
+/// Runs [`Repo::run_patch`] and returns its output and whether it was truncated.
 fn capture_patch<S: AsRef<str>>(repo: &Repo, args: &[S]) -> Result<(String, bool), GuardError> {
-    let mut full_args: Vec<&str> = STABLE_PATCH_OPTIONS.to_vec();
-    full_args.extend(args.iter().map(AsRef::as_ref));
-    let out = repo.run_raw(&full_args, None, &[])?;
+    let out = repo.run_patch(args)?;
     if !out.success() {
+        let args: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
         return Err(GuardError::CommandFailed {
-            command: format!("git -C {} {}", repo.path_str(), full_args.join(" ")),
+            command: format!("git -C {} {}", repo.path_str(), args.join(" ")),
             code: out.code,
             stderr_tail: out.stderr_tail(),
         });

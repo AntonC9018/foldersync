@@ -33,6 +33,26 @@ pub const LEGACY_REVIEWED_REF: &str = "refs/nix-config-updates/reviewed";
 pub const STATE_DIR: &str = "fetch-guard";
 /// Guard merges must not run hooks that incoming commits could have changed (husky, lefthook).
 pub const NO_HOOKS: [&str; 2] = ["-c", "core.hooksPath=/dev/null"];
+/// Global options pinning git's patch output regardless of user config: no pager or colour,
+/// unquoted paths, and the `a/`/`b/` header prefixes that patch parsers rely on.
+pub const STABLE_PATCH_OPTIONS: &[&str] = &[
+    "--no-pager",
+    "-c",
+    "color.ui=never",
+    "-c",
+    "core.quotePath=false",
+    "-c",
+    "diff.noprefix=false",
+    "-c",
+    "diff.mnemonicPrefix=false",
+    "-c",
+    "diff.srcPrefix=a/",
+    "-c",
+    "diff.dstPrefix=b/",
+];
+/// Diff option reporting submodule pointer changes even when user config or a fetched
+/// `.gitmodules` (`submodule.<name>.ignore`) hides them from porcelain diffs.
+pub const SHOW_SUBMODULES: &str = "--ignore-submodules=none";
 
 /// Output from a captured subprocess invocation.
 #[derive(Debug, Clone)]
@@ -319,6 +339,13 @@ impl Repo {
             )));
         }
         Ok(out)
+    }
+
+    /// Runs git with [`STABLE_PATCH_OPTIONS`] prepended, capturing stdout and stderr.
+    pub fn run_patch<S: AsRef<str>>(&self, args: &[S]) -> Result<CmdOutput, GuardError> {
+        let mut full_args = STABLE_PATCH_OPTIONS.to_vec();
+        full_args.extend(args.iter().map(AsRef::as_ref));
+        self.run_raw(&full_args, None, &[])
     }
 
     /// Runs git, capturing stdout and stderr, with optional timeout and extra env vars.
