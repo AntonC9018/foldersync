@@ -10,9 +10,13 @@ read_only=(status log diff show rev-parse rev-list merge-base ls-tree ls-files c
 # Long options (and every unambiguous abbreviation git accepts) that write, execute, or read
 # files outside the repository. `--verbose` is for `status`, whose verbose diff runs textconv.
 refused=(--output --ext-diff --textconv --filters --exec --exec-path --upload-pack
-  --show-signature --no-index --submodule --contents --ignore-revs-file --verbose)
-# Short options, alone or bundled, refused per subcommand.
-declare -A refused_short=([blame]=S [status]=v)
+  --show-signature --no-index --submodule --contents --ignore-revs-file --verbose
+  --exclude-from --resolve-git-dir)
+# Exact options that merely share a prefix with a refused one.
+harmless=(--exclude)
+# Short options, alone or bundled, refused per subcommand: blame -S, ls-files -X and the -O
+# order file read files; status -v runs textconv.
+declare -A refused_short=([blame]=S [status]=v [ls-files]=X [diff]=O [log]=O [show]=O)
 # Signature checks run gpg.program, and submodule diffs ignore --no-ext-diff.
 safe_config=(-c core.fsmonitor=false -c log.showSignature=false -c gpg.program=false
   -c gpg.openpgp.program=false -c gpg.ssh.program=false -c gpg.x509.program=false
@@ -41,6 +45,7 @@ for arg in "$@"; do
   fi
   [[ "$arg" == --?* ]] || continue
   name="${arg%%=*}"
+  [[ " ${harmless[*]} " == *" $name "* ]] && continue
   for bad in "${refused[@]}"; do
     [[ "$bad" == "$name"* ]] && die "$arg is not allowed"
   done
@@ -51,10 +56,15 @@ top="$(git -c core.fsmonitor=false rev-parse --show-toplevel)" || die "not insid
 top="$(realpath -- "$top")"
 
 # `git diff` compares two files outside the repository (--no-index) whenever a path argument
-# leaves the working tree, so every non-option argument must resolve inside it.
+# leaves the working tree, so every non-option argument, and everything after `--`, must
+# resolve inside it.
 if [[ "$sub" == diff ]]; then
+  paths_only=""
   for arg in "$@"; do
-    [[ "$arg" == -* ]] && continue
+    if [[ -z "$paths_only" ]]; then
+      [[ "$arg" == -- ]] && paths_only=1 && continue
+      [[ "$arg" == -* ]] && continue
+    fi
     resolved="$(realpath -m -- "$arg")"
     [[ "$resolved" == "$top" || "$resolved" == "$top"/* ]] || die "$arg is outside the repository"
   done

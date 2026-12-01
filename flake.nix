@@ -68,6 +68,8 @@
         in
         {
           inherit fetch-guard fetch-guard-t3;
+          # writeShellApplication runs shellcheck on the wrapper while building it.
+          fetch-guard-review-git = mkReviewGit pkgs;
           workspace-lint = fetch-guard-t3.overrideAttrs (old: {
             pname = "foldersync-workspace-lint";
             nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.clippy pkgs.rustfmt ];
