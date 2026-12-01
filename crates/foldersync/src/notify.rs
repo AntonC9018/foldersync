@@ -26,6 +26,7 @@ struct NotificationState {
 }
 
 /// Sends a freedesktop notification over an existing or fresh session D-Bus connection.
+/// Returns `true` if `org.freedesktop.Notifications.Notify` succeeded.
 pub fn send_on_connection(
     conn: &mut Option<zbus::blocking::Connection>,
     app: &str,
@@ -33,7 +34,7 @@ pub fn send_on_connection(
     body: &str,
     urgency: Urgency,
     sticky: bool,
-) {
+) -> bool {
     let (urgency_u8, icon) = match urgency {
         Urgency::Info => (1u8, "dialog-information"),
         Urgency::Warning => (1u8, "dialog-warning"),
@@ -49,27 +50,45 @@ pub fn send_on_connection(
             .and_then(|b| b.method_timeout(NOTIFY_TIMEOUT).build())
             .ok();
     }
-    if let Some(c) = conn.as_ref()
-        && c.call_method(
-            Some("org.freedesktop.Notifications"),
-            "/org/freedesktop/Notifications",
-            Some("org.freedesktop.Notifications"),
-            "Notify",
-            &(app, 0u32, icon, title, body, actions, hints, timeout_ms),
-        )
-        .is_err()
+    let Some(c) = conn.as_ref() else {
+        return false;
+    };
+    if c.call_method(
+        Some("org.freedesktop.Notifications"),
+        "/org/freedesktop/Notifications",
+        Some("org.freedesktop.Notifications"),
+        "Notify",
+        &(app, 0u32, icon, title, body, actions, hints, timeout_ms),
+    )
+    .is_err()
     {
         *conn = None;
+        return false;
     }
+    true
 }
 
-/// Sends one `foldersync` notification only if `fingerprint` differs from the last sent one.
+/// Sends one `foldersync` notification only if `fingerprint` differs from the last sent one,
+/// persisting the fingerprint only after D-Bus delivery succeeds.
 #[must_use]
 pub fn notify_once_per_state(
     state_dir: &Path,
     summary: Option<&str>,
     fingerprint: &str,
     urgency: Urgency,
+) -> bool {
+    notify_once_with(state_dir, summary, fingerprint, urgency, |clean, u| {
+        let mut conn = None;
+        send_on_connection(&mut conn, "foldersync", "foldersync", clean, u, false)
+    })
+}
+
+fn notify_once_with(
+    state_dir: &Path,
+    summary: Option<&str>,
+    fingerprint: &str,
+    urgency: Urgency,
+    sender: impl FnOnce(&str, Urgency) -> bool,
 ) -> bool {
     let record_path = state_dir.join("last-notification.json");
     let previous = fs::read_to_string(&record_path)
@@ -91,23 +110,17 @@ pub fn notify_once_per_state(
         return false;
     }
 
+    let clean = sanitize_line(body, false);
+    if !sender(&clean, urgency) {
+        return false;
+    }
+
     let _ = ensure_private_dir(state_dir);
     if let Ok(json) = serde_json::to_string(&NotificationState {
         fingerprint: fp_hash,
     }) {
         let _ = write_private_file(&record_path, &json);
     }
-
-    let mut conn = None;
-    let clean = sanitize_line(body, false);
-    send_on_connection(
-        &mut conn,
-        "foldersync",
-        "foldersync",
-        &clean,
-        urgency,
-        false,
-    );
     true
 }
 
@@ -116,32 +129,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn deduplicates_identical_fingerprints_and_resets_when_cleared() {
+    fn deduplicates_only_after_successful_delivery_and_resets_when_cleared() {
         let tmp = tempfile::tempdir().unwrap();
-        assert!(notify_once_per_state(
+        // Failed delivery must NOT save fingerprint so later retry can succeed.
+        assert!(!notify_once_with(
             tmp.path(),
             Some("1 conflict"),
             "fp-1",
-            Urgency::Warning
+            Urgency::Warning,
+            |_, _| false
         ));
-        assert!(!notify_once_per_state(
+        assert!(notify_once_with(
             tmp.path(),
             Some("1 conflict"),
             "fp-1",
-            Urgency::Warning
+            Urgency::Warning,
+            |_, _| true
         ));
-        assert!(notify_once_per_state(
+        assert!(!notify_once_with(
+            tmp.path(),
+            Some("1 conflict"),
+            "fp-1",
+            Urgency::Warning,
+            |_, _| true
+        ));
+        assert!(notify_once_with(
             tmp.path(),
             Some("2 conflicts"),
             "fp-2",
-            Urgency::Warning
+            Urgency::Warning,
+            |_, _| true
         ));
-        assert!(!notify_once_per_state(tmp.path(), None, "", Urgency::Info));
-        assert!(notify_once_per_state(
+        assert!(!notify_once_with(
+            tmp.path(),
+            None,
+            "",
+            Urgency::Info,
+            |_, _| true
+        ));
+        assert!(notify_once_with(
             tmp.path(),
             Some("2 conflicts"),
             "fp-2",
-            Urgency::Warning
+            Urgency::Warning,
+            |_, _| true
         ));
     }
 }

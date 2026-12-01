@@ -117,21 +117,26 @@ impl Config {
         &self,
     ) -> Result<BTreeMap<String, Vec<DeliveredSecret>>, SyncError> {
         let mut by_host = self.delivered_secrets.clone();
-        if let Some(inv_path) = self.inventory_path.as_deref().map(expand_path_buf)
-            && inv_path.exists()
-        {
-            let inv: InventoryFile = serde_json::from_str(&fs::read_to_string(&inv_path)?)?;
-            for (host, entries) in inv.hosts {
-                let bucket = by_host.entry(host).or_default();
-                for (id, entry) in entries {
-                    if let Some(deliver) = entry.deliver
-                        && !deliver.path.trim().is_empty()
-                        && !bucket.iter().any(|d| d.id == id && d.path == deliver.path)
-                    {
-                        bucket.push(DeliveredSecret {
-                            id,
-                            path: deliver.path,
-                        });
+        if let Some(inv_path) = self.inventory_path.as_deref().map(expand_path_buf) {
+            let text = match fs::read_to_string(&inv_path) {
+                Ok(t) => Some(t),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                Err(err) => return Err(SyncError::Io(err)),
+            };
+            if let Some(text) = text {
+                let inv: InventoryFile = serde_json::from_str(&text)?;
+                for (host, entries) in inv.hosts {
+                    let bucket = by_host.entry(host).or_default();
+                    for (id, entry) in entries {
+                        if let Some(deliver) = entry.deliver
+                            && !deliver.path.trim().is_empty()
+                            && !bucket.iter().any(|d| d.id == id && d.path == deliver.path)
+                        {
+                            bucket.push(DeliveredSecret {
+                                id,
+                                path: deliver.path,
+                            });
+                        }
                     }
                 }
             }
@@ -206,6 +211,12 @@ pub fn load_config(explicit_path: Option<&Path>) -> Result<Config, SyncError> {
             "mass_delete_threshold_percent must be between 1 and 100",
         ));
     }
+    if cfg.local_host_name == cfg.remote_display_name() {
+        return Err(SyncError::config(format!(
+            "local_host_name and remote_host_name must be distinct (both are '{}')",
+            cfg.local_host_name
+        )));
+    }
     Ok(cfg)
 }
 
@@ -245,7 +256,8 @@ pub fn expand_path_buf(path: &Path) -> PathBuf {
     )
 }
 
-/// Resolves symlinks for an existing path or its deepest existing ancestor.
+/// Resolves symlinks for an existing path or its deepest existing ancestor, resolving symlinks
+/// before collapsing `..` on non-existent trailing components.
 #[must_use]
 pub fn realpath_lossy(path: &Path) -> PathBuf {
     if let Ok(canon) = fs::canonicalize(path) {
@@ -258,28 +270,24 @@ pub fn realpath_lossy(path: &Path) -> PathBuf {
             .unwrap_or_else(|_| PathBuf::from("/"))
             .join(path)
     };
-    let mut normalized = PathBuf::new();
+    let mut resolved = PathBuf::new();
     for comp in abs.components() {
         match comp {
             Component::CurDir => {}
             Component::ParentDir => {
-                normalized.pop();
+                // Canonicalize before popping so `symlink/..` resolves relative to the link target.
+                if let Ok(canon) = fs::canonicalize(&resolved) {
+                    resolved = canon;
+                }
+                resolved.pop();
             }
-            other => normalized.push(other.as_os_str()),
+            other => {
+                resolved.push(other.as_os_str());
+                if let Ok(canon) = fs::canonicalize(&resolved) {
+                    resolved = canon;
+                }
+            }
         }
-    }
-    let mut existing = normalized.as_path();
-    let mut tail = Vec::new();
-    while !existing.exists() {
-        let (Some(name), Some(parent)) = (existing.file_name(), existing.parent()) else {
-            return normalized;
-        };
-        tail.push(name.to_os_string());
-        existing = parent;
-    }
-    let mut resolved = fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf());
-    for part in tail.into_iter().rev() {
-        resolved.push(part);
     }
     resolved
 }
@@ -302,6 +310,13 @@ pub fn relative_to_home(path: &Path) -> Result<String, SyncError> {
     rel.to_str()
         .map(ToOwned::to_owned)
         .ok_or_else(|| SyncError::refused("folder path must be valid UTF-8"))
+}
+
+/// Collision-resistant filesystem-safe key derived from the full folder ID (`<slug>-<sha256_8>`).
+#[must_use]
+pub fn folder_storage_key(folder_id: &str) -> String {
+    let hash = crate::manifest::sha256_hex(folder_id.as_bytes());
+    format!("{}-{}", folder_slug(folder_id), &hash[..8])
 }
 
 #[must_use]

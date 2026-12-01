@@ -1,7 +1,17 @@
 //! Integration tests for `foldersync-tray` CLI (`--once` and `--confirm-lockdown`).
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+
+fn write_stub_cli(dir: &Path, name: &str, json_output: &str) -> PathBuf {
+    let path = dir.join(name);
+    let script = format!("#!/bin/sh\nprintf '%s\\n' '{json_output}'\n");
+    fs::write(&path, script).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
 
 #[test]
 fn tray_once_aggregates_lockdown_and_confirm_done_clears_it() {
@@ -9,6 +19,13 @@ fn tray_once_aggregates_lockdown_and_confirm_done_clears_it() {
     let lockdown_path = tmp.path().join("status.json");
     let fetch_guard_cfg = tmp.path().join("fg.json");
     let foldersync_cfg = tmp.path().join("fs.toml");
+
+    let fetch_guard_stub = write_stub_cli(tmp.path(), "stub-fetch-guard", r#"{"repos":[]}"#);
+    let foldersync_stub = write_stub_cli(
+        tmp.path(),
+        "stub-foldersync",
+        r#"{"local_host":"laptop","remote_host":"control-center","remote_checked":true,"remote_reachable":true,"folders":[],"missing_delivered_secrets":{},"delivered_check_errors":{},"snapshot_errors":[]}"#,
+    );
 
     fs::write(&fetch_guard_cfg, r#"{"repos":{}}"#).unwrap();
     fs::write(
@@ -57,8 +74,8 @@ fn tray_once_aggregates_lockdown_and_confirm_done_clears_it() {
             lockdown_path.to_str().unwrap(),
             "--once",
         ])
-        .env("FETCH_GUARD", "")
-        .env("FOLDERSYNC", "")
+        .env("FETCH_GUARD", &fetch_guard_stub)
+        .env("FOLDERSYNC", &foldersync_stub)
         .output()
         .unwrap();
     assert!(
@@ -100,8 +117,8 @@ fn tray_once_aggregates_lockdown_and_confirm_done_clears_it() {
             lockdown_path.to_str().unwrap(),
             "--once",
         ])
-        .env("FETCH_GUARD", "")
-        .env("FOLDERSYNC", "")
+        .env("FETCH_GUARD", &fetch_guard_stub)
+        .env("FOLDERSYNC", &foldersync_stub)
         .output()
         .unwrap();
     assert!(out2.status.success());
@@ -109,4 +126,62 @@ fn tray_once_aggregates_lockdown_and_confirm_done_clears_it() {
     assert_eq!(json2["color"], "green");
     assert_eq!(json2["badge"], "✓");
     assert_eq!(json2["waiting"], 0);
+}
+
+#[test]
+fn confirm_lockdown_refuses_ambiguous_multi_host_id_until_host_given() {
+    let tmp = tempfile::tempdir().unwrap();
+    let lockdown_path = tmp.path().join("status.json");
+    fs::write(
+        &lockdown_path,
+        r#"{
+          "items": [
+            { "id": "github/token", "host": "control-center", "status": "manual", "steps": "Revoke" },
+            { "id": "github/token", "host": "laptop", "status": "manual", "steps": "Revoke" }
+          ]
+        }"#,
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_foldersync-tray");
+
+    // Without --host, confirming an ID present on two hosts must fail.
+    let ambig = Command::new(bin)
+        .args([
+            "--lockdown-status",
+            lockdown_path.to_str().unwrap(),
+            "--confirm-lockdown",
+            "github/token",
+        ])
+        .output()
+        .unwrap();
+    assert!(!ambig.status.success());
+    assert!(
+        String::from_utf8_lossy(&ambig.stderr).contains("multiple hosts"),
+        "{}",
+        String::from_utf8_lossy(&ambig.stderr)
+    );
+
+    // With --host, only the matching host row is confirmed.
+    let targeted = Command::new(bin)
+        .args([
+            "--lockdown-status",
+            lockdown_path.to_str().unwrap(),
+            "--confirm-lockdown",
+            "github/token",
+            "--host",
+            "control-center",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        targeted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&targeted.stderr)
+    );
+
+    let updated: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&lockdown_path).unwrap()).unwrap();
+    assert_eq!(updated["items"][0]["confirmed"], true);
+    assert_eq!(updated["items"][1]["confirmed"], false);
 }

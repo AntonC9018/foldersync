@@ -1,5 +1,6 @@
 //! Friction-budget notification engine: fires a desktop notification at most once per change of
-//! state, never on repeated polls with identical state, and never spawns popups.
+//! state, preserves prior fingerprints across transient source poll errors, and avoids duplicating
+//! sync-run summary alerts already emitted by `foldersync sync`.
 
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Sender};
@@ -43,7 +44,8 @@ pub struct NotificationTracker {
 
 impl NotificationTracker {
     /// Returns notifications ONLY for state keys that newly entered or changed since the last
-    /// poll. The first call seeds the baseline silently (quiet badge on startup).
+    /// poll. When a source poll fails (`None` + error), its previous fingerprints are retained so
+    /// recovery does not re-notify unchanged states.
     pub fn diff(&mut self, snapshot: &TraySnapshot) -> Vec<NotifyMessage> {
         let current = snapshot_state_map(snapshot);
         if !self.seeded {
@@ -51,10 +53,27 @@ impl NotificationTracker {
             self.last_states = current.into_iter().map(|(k, (fp, _))| (k, fp)).collect();
             return Vec::new();
         }
+
+        let mut next = HashMap::with_capacity(current.len() + self.last_states.len());
+        // Preserve previous keys for any source that failed to poll this cycle.
+        for (key, fp) in &self.last_states {
+            let preserve = (key.starts_with("fg:")
+                && snapshot.fetch_guard.is_none()
+                && snapshot.fetch_guard_error.is_some())
+                || (key.starts_with("fs:")
+                    && snapshot.foldersync.is_none()
+                    && snapshot.foldersync_error.is_some())
+                || (key.starts_with("lockdown:")
+                    && snapshot.lockdown.is_none()
+                    && snapshot.lockdown_error.is_some());
+            if preserve {
+                next.insert(key.clone(), fp.clone());
+            }
+        }
+
         let mut keys: Vec<&String> = current.keys().collect();
         keys.sort();
         let mut messages = Vec::new();
-        let mut next = HashMap::with_capacity(current.len());
         for key in keys {
             let (fp, msg) = &current[key];
             if self.last_states.get(key) != Some(fp) {
@@ -154,25 +173,12 @@ fn snapshot_state_map(snapshot: &TraySnapshot) -> HashMap<String, (String, Notif
         }
     }
 
+    // Note: `foldersync sync` itself owns the one-per-sync summary notification for conflicts and
+    // mass-deletion blocks, so the tray shows those in the quiet badge and menu without firing a
+    // duplicate desktop notification; the tray owns notifications for held items, lock skips >= 6,
+    // and missing secrets.
     if let Some(fs) = &snapshot.foldersync {
         for folder in &fs.folders {
-            if let Some(md) = &folder.mass_delete {
-                map.insert(
-                    format!("fs:mass_delete:{}", folder.id),
-                    (
-                        format!("{}:{}:{}", md.side, md.delete_count, md.total_count),
-                        NotifyMessage::new(
-                            "Sync",
-                            format!(
-                                "{}: sync stopped (would delete {}/{} files on {})",
-                                folder.id, md.delete_count, md.total_count, md.side
-                            ),
-                            Urgency::Critical,
-                            true,
-                        ),
-                    ),
-                );
-            }
             if !folder.held_items.is_empty() {
                 let fp = folder
                     .held_items
@@ -192,30 +198,6 @@ fn snapshot_state_map(snapshot: &TraySnapshot) -> HashMap<String, (String, Notif
                                 folder.held_items.len()
                             ),
                             Urgency::Info,
-                            false,
-                        ),
-                    ),
-                );
-            }
-            if !folder.conflicts.is_empty() {
-                let fp = folder
-                    .conflicts
-                    .iter()
-                    .map(|c| format!("{}@{}", c.path, c.at))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                map.insert(
-                    format!("fs:conflicts:{}", folder.id),
-                    (
-                        fp,
-                        NotifyMessage::new(
-                            "Sync",
-                            format!(
-                                "{}: {} conflict(s) (laptop version saved in discarded/)",
-                                folder.id,
-                                folder.conflicts.len()
-                            ),
-                            Urgency::Warning,
                             false,
                         ),
                     ),
@@ -303,7 +285,7 @@ pub fn start_notifier() -> Sender<NotifyMessage> {
         while let Ok(msg) = rx.recv() {
             let body = format_notification_body(&msg.body);
             let title = sanitize_line(&msg.title, false);
-            send_on_connection(&mut conn, APP_TITLE, &title, &body, msg.level, msg.sticky);
+            let _ = send_on_connection(&mut conn, APP_TITLE, &title, &body, msg.level, msg.sticky);
         }
     });
     tx
@@ -314,9 +296,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::PathBuf;
 
-    use foldersync::status::{
-        ConflictRecord, FolderStatus, FoldersyncStatusReport, HeldItem, SyncOutcome,
-    };
+    use foldersync::status::{FolderStatus, FoldersyncStatusReport, HeldItem, SyncOutcome};
 
     use super::*;
     use crate::lockdown::{LockdownItem, LockdownItemStatus, LockdownStatus};
@@ -329,6 +309,7 @@ mod tests {
             enrolled: true,
             accepted: true,
             manifest_changed: false,
+            manifest_error: None,
             last_sync_at: Some(100),
             outcome: SyncOutcome::Ok,
             last_transferred: 0,
@@ -340,6 +321,7 @@ mod tests {
             consecutive_lock_skips: 0,
             held_items: vec![],
             missing_secrets: BTreeMap::new(),
+            secret_check_errors: BTreeMap::new(),
             error: None,
         };
         f(&mut status);
@@ -347,43 +329,37 @@ mod tests {
             foldersync: Some(FoldersyncStatusReport {
                 local_host: "laptop".to_owned(),
                 remote_host: "cc".to_owned(),
+                remote_checked: true,
                 remote_reachable: true,
                 folders: vec![status],
                 missing_delivered_secrets: BTreeMap::new(),
+                delivered_check_errors: BTreeMap::new(),
+                snapshot_errors: Vec::new(),
             }),
             ..TraySnapshot::default()
         }
     }
 
     #[test]
-    fn friction_budget_notifies_only_once_per_state_change() {
+    fn friction_budget_notifies_once_and_preserves_state_across_poll_errors() {
         let mut tracker = NotificationTracker::default();
-        let snap1 = folder_with(|s| {
-            s.conflicts.push(ConflictRecord {
-                path: "notes.txt".to_owned(),
-                discarded_path: PathBuf::from("/tmp/d/notes.txt"),
-                at: 100,
-            });
-        });
-        assert!(tracker.diff(&snap1).is_empty());
+        let snap1 = folder_with(|_| {});
         assert!(tracker.diff(&snap1).is_empty());
 
         let snap2 = folder_with(|s| {
-            s.conflicts.push(ConflictRecord {
-                path: "notes.txt".to_owned(),
-                discarded_path: PathBuf::from("/tmp/d/notes.txt"),
-                at: 100,
-            });
             s.consecutive_lock_skips = 6;
         });
         assert_eq!(tracker.diff(&snap2).len(), 1);
 
+        // Transient poll error must preserve prior fingerprints so recovery does not re-notify.
+        let failed_poll = TraySnapshot {
+            foldersync: None,
+            foldersync_error: Some("temporary failure".to_owned()),
+            ..TraySnapshot::default()
+        };
+        assert!(tracker.diff(&failed_poll).is_empty());
+
         let snap3 = folder_with(|s| {
-            s.conflicts.push(ConflictRecord {
-                path: "notes.txt".to_owned(),
-                discarded_path: PathBuf::from("/tmp/d/notes.txt"),
-                at: 100,
-            });
             s.consecutive_lock_skips = 7;
         });
         assert!(tracker.diff(&snap3).is_empty());

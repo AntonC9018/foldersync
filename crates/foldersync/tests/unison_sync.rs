@@ -75,7 +75,7 @@ fn full_lifecycle_enroll_sync_conflicts_mass_delete_reenroll_status_and_secrets(
     fs::write(
         folder.join(MANIFEST_FILE),
         r#"
-exclude = ["locks/", "*.lock"]
+exclude = ["locks/", "*.lock", "notes].txt", "private/?.txt"]
 
 [[secret]]
 name   = "microsoft"
@@ -86,11 +86,15 @@ tenant = "consumers"
 "#,
     )
     .unwrap();
+    fs::create_dir_all(folder.join("private")).unwrap();
     fs::write(folder.join("data/shared.txt"), "initial\n").unwrap();
     fs::write(folder.join("data/conflict.txt"), "base\n").unwrap();
     fs::write(folder.join("data/f1.txt"), "1\n").unwrap();
     fs::write(folder.join("data/f2.txt"), "2\n").unwrap();
     fs::write(folder.join("data/f3.txt"), "3\n").unwrap();
+    fs::write(folder.join("notes].txt"), "ignored bracket\n").unwrap();
+    fs::write(folder.join("private/é.txt"), "ignored single utf8 char\n").unwrap();
+    fs::write(folder.join("private/ab.txt"), "synced two chars\n").unwrap();
     fs::write(
         folder.join("auth/microsoft/token.json"),
         "LAPTOP-ONLY-SECRET\n",
@@ -112,8 +116,13 @@ tenant = "consumers"
     fs::write(&cfg_path, toml::to_string(&cfg).unwrap()).unwrap();
 
     let run_cli = |args: &[&str]| {
-        Command::new(bin)
-            .arg("--config")
+        let mut cmd = Command::new(bin);
+        for (k, _) in std::env::vars() {
+            if k.starts_with("FOLDERSYNC_") {
+                cmd.env_remove(k);
+            }
+        }
+        cmd.arg("--config")
             .arg(&cfg_path)
             .args(args)
             .env("HOME", &laptop_home)
@@ -146,10 +155,16 @@ tenant = "consumers"
         fs::read_to_string(remote_folder.join("data/shared.txt")).unwrap(),
         "initial\n"
     );
-    // Secrets, default caches, and manifest excludes MUST NOT cross to the server.
+    // Secrets, default caches, and manifest excludes (including `]` and UTF-8 `?`) MUST NOT cross.
     assert!(!remote_folder.join("auth/microsoft/token.json").exists());
     assert!(!remote_folder.join("__pycache__/mod.pyc").exists());
     assert!(!remote_folder.join("locks/app.lock").exists());
+    assert!(!remote_folder.join("notes].txt").exists());
+    assert!(!remote_folder.join("private/é.txt").exists());
+    assert_eq!(
+        fs::read_to_string(remote_folder.join("private/ab.txt")).unwrap(),
+        "synced two chars\n"
+    );
 
     // 3. `secrets --json` returns accepted manifest's secret rule with full ID `<folder>/<name>`.
     let sec = run_cli(&["secrets", "--json"]);
@@ -245,7 +260,7 @@ tenant = "consumers"
     assert!(discarded_path.exists());
 
     // 7. Mass deletion guard stops sync BEFORE deleting files on laptop.
-    for name in [
+    let deleted_files = [
         "data/shared.txt",
         "data/conflict.txt",
         "data/f1.txt",
@@ -253,7 +268,8 @@ tenant = "consumers"
         "data/f3.txt",
         "data/from_laptop.txt",
         "data/from_server.txt",
-    ] {
+    ];
+    for name in deleted_files {
         fs::remove_file(remote_folder.join(name)).unwrap();
     }
     let blocked = run_cli(&["sync", "--no-notify", "--json"]);
@@ -263,9 +279,10 @@ tenant = "consumers"
     );
     let blocked_json: serde_json::Value = serde_json::from_slice(&blocked.stdout).unwrap();
     assert_eq!(blocked_json["folders"][0]["outcome"], "mass_delete_blocked");
-    // Laptop files MUST still be intact!
-    assert!(folder.join("data/shared.txt").exists());
-    assert!(folder.join("data/f1.txt").exists());
+    // Every laptop file MUST still be intact!
+    for name in deleted_files {
+        assert!(folder.join(name).exists(), "missing after guard: {name}");
+    }
 
     // 8. Re-enroll from laptop makes the laptop's copy the new truth on the server.
     fs::write(folder.join("data/shared.txt"), "re-enrolled truth\n").unwrap();

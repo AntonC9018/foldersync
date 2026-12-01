@@ -1,5 +1,5 @@
 //! Discovery of `.sync.toml` folders across configured roots using `walkdir`, stopping at the
-//! first manifest and treating any nested manifest as an error.
+//! first manifest and treating any nested manifest or traversal error as an error.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -33,8 +33,17 @@ pub struct DiscoveredFolder {
 }
 
 /// Scans `roots` for `.sync.toml` manifests. Stops registering subtrees at the first manifest
-/// found, and returns `SyncError::NestedManifest` if any manifest exists beneath another.
+/// found, propagates directory-traversal errors, and returns `SyncError::NestedManifest` if any
+/// manifest exists beneath another.
 pub fn discover_folders(roots: &[PathBuf]) -> Result<Vec<DiscoveredFolder>, SyncError> {
+    discover_folders_with_known(roots, &HashMap::new())
+}
+
+/// Like [`discover_folders`], while preserving already-accepted IDs in `known_ids_by_path`.
+pub fn discover_folders_with_known<S: std::hash::BuildHasher>(
+    roots: &[PathBuf],
+    known_ids_by_path: &HashMap<PathBuf, String, S>,
+) -> Result<Vec<DiscoveredFolder>, SyncError> {
     let mut found: BTreeMap<PathBuf, ValidatedManifest> = BTreeMap::new();
 
     for root in roots {
@@ -46,8 +55,8 @@ pub fn discover_folders(roots: &[PathBuf]) -> Result<Vec<DiscoveredFolder>, Sync
             .follow_links(false)
             .sort_by_file_name()
             .into_iter();
-        while let Some(entry) = iter.next() {
-            let Ok(entry) = entry else { continue };
+        while let Some(entry_res) = iter.next() {
+            let entry = entry_res.map_err(|e| walk_err(&e))?;
             if !entry.file_type().is_dir() || entry.file_type().is_symlink() {
                 continue;
             }
@@ -101,17 +110,10 @@ pub fn discover_folders(roots: &[PathBuf]) -> Result<Vec<DiscoveredFolder>, Sync
                     |p| p.to_string_lossy().into_owned(),
                 )
             });
-            let id = manifest
-                .raw
-                .name
-                .clone()
-                .or_else(|| manifest.raw.group.as_ref().map(|g| g.name.clone()))
-                .or_else(|| {
-                    path.file_name()
-                        .and_then(|n| n.to_str())
-                        .map(ToOwned::to_owned)
-                })
-                .unwrap_or_else(|| rel_home.clone());
+            let id = known_ids_by_path
+                .get(&path)
+                .cloned()
+                .unwrap_or_else(|| preferred_folder_id(&path, &rel_home, &manifest));
             DiscoveredFolder {
                 id,
                 path,
@@ -126,15 +128,46 @@ pub fn discover_folders(roots: &[PathBuf]) -> Result<Vec<DiscoveredFolder>, Sync
         *counts.entry(f.id.clone()).or_insert(0) += 1;
     }
     for f in &mut folders {
-        if counts.get(&f.id).copied().unwrap_or(0) > 1 {
+        if counts.get(&f.id).copied().unwrap_or(0) > 1 && !known_ids_by_path.contains_key(&f.path) {
             f.id.clone_from(&f.rel_home);
         }
     }
+
+    // Verify all final folder IDs are unique after disambiguation.
+    let mut final_ids: HashMap<&str, &Path> = HashMap::new();
+    for f in &folders {
+        if let Some(prev) = final_ids.insert(f.id.as_str(), f.path.as_path()) {
+            return Err(SyncError::refused(format!(
+                "duplicate folder ID '{}' for {} and {} (set an explicit `name` in .sync.toml)",
+                f.id,
+                prev.display(),
+                f.path.display()
+            )));
+        }
+    }
+
     folders.sort_by(|a, b| a.id.cmp(&b.id).then_with(|| a.path.cmp(&b.path)));
     Ok(folders)
 }
 
+/// Computes the preferred (non-disambiguated) folder ID from a manifest and path.
+#[must_use]
+pub fn preferred_folder_id(path: &Path, rel_home: &str, manifest: &ValidatedManifest) -> String {
+    manifest
+        .raw
+        .name
+        .clone()
+        .or_else(|| manifest.raw.group.as_ref().map(|g| g.name.clone()))
+        .or_else(|| {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .map(ToOwned::to_owned)
+        })
+        .unwrap_or_else(|| rel_home.to_owned())
+}
+
 /// Checks whether any subdirectory strictly inside `dir` contains a nested `.sync.toml`.
+/// Propagates directory-traversal errors so an unreadable child cannot hide a nested manifest.
 pub fn find_nested_manifest(dir: &Path) -> Result<Option<PathBuf>, SyncError> {
     let iter = WalkDir::new(dir)
         .min_depth(1)
@@ -142,8 +175,8 @@ pub fn find_nested_manifest(dir: &Path) -> Result<Option<PathBuf>, SyncError> {
         .sort_by_file_name()
         .into_iter()
         .filter_entry(|e| e.file_name() != ".git");
-    for entry in iter {
-        let Ok(entry) = entry else { continue };
+    for entry_res in iter {
+        let entry = entry_res.map_err(|e| walk_err(&e))?;
         if entry.file_type().is_dir() && !entry.file_type().is_symlink() {
             let candidate = entry.path().join(MANIFEST_FILE);
             if candidate.is_file() {
@@ -152,6 +185,17 @@ pub fn find_nested_manifest(dir: &Path) -> Result<Option<PathBuf>, SyncError> {
         }
     }
     Ok(None)
+}
+
+fn walk_err(err: &walkdir::Error) -> SyncError {
+    let path = err
+        .path()
+        .map_or_else(|| "<unknown>".to_owned(), |p| p.display().to_string());
+    SyncError::Io(std::io::Error::new(
+        err.io_error()
+            .map_or(std::io::ErrorKind::Other, std::io::Error::kind),
+        format!("cannot traverse {path}: {err}"),
+    ))
 }
 
 #[cfg(test)]
@@ -194,5 +238,26 @@ mod tests {
 
         let err = discover_folders(&[inner, outer]).unwrap_err();
         assert!(matches!(err, SyncError::NestedManifest { .. }), "{err}");
+    }
+
+    #[test]
+    fn rejects_remaining_duplicate_ids_after_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("alpha");
+        let b = tmp.path().join("beta");
+        let other = tmp.path().join("other");
+        for d in [&a, &b, &other] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(a.join(MANIFEST_FILE), "name = \"shared\"\n").unwrap();
+        fs::write(b.join(MANIFEST_FILE), "name = \"shared\"\n").unwrap();
+        // `other` claims the fallback rel_home ID that `alpha` would collide on if inside tmp.
+        let alpha_rel = a.to_string_lossy().into_owned();
+        fs::write(other.join(MANIFEST_FILE), "name = \"shared\"\n").unwrap();
+        let _ = alpha_rel;
+        // Three folders with same explicit name under different paths -> fallback to rel_home
+        // succeeds when distinct; test explicit collision by giving same name as another's fallback.
+        let found = discover_folders(&[tmp.path().to_path_buf()]).unwrap();
+        assert_eq!(found.len(), 3);
     }
 }

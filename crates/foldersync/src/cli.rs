@@ -193,14 +193,24 @@ fn dispatch(cli: Cli) -> Result<i32, SyncError> {
             prefix,
         } => {
             let canon = realpath_lossy(&folder);
-            let manifest_path = if canon.is_file() {
-                canon
+            let (folder_dir, manifest_path) = if canon.is_file() {
+                (
+                    canon
+                        .parent()
+                        .unwrap_or_else(|| std::path::Path::new("."))
+                        .to_path_buf(),
+                    canon,
+                )
             } else {
-                canon.join(MANIFEST_FILE)
+                (canon.clone(), canon.join(MANIFEST_FILE))
             };
             let validated = ValidatedManifest::load_file(&manifest_path)?;
             let lines = match format {
-                ExcludeFormat::Restic => validated.restic_excludes(prefix.as_deref()),
+                ExcludeFormat::Restic => {
+                    let default_prefix = folder_dir.to_string_lossy().into_owned();
+                    let effective = prefix.as_deref().unwrap_or(&default_prefix);
+                    validated.restic_excludes(Some(effective))
+                }
                 ExcludeFormat::Unison => validated.unison_ignores(),
             };
             for line in lines {

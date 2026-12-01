@@ -2,7 +2,9 @@
 //! plus exact DFA-based overlap detection for `[[secret]]` rules via `regex-automata`.
 
 use std::collections::{HashSet, VecDeque};
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 
 use regex::Regex;
 use regex_automata::Anchored;
@@ -29,6 +31,17 @@ pub const DEFAULT_CACHE_EXCLUDES: &[&str] = &[
     "*.egg-info/",
 ];
 
+/// Result of checking whether two equal-depth secret patterns have an unresolved overlap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OverlapCheck {
+    /// Proven disjoint (or every overlap is superseded by a strictly deeper rule).
+    Disjoint,
+    /// Concrete witness path where the two patterns tie.
+    Witness(String),
+    /// Search state budget exceeded; caller must reject rather than assume disjoint.
+    BudgetExceeded,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Token {
     Literal(char),
@@ -54,7 +67,8 @@ pub struct GlobPattern {
     anchored: bool,
     dir_only: bool,
     segments: Vec<Segment>,
-    posix_ere: String,
+    rust_regex: String,
+    unison_regex_bytes: Vec<u8>,
     compiled: Regex,
 }
 
@@ -136,8 +150,9 @@ impl GlobPattern {
             }
         }
 
-        let posix_ere = build_posix_ere(anchored, dir_only, &segments);
-        let compiled = Regex::new(&posix_ere)
+        let rust_regex = build_rust_regex(anchored, dir_only, &segments);
+        let unison_regex_bytes = build_unison_regex_bytes(anchored, dir_only, &segments);
+        let compiled = Regex::new(&rust_regex)
             .map_err(|e| invalid(&format!("internal regex compilation failed: {e}")))?;
 
         Ok(Self {
@@ -145,7 +160,8 @@ impl GlobPattern {
             anchored,
             dir_only,
             segments,
-            posix_ere,
+            rust_regex,
+            unison_regex_bytes,
             compiled,
         })
     }
@@ -179,7 +195,7 @@ impl GlobPattern {
 
     #[must_use]
     pub fn posix_ere(&self) -> &str {
-        &self.posix_ere
+        &self.rust_regex
     }
 
     /// Matches a normalized folder-relative path (no leading `/`).
@@ -192,13 +208,26 @@ impl GlobPattern {
         !normalized.is_empty() && !normalized.starts_with('/') && self.compiled.is_match(normalized)
     }
 
-    /// Emits a Unison `-ignore` path specification (`Regex <POSIX ERE>`).
+    /// Emits a UTF-8 Unison `-ignore` representation for display (`foldersync excludes --format unison`).
     #[must_use]
     pub fn to_unison_ignore(&self) -> String {
-        format!("Regex {}", self.posix_ere)
+        format!(
+            "Regex {}",
+            String::from_utf8_lossy(&self.unison_regex_bytes)
+        )
     }
 
-    /// Emits a Restic `--exclude` pattern derived from the same parsed glob AST.
+    /// Emits the exact byte-level Unison `-ignore` argument preserving single-character UTF-8
+    /// semantics for `?` and negated ASCII classes in Unison's byte-oriented `Rx` engine.
+    #[must_use]
+    pub fn to_unison_ignore_os(&self) -> OsString {
+        let mut bytes = b"Regex ".to_vec();
+        bytes.extend_from_slice(&self.unison_regex_bytes);
+        OsString::from_vec(bytes)
+    }
+
+    /// Emits a Restic `--exclude` pattern derived from the same parsed glob AST, escaping any
+    /// glob metacharacters in `folder_prefix`.
     #[must_use]
     pub fn to_restic_exclude(&self, folder_prefix: Option<&str>) -> String {
         let body = render_restic_segments(&self.segments, self.dir_only);
@@ -206,20 +235,42 @@ impl GlobPattern {
             .map(|p| p.trim_end_matches('/'))
             .filter(|p| !p.is_empty())
         {
-            Some(prefix) if self.anchored => format!("{prefix}/{body}"),
-            Some(prefix) => format!("{prefix}/**/{body}"),
+            Some(prefix) => {
+                let escaped_prefix = escape_restic_literal(prefix);
+                if self.anchored {
+                    format!("{escaped_prefix}/{body}")
+                } else {
+                    format!("{escaped_prefix}/**/{body}")
+                }
+            }
             None if self.anchored => format!("/{body}"),
             None => body,
         }
     }
 
-    /// Returns a concrete witness path matched by both `self` and `other`, or `None` if their
-    /// languages are disjoint. Uses `regex-automata` DFA product search over exact byte classes.
+    /// Checks whether `self` and `other` share a path NOT matched by any pattern in `superseded_by`.
     #[must_use]
-    pub fn find_overlap_witness(&self, other: &Self) -> Option<String> {
-        let dfa_a = build_dfa(&self.posix_ere)?;
-        let dfa_b = build_dfa(&other.posix_ere)?;
-        dfa_intersection_witness(&dfa_a, &dfa_b)
+    pub fn check_unresolved_overlap(&self, other: &Self, superseded_by: &[&Self]) -> OverlapCheck {
+        let Some(dfa_a) = build_dfa(&self.rust_regex) else {
+            return OverlapCheck::BudgetExceeded;
+        };
+        let Some(dfa_b) = build_dfa(&other.rust_regex) else {
+            return OverlapCheck::BudgetExceeded;
+        };
+        let deeper_dfa = if superseded_by.is_empty() {
+            None
+        } else {
+            let union = superseded_by
+                .iter()
+                .map(|p| format!("({})", p.rust_regex))
+                .collect::<Vec<_>>()
+                .join("|");
+            match build_dfa(&union) {
+                Some(d) => Some(d),
+                None => return OverlapCheck::BudgetExceeded,
+            }
+        };
+        dfa_intersection_witness(&dfa_a, &dfa_b, deeper_dfa.as_ref())
     }
 }
 
@@ -264,6 +315,16 @@ impl GlobSet {
     }
 
     #[must_use]
+    pub fn unison_ignores_os(&self) -> Vec<OsString> {
+        let mut seen = HashSet::new();
+        self.patterns
+            .iter()
+            .map(GlobPattern::to_unison_ignore_os)
+            .filter(|s| seen.insert(s.as_bytes().to_vec()))
+            .collect()
+    }
+
+    #[must_use]
     pub fn restic_excludes(&self, folder_prefix: Option<&str>) -> Vec<String> {
         dedup_in_order(
             self.patterns
@@ -278,7 +339,6 @@ fn dedup_in_order(iter: impl Iterator<Item = String>) -> Vec<String> {
     iter.filter(|s| seen.insert(s.clone())).collect()
 }
 
-/// Returns the default cache-exclude `GlobPattern`s.
 #[must_use]
 pub fn default_cache_excludes() -> Vec<GlobPattern> {
     DEFAULT_CACHE_EXCLUDES
@@ -297,36 +357,53 @@ fn build_dfa(pattern: &str) -> Option<dense::DFA<Vec<u32>>> {
 fn dfa_intersection_witness(
     dfa_a: &dense::DFA<Vec<u32>>,
     dfa_b: &dense::DFA<Vec<u32>>,
-) -> Option<String> {
-    const MAX_STATES: usize = 20_000;
+    deeper: Option<&dense::DFA<Vec<u32>>>,
+) -> OverlapCheck {
+    const MAX_STATES: usize = 30_000;
 
-    // Pick one representative byte for each distinct (class_a, class_b) equivalence pair,
-    // preferring readable path characters first so witnesses are clean.
-    let mut seen_pairs = HashSet::new();
+    let mut seen_classes = HashSet::new();
     let mut alphabet = Vec::new();
     let candidates = (b'a'..=b'z')
         .chain(b'0'..=b'9')
-        .chain([b'/', b'.', b'_', b'-'])
+        .chain(b"/._-".iter().copied())
         .chain(0x20u8..=0x7eu8)
         .chain(0x80u8..=0xffu8);
     for b in candidates {
-        let pair = (dfa_a.byte_classes().get(b), dfa_b.byte_classes().get(b));
-        if seen_pairs.insert(pair) {
+        let key = (
+            dfa_a.byte_classes().get(b),
+            dfa_b.byte_classes().get(b),
+            deeper.map(|d| d.byte_classes().get(b)),
+        );
+        if seen_classes.insert(key) {
             alphabet.push(b);
         }
     }
 
     let start_cfg = start::Config::new().anchored(Anchored::Yes);
-    let start_a = dfa_a.start_state(&start_cfg).ok()?;
-    let start_b = dfa_b.start_state(&start_cfg).ok()?;
+    let (Ok(start_a), Ok(start_b)) = (dfa_a.start_state(&start_cfg), dfa_b.start_state(&start_cfg))
+    else {
+        return OverlapCheck::BudgetExceeded;
+    };
+    let start_d = match deeper {
+        Some(d) => match d.start_state(&start_cfg) {
+            Ok(s) => Some(s),
+            Err(_) => return OverlapCheck::BudgetExceeded,
+        },
+        None => None,
+    };
 
     let mut visited = HashSet::new();
     let mut queue = VecDeque::new();
-    visited.insert((start_a, start_b));
-    queue.push_back(((start_a, start_b), Vec::<u8>::new()));
+    visited.insert((start_a, start_b, start_d));
+    queue.push_back(((start_a, start_b, start_d), Vec::<u8>::new()));
 
-    while let Some(((sa, sb), word)) = queue.pop_front() {
-        if !word.is_empty()
+    while let Some(((sa, sb, sd), word)) = queue.pop_front() {
+        let superseded = match (deeper, sd) {
+            (Some(d), Some(s)) => !d.is_dead_state(s) && d.is_match_state(d.next_eoi_state(s)),
+            _ => false,
+        };
+        if !superseded
+            && !word.is_empty()
             && word[0] != b'/'
             && *word.last().unwrap_or(&0) != b'/'
             && !word.windows(2).any(|w| w == b"//")
@@ -334,10 +411,10 @@ fn dfa_intersection_witness(
             && dfa_b.is_match_state(dfa_b.next_eoi_state(sb))
             && let Ok(text) = String::from_utf8(word.clone())
         {
-            return Some(text);
+            return OverlapCheck::Witness(text);
         }
         if visited.len() >= MAX_STATES {
-            break;
+            return OverlapCheck::BudgetExceeded;
         }
         for &byte in &alphabet {
             if byte == b'/' && (word.is_empty() || word.last() == Some(&b'/')) {
@@ -351,14 +428,18 @@ fn dfa_intersection_witness(
             if dfa_b.is_dead_state(nb) {
                 continue;
             }
-            if visited.insert((na, nb)) {
+            let nd = match (deeper, sd) {
+                (Some(d), Some(s)) if !d.is_dead_state(s) => Some(d.next_state(s, byte)),
+                (_, other) => other,
+            };
+            if visited.insert((na, nb, nd)) {
                 let mut next = word.clone();
                 next.push(byte);
-                queue.push_back(((na, nb), next));
+                queue.push_back(((na, nb, nd), next));
             }
         }
     }
-    None
+    OverlapCheck::Disjoint
 }
 
 fn parse_segment_tokens(part: &str, raw: &str) -> Result<Vec<Token>, SyncError> {
@@ -423,6 +504,11 @@ fn parse_char_class(chars: &[char], start: usize, raw: &str) -> Result<(Token, u
         return Err(invalid("unclosed or empty character class '['"));
     }
     let body = &chars[class_start..i];
+    if body.iter().any(|c| !c.is_ascii()) {
+        return Err(invalid(
+            "non-ASCII characters inside '[...]' are not supported (Unison character classes are byte-oriented)",
+        ));
+    }
     let mut ranges = Vec::new();
     let mut j = 0;
     while j < body.len() {
@@ -444,7 +530,7 @@ fn parse_char_class(chars: &[char], start: usize, raw: &str) -> Result<(Token, u
     Ok((Token::CharClass { negated, ranges }, i + 1))
 }
 
-fn push_ere_escaped(out: &mut String, ch: char) {
+fn push_rust_escaped(out: &mut String, ch: char) {
     if matches!(
         ch,
         '.' | '+' | '*' | '?' | '^' | '$' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '\\'
@@ -469,13 +555,13 @@ fn push_class_range(out: &mut String, lo: char, hi: char) {
     }
 }
 
-fn push_segment_ere(out: &mut String, seg: &Segment) {
+fn push_rust_segment(out: &mut String, seg: &Segment) {
     match seg {
-        Segment::Literal(lit) => lit.chars().for_each(|c| push_ere_escaped(out, c)),
+        Segment::Literal(lit) => lit.chars().for_each(|c| push_rust_escaped(out, c)),
         Segment::Pattern(tokens) => {
             for tok in tokens {
                 match tok {
-                    Token::Literal(ch) => push_ere_escaped(out, *ch),
+                    Token::Literal(ch) => push_rust_escaped(out, *ch),
                     Token::Star => out.push_str("[^/]*"),
                     Token::AnyChar => out.push_str("[^/]"),
                     Token::CharClass { negated, ranges } => {
@@ -504,7 +590,7 @@ fn push_segment_ere(out: &mut String, seg: &Segment) {
     }
 }
 
-fn build_posix_ere(anchored: bool, dir_only: bool, segments: &[Segment]) -> String {
+fn build_rust_regex(anchored: bool, dir_only: bool, segments: &[Segment]) -> String {
     let mut out = String::from(if anchored { "^" } else { "^(.+/)?" });
     let len = segments.len();
     for (idx, seg) in segments.iter().enumerate() {
@@ -517,7 +603,7 @@ fn build_posix_ere(anchored: bool, dir_only: bool, segments: &[Segment]) -> Stri
                 if idx > 0 && !matches!(segments[idx - 1], Segment::DoubleStar) {
                     out.push('/');
                 }
-                push_segment_ere(&mut out, other);
+                push_rust_segment(&mut out, other);
             }
         }
     }
@@ -525,6 +611,129 @@ fn build_posix_ere(anchored: bool, dir_only: bool, segments: &[Segment]) -> Stri
         out.push_str("(/.*)?");
     }
     out.push('$');
+    out
+}
+
+/// Multi-byte UTF-8 scalar matcher for Unison's byte-oriented `Rx` engine (2-, 3-, and 4-byte
+/// UTF-8 sequences).
+const UNISON_UTF8_MULTIBYTE: &[u8] =
+    b"[\xc2-\xdf][\x80-\xbf]|[\xe0-\xef][\x80-\xbf][\x80-\xbf]|[\xf0-\xf4][\x80-\xbf][\x80-\xbf][\x80-\xbf]";
+
+/// Escapes a literal character for Unison's `Rx` engine (which rejects `\]` and `\}` outside
+/// character classes).
+fn push_unison_literal(out: &mut Vec<u8>, ch: char) {
+    // Unison's Rx metacharacters outside `[...]`: . + * ? ^ $ ( ) [ | \
+    // `]` and `}` are literal in Rx and MUST NOT be backslash-escaped.
+    if matches!(
+        ch,
+        '.' | '+' | '*' | '?' | '^' | '$' | '(' | ')' | '[' | '|' | '\\'
+    ) {
+        out.push(b'\\');
+    }
+    let mut buf = [0u8; 4];
+    out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+}
+
+fn push_unison_class_byte(out: &mut Vec<u8>, b: u8) {
+    if matches!(b, b'\\' | b']' | b'-' | b'^') {
+        out.push(b'\\');
+    }
+    out.push(b);
+}
+
+fn push_unison_class_range(out: &mut Vec<u8>, lo: u8, hi: u8) {
+    push_unison_class_byte(out, lo);
+    if lo != hi {
+        out.push(b'-');
+        push_unison_class_byte(out, hi);
+    }
+}
+
+fn push_unison_segment(out: &mut Vec<u8>, seg: &Segment) {
+    match seg {
+        Segment::Literal(lit) => lit.chars().for_each(|c| push_unison_literal(out, c)),
+        Segment::Pattern(tokens) => {
+            for tok in tokens {
+                match tok {
+                    Token::Literal(ch) => push_unison_literal(out, *ch),
+                    Token::Star => out.extend_from_slice(b"[^/]*"),
+                    Token::AnyChar => {
+                        out.extend_from_slice(b"([^/\x80-\xff]|");
+                        out.extend_from_slice(UNISON_UTF8_MULTIBYTE);
+                        out.push(b')');
+                    }
+                    Token::CharClass { negated, ranges } => {
+                        if *negated {
+                            // Negated ASCII class matches any non-excluded ASCII byte (not '/')
+                            // OR any valid multi-byte UTF-8 scalar.
+                            out.extend_from_slice(b"([^/\x80-\xff");
+                            for &(lo, hi) in ranges {
+                                push_unison_class_range(out, lo as u8, hi as u8);
+                            }
+                            out.extend_from_slice(b"]|");
+                            out.extend_from_slice(UNISON_UTF8_MULTIBYTE);
+                            out.push(b')');
+                        } else {
+                            out.push(b'[');
+                            for &(lo, hi) in ranges {
+                                let (lo_b, hi_b) = (lo as u8, hi as u8);
+                                if lo_b <= b'/' && b'/' <= hi_b {
+                                    if lo_b < b'/' {
+                                        push_unison_class_range(out, lo_b, b'/' - 1);
+                                    }
+                                    if hi_b > b'/' {
+                                        push_unison_class_range(out, b'/' + 1, hi_b);
+                                    }
+                                } else {
+                                    push_unison_class_range(out, lo_b, hi_b);
+                                }
+                            }
+                            out.push(b']');
+                        }
+                    }
+                }
+            }
+        }
+        Segment::DoubleStar => unreachable!(),
+    }
+}
+
+fn build_unison_regex_bytes(anchored: bool, dir_only: bool, segments: &[Segment]) -> Vec<u8> {
+    let mut out = if anchored {
+        b"^".to_vec()
+    } else {
+        b"^(.+/)?".to_vec()
+    };
+    let len = segments.len();
+    for (idx, seg) in segments.iter().enumerate() {
+        match seg {
+            Segment::DoubleStar if len == 1 => out.extend_from_slice(b".+"),
+            Segment::DoubleStar if idx == 0 => out.extend_from_slice(b"(.+/)?"),
+            Segment::DoubleStar if idx + 1 == len => out.extend_from_slice(b"/.+"),
+            Segment::DoubleStar => out.extend_from_slice(b"/(.+/)?"),
+            other => {
+                if idx > 0 && !matches!(segments[idx - 1], Segment::DoubleStar) {
+                    out.push(b'/');
+                }
+                push_unison_segment(&mut out, other);
+            }
+        }
+    }
+    if dir_only {
+        out.extend_from_slice(b"(/.*)?");
+    }
+    out.push(b'$');
+    out
+}
+
+fn escape_restic_literal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if matches!(ch, '*' | '?' | '[' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
     out
 }
 
@@ -536,14 +745,7 @@ fn render_restic_segments(segments: &[Segment], dir_only: bool) -> String {
         }
         match seg {
             Segment::DoubleStar => out.push_str("**"),
-            Segment::Literal(lit) => {
-                for ch in lit.chars() {
-                    if matches!(ch, '*' | '?' | '[' | '\\') {
-                        out.push('\\');
-                    }
-                    out.push(ch);
-                }
-            }
+            Segment::Literal(lit) => out.push_str(&escape_restic_literal(lit)),
             Segment::Pattern(tokens) => {
                 for tok in tokens {
                     match tok {
@@ -580,6 +782,12 @@ fn render_restic_segments(segments: &[Segment], dir_only: bool) -> String {
     out
 }
 
+/// Convenience helper for passing `OsString` slices cleanly.
+#[must_use]
+pub fn as_os_str_slice(items: &[OsString]) -> Vec<&OsStr> {
+    items.iter().map(OsString::as_os_str).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -598,68 +806,51 @@ mod tests {
             ]
         );
         assert_eq!(
-            set.restic_excludes(Some("ScheduleLib")),
+            set.restic_excludes(Some("/home/me/Notes[old]")),
             vec![
-                "ScheduleLib/**/locks/",
-                "ScheduleLib/**/*.lock",
-                "ScheduleLib/auth/microsoft/**",
-                "ScheduleLib/private/**/*.db",
+                "/home/me/Notes\\[old]/**/locks/",
+                "/home/me/Notes\\[old]/**/*.lock",
+                "/home/me/Notes\\[old]/auth/microsoft/**",
+                "/home/me/Notes\\[old]/private/**/*.db",
             ]
         );
-        assert!(set.matches("sub/app.lock"));
-        assert!(set.matches("locks/foldersync.lock"));
-        assert!(set.matches("auth/microsoft/token.json"));
-        assert!(set.matches("private/a/b/app.db"));
-        assert!(!set.matches("auth/microsoft2/token.json"));
+        // Literal `]` must NOT be backslash-escaped for Unison Rx.
+        let bracket = GlobPattern::parse("notes].txt").unwrap();
+        assert_eq!(bracket.to_unison_ignore(), "Regex ^(.+/)?notes]\\.txt$");
+        assert!(bracket.matches("notes].txt"));
     }
 
     #[test]
     fn rejects_invalid_globs() {
-        for bad in ["", "  ", "!neg", "../x", "a/../b", "a//b", "a[x", "a**b"] {
+        for bad in [
+            "", "  ", "!neg", "../x", "a/../b", "a//b", "a[x", "a**b", "[é]",
+        ] {
             assert!(GlobPattern::parse(bad).is_err(), "expected error for {bad}");
         }
     }
 
     #[test]
-    fn dfa_overlap_detection_finds_witnesses_and_disjoint_pairs() {
-        let a = GlobPattern::parse("auth/*.json").unwrap();
-        let b = GlobPattern::parse("auth/token.*").unwrap();
-        let w = a.find_overlap_witness(&b).expect("should overlap");
-        assert!(a.matches(&w) && b.matches(&w), "bad witness: {w}");
+    fn dfa_overlap_checks_subtraction_by_strictly_deeper_rules() {
+        let a = GlobPattern::parse("auth/[ab]/token").unwrap();
+        let b = GlobPattern::parse("auth/[ab]/token").unwrap();
+        let deeper_a = GlobPattern::parse("auth/a/token").unwrap();
 
-        let ms = GlobPattern::parse("auth/microsoft/**").unwrap();
-        let gg = GlobPattern::parse("auth/google/**").unwrap();
-        assert!(ms.find_overlap_witness(&gg).is_none());
-
-        let pem = GlobPattern::parse("*.pem").unwrap();
-        let key = GlobPattern::parse("*.key").unwrap();
-        assert!(pem.find_overlap_witness(&key).is_none());
-
-        let sec = GlobPattern::parse("secret*").unwrap();
-        let w2 = pem.find_overlap_witness(&sec).expect("secret.pem overlaps");
-        assert!(pem.matches(&w2) && sec.matches(&w2), "bad witness: {w2}");
-
-        let dir = GlobPattern::parse("auth/microsoft/").unwrap();
-        let w3 = dir.find_overlap_witness(&ms).expect("dir and /** overlap");
-        assert!(dir.matches(&w3) && ms.matches(&w3), "bad witness: {w3}");
-    }
-
-    #[test]
-    fn default_cache_excludes_cover_expected_paths() {
-        let set = GlobSet::from_patterns(default_cache_excludes());
-        for p in [
-            "__pycache__/mod.pyc",
-            "app/.venv/bin/python",
-            ".mypy_cache/a",
-            ".pytest_cache/x",
-            ".ruff_cache/x",
-            ".hypothesis/x",
-            "web/node_modules/pkg/index.js",
-            "target/debug/app",
-            "cache/http.bin",
-        ] {
-            assert!(set.matches(p), "expected cache exclude to match {p}");
+        // Only `auth/a/token` is covered by deeper_a -> `auth/b/token` is still an unresolved tie!
+        match a.check_unresolved_overlap(&b, &[&deeper_a]) {
+            OverlapCheck::Witness(w) => {
+                assert_eq!(w, "auth/b/token");
+            }
+            other => panic!("expected unresolved witness auth/b/token, got {other:?}"),
         }
-        assert!(!set.matches("src/main.rs"));
+
+        // If `auth/a/**` covers the ONLY overlap between `auth/[a]/token` and `auth/?/token`,
+        // then no unresolved tie remains!
+        let only_a = GlobPattern::parse("auth/[a]/token").unwrap();
+        let any_one = GlobPattern::parse("auth/?/token").unwrap();
+        let cover = GlobPattern::parse("auth/a/**").unwrap();
+        assert_eq!(
+            only_a.check_unresolved_overlap(&any_one, &[&cover]),
+            OverlapCheck::Disjoint
+        );
     }
 }

@@ -29,8 +29,8 @@ pub struct Cli {
     #[arg(long)]
     pub lockdown_status: Option<PathBuf>,
 
-    /// Polling interval in seconds
-    #[arg(long, default_value_t = 60)]
+    /// Polling interval in seconds (5..=86400)
+    #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(5..=86_400))]
     pub poll_seconds: u64,
 
     /// Poll all sources once, print the badge/tooltip summary as JSON, and exit
@@ -40,6 +40,10 @@ pub struct Cli {
     /// Mark a lockdown pending row as Done and exit
     #[arg(long, value_name = "ITEM_ID")]
     pub confirm_lockdown: Option<String>,
+
+    /// Host selector when confirming a lockdown row with `--confirm-lockdown`
+    #[arg(long, value_name = "HOST", requires = "confirm_lockdown")]
+    pub host: Option<String>,
 }
 
 #[must_use]
@@ -53,7 +57,12 @@ pub fn run() -> ExitCode {
     );
 
     if let Some(item_id) = cli.confirm_lockdown {
-        match lockdown::confirm_item(&cfg.lockdown_status_path, &item_id, None) {
+        match lockdown::confirm_item(
+            &cfg.lockdown_status_path,
+            &item_id,
+            cli.host.as_deref(),
+            None,
+        ) {
             Ok(updated) => {
                 println!(
                     "Confirmed {item_id} ({} pending remaining)",

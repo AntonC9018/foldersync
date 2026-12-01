@@ -97,18 +97,21 @@ impl RemoteTransport {
         Ok(args)
     }
 
-    #[must_use]
-    pub fn is_online(&self) -> bool {
+    /// Returns `Ok(true)` if the control center is reachable, `Ok(false)` if unreachable, or
+    /// `Err` if launching the configured SSH executable failed (e.g. missing binary).
+    pub fn is_online(&self) -> Result<bool, SyncError> {
         match self {
-            Self::Local { home } => home.is_dir(),
-            Self::Ssh { .. } => self
-                .base_ssh_command(5)
-                .arg("true")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success()),
+            Self::Local { home } => Ok(home.is_dir()),
+            Self::Ssh { .. } => {
+                let status = self
+                    .base_ssh_command(5)
+                    .arg("true")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()?;
+                Ok(status.success())
+            }
         }
     }
 
@@ -169,7 +172,7 @@ impl RemoteTransport {
                             if raw == "~" {
                                 home.clone()
                             } else {
-                                PathBuf::from(raw)
+                                home.join(raw)
                             }
                         },
                         |r| home.join(r),
@@ -236,16 +239,22 @@ impl RemoteTransport {
             unreachable!();
         };
         let mut cmd = Command::new(ssh_command);
+        let has_connect_timeout = ssh_options.iter().any(|opt| {
+            opt.split(['=', ' '])
+                .next()
+                .is_some_and(|k| k.eq_ignore_ascii_case("ConnectTimeout"))
+        });
         cmd.args([
             "-o",
             "BatchMode=yes",
-            "-o",
-            &format!("ConnectTimeout={connect_timeout_secs}"),
             "-o",
             "ServerAliveInterval=5",
             "-o",
             "ServerAliveCountMax=3",
         ]);
+        if !has_connect_timeout {
+            cmd.args(["-o", &format!("ConnectTimeout={connect_timeout_secs}")]);
+        }
         if let Some(key) = ssh_key {
             cmd.arg("-i").arg(key).args(["-o", "IdentitiesOnly=yes"]);
         }
@@ -257,26 +266,37 @@ impl RemoteTransport {
     }
 }
 
-/// Lists all regular files and symlinks inside `root` as sorted folder-relative paths.
+/// Lists all regular files and symlinks inside `root` as sorted folder-relative paths,
+/// propagating directory traversal errors so an unreadable subtree is never silently omitted.
 pub fn list_local_files(root: &Path) -> Result<Vec<String>, SyncError> {
     if !root.is_dir() {
         return Ok(Vec::new());
     }
-    let mut files: Vec<String> = WalkDir::new(root)
+    let mut files = Vec::new();
+    for entry_res in WalkDir::new(root)
         .min_depth(1)
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| e.file_name() != ".git")
-        .filter_map(Result::ok)
-        .filter(|e| !e.file_type().is_dir() || e.file_type().is_symlink())
-        .filter_map(|e| {
-            e.path()
-                .strip_prefix(root)
-                .ok()
-                .and_then(|p| p.to_str())
-                .map(ToOwned::to_owned)
-        })
-        .collect();
+    {
+        let entry = entry_res.map_err(|err| {
+            let p = err
+                .path()
+                .map_or_else(|| root.display().to_string(), |p| p.display().to_string());
+            SyncError::Io(std::io::Error::new(
+                err.io_error()
+                    .map_or(std::io::ErrorKind::Other, std::io::Error::kind),
+                format!("cannot read {p}: {err}"),
+            ))
+        })?;
+        let ft = entry.file_type();
+        if (ft.is_file() || ft.is_symlink())
+            && let Ok(rel) = entry.path().strip_prefix(root)
+            && let Some(s) = rel.to_str()
+        {
+            files.push(s.to_owned());
+        }
+    }
     files.sort();
     Ok(files)
 }

@@ -67,9 +67,11 @@ pub fn summarize_tray(snapshot: &TraySnapshot, initialized: bool) -> TraySummary
             if folder.needs_attention() {
                 waiting_count += folder_attention_weight(folder);
                 if folder.error.is_some()
+                    || folder.manifest_error.is_some()
                     || folder.outcome == SyncOutcome::Error
                     || folder.consecutive_lock_skips >= 6
                     || folder.missing_secrets.values().any(|v| !v.is_empty())
+                    || !folder.secret_check_errors.is_empty()
                 {
                     has_problem = true;
                 }
@@ -86,6 +88,20 @@ pub fn summarize_tray(snapshot: &TraySnapshot, initialized: bool) -> TraySummary
             waiting_count += missing_delivered;
             lines.push(format!(
                 "Missing delivered credentials: {missing_delivered}"
+            ));
+        }
+        for (host, err) in &fs.delivered_check_errors {
+            has_problem = true;
+            lines.push(clip(
+                &format!("Credential check error on {host}: {err}"),
+                MAX_LINE_WIDTH,
+            ));
+        }
+        for err in &fs.snapshot_errors {
+            has_problem = true;
+            lines.push(clip(
+                &format!("Accepted snapshot error: {err}"),
+                MAX_LINE_WIDTH,
             ));
         }
     }
@@ -187,6 +203,9 @@ fn folder_attention_weight(folder: &FolderStatus) -> usize {
     let extra = usize::from(folder.mass_delete.is_some())
         + usize::from(!folder.unpushed_work.is_empty())
         + usize::from(folder.consecutive_lock_skips >= 6)
+        + usize::from(folder.manifest_changed)
+        + usize::from(folder.manifest_error.is_some())
+        + usize::from(!folder.secret_check_errors.is_empty())
         + usize::from(folder.error.is_some());
     (held + conflicts + missing + extra).max(1)
 }
@@ -213,6 +232,11 @@ pub fn folder_status_lines(folder: &FolderStatus) -> Vec<String> {
             plural(folder.conflicts.len(), "conflict", None)
         ));
     }
+    if let Some(merr) = &folder.manifest_error {
+        lines.push(format!("Manifest error: {merr}"));
+    } else if folder.manifest_changed {
+        lines.push("On-disk .sync.toml changed (not yet accepted)".to_owned());
+    }
     for unpushed in &folder.unpushed_work {
         lines.push(format!(
             "Unpushed work on {}: {}",
@@ -229,6 +253,9 @@ pub fn folder_status_lines(folder: &FolderStatus) -> Vec<String> {
         for sec in list {
             lines.push(format!("Missing secret on {host}: {}", sec.id));
         }
+    }
+    for (host, err) in &folder.secret_check_errors {
+        lines.push(format!("Secret check failed on {host}: {err}"));
     }
     if let Some(err) = &folder.error {
         lines.push(format!("Sync error: {err}"));
@@ -294,9 +321,12 @@ mod tests {
             foldersync: Some(FoldersyncStatusReport {
                 local_host: "laptop".to_owned(),
                 remote_host: "cc".to_owned(),
+                remote_checked: true,
                 remote_reachable: true,
                 folders: vec![],
                 missing_delivered_secrets: BTreeMap::new(),
+                delivered_check_errors: BTreeMap::new(),
+                snapshot_errors: Vec::new(),
             }),
             ..TraySnapshot::default()
         };
@@ -323,6 +353,7 @@ mod tests {
             enrolled: true,
             accepted: true,
             manifest_changed: false,
+            manifest_error: None,
             last_sync_at: Some(10),
             outcome: SyncOutcome::Ok,
             last_transferred: 0,
@@ -339,15 +370,19 @@ mod tests {
             consecutive_lock_skips: 0,
             held_items: vec![],
             missing_secrets: missing_map,
+            secret_check_errors: BTreeMap::new(),
             error: None,
         };
         let amber_snap = TraySnapshot {
             foldersync: Some(FoldersyncStatusReport {
                 local_host: "laptop".to_owned(),
                 remote_host: "cc".to_owned(),
+                remote_checked: true,
                 remote_reachable: true,
                 folders: vec![folder],
                 missing_delivered_secrets: BTreeMap::new(),
+                delivered_check_errors: BTreeMap::new(),
+                snapshot_errors: Vec::new(),
             }),
             ..TraySnapshot::default()
         };

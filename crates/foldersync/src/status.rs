@@ -1,15 +1,15 @@
 //! Per-folder persisted sync state and live per-folder / per-host status reporting
 //! (including missing secrets without invoking any credential plugin).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use review_view::{ensure_private_dir, write_private_file};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{Config, expand_tilde, folder_slug};
-use crate::discovery::discover_folders;
+use crate::config::{Config, expand_tilde, folder_storage_key};
+use crate::discovery::discover_folders_with_known;
 use crate::error::SyncError;
 use crate::manifest::{MANIFEST_FILE, ValidatedManifest};
 use crate::registry::{AcceptedManifest, Registry};
@@ -66,7 +66,7 @@ pub struct HeldItem {
     pub detected_at: u64,
 }
 
-/// Persisted state for one folder (`<state_dir>/folders/<slug>.json`).
+/// Persisted state for one folder (`<state_dir>/folders/<key>.json`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FolderState {
     pub folder_id: String,
@@ -105,16 +105,26 @@ impl FolderState {
 
     #[must_use]
     pub fn file_path(state_dir: &Path, folder_id: &str) -> PathBuf {
-        Self::dir(state_dir).join(format!("{}.json", folder_slug(folder_id)))
+        Self::dir(state_dir).join(format!("{}.json", folder_storage_key(folder_id)))
     }
 
     pub fn load(state_dir: &Path, folder_id: &str) -> Result<Option<Self>, SyncError> {
         let path = Self::file_path(state_dir, folder_id);
-        if !path.exists() {
-            return Ok(None);
+        let text = match fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(SyncError::Io(err)),
+        };
+        let parsed: Self = serde_json::from_str(&text)?;
+        if parsed.folder_id != folder_id {
+            return Err(SyncError::refused(format!(
+                "folder state key mismatch in {}: expected '{}', found '{}'",
+                path.display(),
+                folder_id,
+                parsed.folder_id
+            )));
         }
-        let text = fs::read_to_string(&path)?;
-        Ok(Some(serde_json::from_str(&text)?))
+        Ok(Some(parsed))
     }
 
     pub fn save(&self, state_dir: &Path) -> Result<(), SyncError> {
@@ -156,6 +166,8 @@ pub struct FolderStatus {
     pub enrolled: bool,
     pub accepted: bool,
     pub manifest_changed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_error: Option<String>,
     pub last_sync_at: Option<u64>,
     pub outcome: SyncOutcome,
     pub last_transferred: usize,
@@ -167,6 +179,9 @@ pub struct FolderStatus {
     pub consecutive_lock_skips: u32,
     pub held_items: Vec<HeldItem>,
     pub missing_secrets: BTreeMap<String, Vec<MissingSecret>>,
+    /// Per-host secret check failures (distinct from "all secrets present").
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub secret_check_errors: BTreeMap<String, String>,
     pub error: Option<String>,
 }
 
@@ -179,7 +194,10 @@ impl FolderStatus {
             || self.mass_delete.is_some()
             || !self.unpushed_work.is_empty()
             || self.consecutive_lock_skips >= 6
+            || self.manifest_changed
+            || self.manifest_error.is_some()
             || self.missing_secrets.values().any(|v| !v.is_empty())
+            || !self.secret_check_errors.is_empty()
             || self.error.is_some()
             || self.outcome == SyncOutcome::Error
     }
@@ -190,10 +208,22 @@ impl FolderStatus {
 pub struct FoldersyncStatusReport {
     pub local_host: String,
     pub remote_host: String,
+    #[serde(default = "default_true")]
+    pub remote_checked: bool,
     pub remote_reachable: bool,
     pub folders: Vec<FolderStatus>,
     /// Delivered host secrets missing per host (`host -> [MissingSecret]`).
     pub missing_delivered_secrets: BTreeMap<String, Vec<MissingSecret>>,
+    /// Per-host errors encountered while checking delivered secrets.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub delivered_check_errors: BTreeMap<String, String>,
+    /// Corrupted or unreadable accepted-manifest snapshot diagnostics.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub snapshot_errors: Vec<String>,
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 /// Computes live status across all known folders and configured delivered secrets.
@@ -212,26 +242,45 @@ pub fn read_status(
     } else {
         RemoteTransport::from_config(cfg).ok()
     };
-    let remote_reachable = transport.as_ref().is_some_and(RemoteTransport::is_online);
+    let remote_checked = !local_only && transport.is_some();
+    let remote_reachable = transport
+        .as_ref()
+        .is_some_and(|t| t.is_online().unwrap_or(false));
 
-    // Gather folders from discovery (if roots configured), registry, and accepted manifests.
+    let (accepted_all, damaged) = AcceptedManifest::load_all_lenient(&state_dir)?;
+    let snapshot_errors: Vec<String> = damaged
+        .into_iter()
+        .map(|(p, msg)| format!("{}: {msg}", p.display()))
+        .collect();
+
+    let known_ids_by_path: HashMap<PathBuf, String> = accepted_all
+        .iter()
+        .map(|a| (a.path.clone(), a.folder_id.clone()))
+        .collect();
+
+    // Accepted manifests take precedence for enrolled folder roots so status always inspects
+    // the exact roots sync operates on.
     let mut folder_map: BTreeMap<String, (PathBuf, String)> = BTreeMap::new();
+    let mut accepted_by_id: HashMap<String, AcceptedManifest> = HashMap::new();
+    for acc in accepted_all {
+        folder_map.insert(
+            acc.folder_id.clone(),
+            (acc.path.clone(), acc.rel_home.clone()),
+        );
+        accepted_by_id.insert(acc.folder_id.clone(), acc);
+    }
     if !cfg.roots.is_empty()
-        && let Ok(discovered) = discover_folders(&cfg.expanded_roots())
+        && let Ok(discovered) =
+            discover_folders_with_known(&cfg.expanded_roots(), &known_ids_by_path)
     {
         for f in discovered {
-            folder_map.insert(f.id, (f.path, f.rel_home));
+            folder_map.entry(f.id).or_insert((f.path, f.rel_home));
         }
     }
     if let Ok(reg) = Registry::load(&cache_dir) {
         for f in reg.folders {
             folder_map.entry(f.id).or_insert((f.path, f.rel_home));
         }
-    }
-    for acc in AcceptedManifest::load_all(&state_dir)? {
-        folder_map
-            .entry(acc.folder_id)
-            .or_insert((acc.path, acc.rel_home));
     }
 
     let filter_set: BTreeSet<&str> = filter.iter().map(String::as_str).collect();
@@ -244,57 +293,57 @@ pub fn read_status(
         {
             continue;
         }
-        let persisted = FolderState::load(&state_dir, &id)?.unwrap_or_else(|| FolderState {
-            folder_id: id.clone(),
-            path: path.clone(),
-            rel_home: rel_home.clone(),
-            ..FolderState::default()
-        });
-        let accepted = AcceptedManifest::load(&state_dir, &id)?;
-        let on_disk_manifest = ValidatedManifest::load_file(&path.join(MANIFEST_FILE)).ok();
-        let manifest_changed = match (&accepted, &on_disk_manifest) {
-            (Some(acc), Some(disk)) => acc.manifest_sha256 != disk.sha256,
-            _ => false,
+        let (persisted, state_load_error) = match FolderState::load(&state_dir, &id) {
+            Ok(Some(s)) => (s, None),
+            Ok(None) => (
+                FolderState {
+                    folder_id: id.clone(),
+                    path: path.clone(),
+                    rel_home: rel_home.clone(),
+                    ..FolderState::default()
+                },
+                None,
+            ),
+            Err(err) => (
+                FolderState {
+                    folder_id: id.clone(),
+                    path: path.clone(),
+                    rel_home: rel_home.clone(),
+                    outcome: SyncOutcome::Error,
+                    ..FolderState::default()
+                },
+                Some(format!("damaged state file: {err}")),
+            ),
         };
+        let accepted = accepted_by_id.get(&id);
+        let manifest_path = path.join(MANIFEST_FILE);
+        let (on_disk_manifest, manifest_error, manifest_changed) =
+            match ValidatedManifest::load_file(&manifest_path) {
+                Ok(disk) => {
+                    let changed = accepted.is_some_and(|acc| acc.manifest_sha256 != disk.sha256);
+                    (Some(disk), None, changed)
+                }
+                Err(err) => (None, Some(err.to_string()), accepted.is_some()),
+            };
 
-        // Check missing folder [[secret]] files per host using the accepted manifest (or on-disk
-        // manifest if not yet accepted).
         let validated_for_secrets = accepted
-            .as_ref()
             .and_then(|a| a.to_validated().ok())
             .or(on_disk_manifest);
 
         let mut missing_secrets: BTreeMap<String, Vec<MissingSecret>> = BTreeMap::new();
+        let mut secret_check_errors: BTreeMap<String, String> = BTreeMap::new();
         if let Some(manifest) = &validated_for_secrets
             && !manifest.secrets.is_empty()
         {
-            let local_files = list_local_files(&path).unwrap_or_default();
-            let mut missing_local = Vec::new();
-            for rule in &manifest.secrets {
-                if !local_files.iter().any(|f| rule.matches(f)) {
-                    missing_local.push(MissingSecret {
-                        id: rule.full_id(&id),
-                        host: local_host.clone(),
-                        kind: MissingSecretKind::FolderSecret,
-                        folder: Some(id.clone()),
-                        expected_paths: rule.patterns.iter().map(|p| p.raw().to_owned()).collect(),
-                    });
-                }
-            }
-            if !missing_local.is_empty() {
-                missing_secrets.insert(local_host.clone(), missing_local);
-            }
-
-            if remote_reachable
-                && let Some(tr) = &transport
-                && let Ok(remote_files) = tr.list_remote_files(&rel_home)
-            {
-                let mut missing_remote = Vec::new();
-                for rule in &manifest.secrets {
-                    if !remote_files.iter().any(|f| rule.matches(f)) {
-                        missing_remote.push(MissingSecret {
+            match list_local_files(&path) {
+                Ok(local_files) => {
+                    let missing_local: Vec<MissingSecret> = manifest
+                        .secrets
+                        .iter()
+                        .filter(|rule| !local_files.iter().any(|f| rule.matches(f)))
+                        .map(|rule| MissingSecret {
                             id: rule.full_id(&id),
-                            host: remote_host.clone(),
+                            host: local_host.clone(),
                             kind: MissingSecretKind::FolderSecret,
                             folder: Some(id.clone()),
                             expected_paths: rule
@@ -302,11 +351,43 @@ pub fn read_status(
                                 .iter()
                                 .map(|p| p.raw().to_owned())
                                 .collect(),
-                        });
+                        })
+                        .collect();
+                    if !missing_local.is_empty() {
+                        missing_secrets.insert(local_host.clone(), missing_local);
                     }
                 }
-                if !missing_remote.is_empty() {
-                    missing_secrets.insert(remote_host.clone(), missing_remote);
+                Err(err) => {
+                    secret_check_errors.insert(local_host.clone(), err.detail());
+                }
+            }
+
+            if remote_reachable && let Some(tr) = &transport {
+                match tr.list_remote_files(&rel_home) {
+                    Ok(remote_files) => {
+                        let missing_remote: Vec<MissingSecret> = manifest
+                            .secrets
+                            .iter()
+                            .filter(|rule| !remote_files.iter().any(|f| rule.matches(f)))
+                            .map(|rule| MissingSecret {
+                                id: rule.full_id(&id),
+                                host: remote_host.clone(),
+                                kind: MissingSecretKind::FolderSecret,
+                                folder: Some(id.clone()),
+                                expected_paths: rule
+                                    .patterns
+                                    .iter()
+                                    .map(|p| p.raw().to_owned())
+                                    .collect(),
+                            })
+                            .collect();
+                        if !missing_remote.is_empty() {
+                            missing_secrets.insert(remote_host.clone(), missing_remote);
+                        }
+                    }
+                    Err(err) => {
+                        secret_check_errors.insert(remote_host.clone(), err.detail());
+                    }
                 }
             }
         }
@@ -318,6 +399,7 @@ pub fn read_status(
             enrolled: persisted.enrolled || accepted.is_some(),
             accepted: accepted.is_some(),
             manifest_changed,
+            manifest_error,
             last_sync_at: persisted.last_sync_at,
             outcome: persisted.outcome,
             last_transferred: persisted.last_transferred,
@@ -329,26 +411,34 @@ pub fn read_status(
             consecutive_lock_skips: persisted.consecutive_lock_skips,
             held_items: persisted.held_items,
             missing_secrets,
-            error: persisted.error,
+            secret_check_errors,
+            error: state_load_error.or(persisted.error),
         });
     }
 
     // Check delivered secret files per host (from config / inventory).
     let mut missing_delivered_secrets: BTreeMap<String, Vec<MissingSecret>> = BTreeMap::new();
+    let mut delivered_check_errors: BTreeMap<String, String> = BTreeMap::new();
     let delivered_by_host = cfg.all_delivered_secrets()?;
     for (host, items) in delivered_by_host {
         if host == local_host || host == "laptop" {
             let mut missing = Vec::new();
             for item in items {
                 let target = expand_tilde(&item.path);
-                if !target.exists() {
-                    missing.push(MissingSecret {
-                        id: item.id,
-                        host: host.clone(),
-                        kind: MissingSecretKind::DeliveredFile,
-                        folder: None,
-                        expected_paths: vec![item.path],
-                    });
+                match fs::symlink_metadata(&target) {
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        missing.push(MissingSecret {
+                            id: item.id,
+                            host: host.clone(),
+                            kind: MissingSecretKind::DeliveredFile,
+                            folder: None,
+                            expected_paths: vec![item.path],
+                        });
+                    }
+                    Err(err) => {
+                        delivered_check_errors.insert(host.clone(), err.to_string());
+                    }
                 }
             }
             if !missing.is_empty() {
@@ -359,21 +449,27 @@ pub fn read_status(
             && let Some(tr) = &transport
         {
             let paths: Vec<String> = items.iter().map(|i| i.path.clone()).collect();
-            if let Ok(exists_vec) = tr.check_remote_paths(&paths) {
-                let mut missing = Vec::new();
-                for (item, present) in items.into_iter().zip(exists_vec) {
-                    if !present {
-                        missing.push(MissingSecret {
-                            id: item.id,
-                            host: host.clone(),
-                            kind: MissingSecretKind::DeliveredFile,
-                            folder: None,
-                            expected_paths: vec![item.path],
-                        });
+            match tr.check_remote_paths(&paths) {
+                Ok(exists_vec) => {
+                    let missing: Vec<MissingSecret> = items
+                        .into_iter()
+                        .zip(exists_vec)
+                        .filter_map(|(item, present)| {
+                            (!present).then(|| MissingSecret {
+                                id: item.id,
+                                host: host.clone(),
+                                kind: MissingSecretKind::DeliveredFile,
+                                folder: None,
+                                expected_paths: vec![item.path],
+                            })
+                        })
+                        .collect();
+                    if !missing.is_empty() {
+                        missing_delivered_secrets.insert(host, missing);
                     }
                 }
-                if !missing.is_empty() {
-                    missing_delivered_secrets.insert(host, missing);
+                Err(err) => {
+                    delivered_check_errors.insert(host, err.detail());
                 }
             }
         }
@@ -382,9 +478,12 @@ pub fn read_status(
     Ok(FoldersyncStatusReport {
         local_host,
         remote_host,
+        remote_checked,
         remote_reachable,
         folders,
         missing_delivered_secrets,
+        delivered_check_errors,
+        snapshot_errors,
     })
 }
 
@@ -392,7 +491,9 @@ pub fn read_status(
 #[must_use]
 pub fn format_status_lines(report: &FoldersyncStatusReport) -> Vec<String> {
     let mut lines = Vec::new();
-    let reach = if report.remote_reachable {
+    let reach = if !report.remote_checked {
+        "not checked"
+    } else if report.remote_reachable {
         "online"
     } else {
         "offline"
@@ -401,6 +502,9 @@ pub fn format_status_lines(report: &FoldersyncStatusReport) -> Vec<String> {
         "Hosts: {} (local), {} ({reach})",
         report.local_host, report.remote_host
     ));
+    for err in &report.snapshot_errors {
+        lines.push(format!("  snapshot error: {err}"));
+    }
     if report.folders.is_empty() {
         lines.push("No folders discovered or enrolled.".to_owned());
     }
@@ -410,6 +514,12 @@ pub fn format_status_lines(report: &FoldersyncStatusReport) -> Vec<String> {
             tags.push(format!("{:?}", folder.outcome).to_lowercase());
         } else {
             tags.push("not enrolled".to_owned());
+        }
+        if folder.manifest_changed {
+            tags.push("manifest changed (unaccepted)".to_owned());
+        }
+        if let Some(merr) = &folder.manifest_error {
+            tags.push(format!("manifest error: {merr}"));
         }
         if !folder.conflicts.is_empty() {
             tags.push(format!("{} conflict(s)", folder.conflicts.len()));
@@ -443,6 +553,9 @@ pub fn format_status_lines(report: &FoldersyncStatusReport) -> Vec<String> {
                 lines.push(format!("    missing secret on {host}: {}", sec.id));
             }
         }
+        for (host, err) in &folder.secret_check_errors {
+            lines.push(format!("    secret check failed on {host}: {err}"));
+        }
     }
     for (host, missing) in &report.missing_delivered_secrets {
         for sec in missing {
@@ -452,6 +565,9 @@ pub fn format_status_lines(report: &FoldersyncStatusReport) -> Vec<String> {
                 sec.expected_paths.join(", ")
             ));
         }
+    }
+    for (host, err) in &report.delivered_check_errors {
+        lines.push(format!("  delivered secret check failed on {host}: {err}"));
     }
     lines
 }

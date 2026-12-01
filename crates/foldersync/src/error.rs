@@ -75,7 +75,7 @@ pub enum SyncError {
     HostOffline(String),
 
     /// External subprocess (`unison`, `ssh`) failed.
-    #[error("command failed: {command} exited with {}", code.map_or_else(|| "signal".to_owned(), |c| c.to_string()))]
+    #[error("command failed: {command} exited with {}{}", code.map_or_else(|| "signal".to_owned(), |c| c.to_string()), stderr_tail.as_deref().map_or_else(String::new, |s| format!(": {}", review_view::sanitize_line(s, false))))]
     CommandFailed {
         command: String,
         code: Option<i32>,

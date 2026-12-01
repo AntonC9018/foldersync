@@ -1,18 +1,20 @@
 //! Lockdown `status.json` reader and atomic "Done" confirmation.
 //!
 //! Reads `manual` and `failed` rows that have not been confirmed yet. Confirming a row locks a
-//! sibling `.lock` file with `flock`, marks the row `confirmed: true` (preserving unknown fields
-//! from `credctl`), and rewrites `status.json` atomically with mode `0600`.
+//! sibling `.lock` file with `flock`, validates the row still matches what the user reviewed,
+//! marks it `confirmed: true` (preserving unknown fields and unknown status strings), and rewrites
+//! `status.json` atomically with mode `0600`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use foldersync::config::realpath_lossy;
 use review_view::{ensure_private_dir, write_private_file};
 use rustix::fs::{FlockOperation, flock};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use url::Url;
 
@@ -35,15 +37,37 @@ pub fn default_status_path() -> PathBuf {
         .join("status.json")
 }
 
-/// Status of one lockdown revocation row.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// Status of one lockdown revocation row, preserving any unknown string verbatim on round-trip.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LockdownItemStatus {
     Revoked,
     Manual,
     Failed,
-    #[serde(other)]
-    Other,
+    Other(String),
+}
+
+impl Serialize for LockdownItemStatus {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let s = match self {
+            Self::Revoked => "revoked",
+            Self::Manual => "manual",
+            Self::Failed => "failed",
+            Self::Other(raw) => raw.as_str(),
+        };
+        serializer.serialize_str(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for LockdownItemStatus {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Ok(match raw.as_str() {
+            "revoked" => Self::Revoked,
+            "manual" => Self::Manual,
+            "failed" => Self::Failed,
+            _ => Self::Other(raw),
+        })
+    }
 }
 
 /// One row in lockdown's `status.json`.
@@ -88,16 +112,25 @@ impl LockdownItem {
         matches!(parsed.scheme(), "https" | "http").then_some(raw)
     }
 
-    /// Concise status label for the tray menu.
     #[must_use]
-    pub fn kind_label(&self) -> &'static str {
-        match self.status {
+    pub fn kind_label(&self) -> &str {
+        match &self.status {
             LockdownItemStatus::Manual => "manual",
             LockdownItemStatus::Failed => "failed",
             LockdownItemStatus::Revoked => "revoked",
-            LockdownItemStatus::Other => "pending",
+            LockdownItemStatus::Other(raw) => raw.as_str(),
         }
     }
+}
+
+/// Reviewed row snapshot carried by a tray "Done" click so a stale menu cannot silently confirm
+/// a newer or changed lockdown row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockdownExpectation {
+    pub started_at: Option<u64>,
+    pub status: LockdownItemStatus,
+    pub steps: Option<String>,
+    pub reason: Option<String>,
 }
 
 /// Top-level lockdown `status.json` document.
@@ -120,33 +153,42 @@ impl LockdownStatus {
         self.items.iter().filter(|i| i.is_pending()).collect()
     }
 
-    /// True when every row has been revoked or confirmed.
+    /// True only when EVERY row has been revoked or confirmed (including unknown statuses).
     #[must_use]
     pub fn is_finished(&self) -> bool {
-        self.pending_items().is_empty()
+        self.items
+            .iter()
+            .all(|i| i.confirmed || i.status == LockdownItemStatus::Revoked)
     }
 }
 
-/// Reads lockdown `status.json`. Returns `Ok(None)` if the file does not exist.
+/// Reads lockdown `status.json`. Returns `Ok(None)` ONLY for `ErrorKind::NotFound`, propagating
+/// permission and parse errors so an unreadable file never looks like a clean state.
 pub fn read_status(path: &Path) -> Result<Option<LockdownStatus>, TrayError> {
-    if !path.exists() {
-        return Ok(None);
-    }
-    let text = fs::read_to_string(path)?;
-    let status: LockdownStatus = serde_json::from_str(&text)?;
-    Ok(Some(status))
+    let text = match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(TrayError::Io(err)),
+    };
+    Ok(Some(serde_json::from_str(&text)?))
 }
 
-/// Atomically marks the lockdown row matching `item_id` (and optional `host`) as confirmed (`Done`).
+/// Atomically marks the pending lockdown row matching `item_id` (and optional `host` / reviewed
+/// `expected` state) as confirmed (`Done`).
 pub fn confirm_item(
     path: &Path,
     item_id: &str,
     host: Option<&str>,
+    expected: Option<&LockdownExpectation>,
 ) -> Result<LockdownStatus, TrayError> {
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let resolved = realpath_lossy(path);
+    let dir = resolved
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     ensure_private_dir(dir)?;
 
-    let lock_path = path.with_extension("json.lock");
+    let lock_path = resolved.with_extension("json.lock");
     let lock_file = OpenOptions::new()
         .create(true)
         .read(true)
@@ -156,33 +198,88 @@ pub fn confirm_item(
     flock(&lock_file, FlockOperation::LockExclusive)
         .map_err(|e| TrayError::Io(std::io::Error::from_raw_os_error(e.raw_os_error())))?;
 
-    let text = fs::read_to_string(path)?;
+    let text = fs::read_to_string(&resolved)?;
     let mut doc: LockdownStatus = serde_json::from_str(&text)?;
+
+    if let Some(exp) = expected
+        && doc.started_at != exp.started_at
+    {
+        let _ = flock(&lock_file, FlockOperation::Unlock);
+        return Err(TrayError::refused(
+            "lockdown run changed since the tray menu was opened; please review and retry",
+        ));
+    }
+
+    let matching_indices: Vec<usize> = doc
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| {
+            let effective_host = item.host.as_deref().or(doc.host.as_deref());
+            let host_matches = match host {
+                Some(h) => effective_host == Some(h),
+                None => true,
+            };
+            item.id == item_id && host_matches
+        })
+        .map(|(i, _)| i)
+        .collect();
+
+    if matching_indices.is_empty() {
+        let _ = flock(&lock_file, FlockOperation::Unlock);
+        return Err(TrayError::refused(format!(
+            "lockdown item '{item_id}' not found in {}",
+            resolved.display()
+        )));
+    }
+
+    // Refuse confirming across multiple distinct hosts when no --host filter was supplied.
+    if host.is_none() {
+        let hosts: HashSet<Option<&str>> = matching_indices
+            .iter()
+            .filter(|&&i| doc.items[i].is_pending())
+            .map(|&i| doc.items[i].host.as_deref().or(doc.host.as_deref()))
+            .collect();
+        if hosts.len() > 1 {
+            let _ = flock(&lock_file, FlockOperation::Unlock);
+            return Err(TrayError::refused(format!(
+                "lockdown item '{item_id}' is pending on multiple hosts; pass --host to select one"
+            )));
+        }
+    }
+
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
 
-    let mut matched = false;
-    for item in &mut doc.items {
-        let host_matches = match host {
-            Some(expected) => item.host.as_deref().or(doc.host.as_deref()) == Some(expected),
-            None => true,
-        };
-        if item.id == item_id && host_matches {
-            item.confirmed = true;
-            item.confirmed_at = Some(now);
-            matched = true;
+    let mut confirmed_any = false;
+    for &idx in &matching_indices {
+        let item = &mut doc.items[idx];
+        if !item.is_pending() {
+            continue;
         }
+        if let Some(exp) = expected
+            && (item.status != exp.status || item.steps != exp.steps || item.reason != exp.reason)
+        {
+            let _ = flock(&lock_file, FlockOperation::Unlock);
+            return Err(TrayError::refused(format!(
+                "lockdown item '{item_id}' changed since the tray menu was opened; please review and retry"
+            )));
+        }
+        item.confirmed = true;
+        item.confirmed_at = Some(now);
+        confirmed_any = true;
     }
-    if !matched {
+
+    if !confirmed_any {
+        let _ = flock(&lock_file, FlockOperation::Unlock);
         return Err(TrayError::refused(format!(
-            "lockdown item '{item_id}' not found in {}",
-            path.display()
+            "lockdown item '{item_id}' is not pending (already revoked or confirmed)"
         )));
     }
 
     let updated = serde_json::to_string_pretty(&doc)?;
-    write_private_file(path, &updated)?;
+    write_private_file(&resolved, &updated)?;
     let _ = flock(&lock_file, FlockOperation::Unlock);
     Ok(doc)
 }
@@ -192,7 +289,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reads_pending_rows_validates_urls_and_confirms_done() {
+    fn reads_pending_preserves_unknown_status_and_enforces_host_and_expectation() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("status.json");
         fs::write(
@@ -202,11 +299,8 @@ mod tests {
               "started_at": 1700000000,
               "extra_meta": "keep-me",
               "items": [
-                {
-                  "id": "aws/iam",
-                  "plugin": "aws",
-                  "status": "revoked"
-                },
+                { "id": "aws/iam", "plugin": "aws", "status": "revoked" },
+                { "id": "custom/retry", "plugin": "x", "status": "retrying" },
                 {
                   "id": "microsoft/account",
                   "plugin": "microsoft",
@@ -217,9 +311,17 @@ mod tests {
                 {
                   "id": "openrouter/key",
                   "plugin": "openrouter",
+                  "host": "host-a",
                   "status": "failed",
                   "reason": "timeout",
                   "url": "javascript:alert(1)"
+                },
+                {
+                  "id": "openrouter/key",
+                  "plugin": "openrouter",
+                  "host": "host-b",
+                  "status": "failed",
+                  "reason": "timeout"
                 }
               ]
             }"#,
@@ -227,22 +329,56 @@ mod tests {
         .unwrap();
 
         let status = read_status(&path).unwrap().unwrap();
-        let pending = status.pending_items();
-        assert_eq!(pending.len(), 2);
-        assert_eq!(
-            pending[0].safe_url(),
-            Some("https://mysignins.microsoft.com")
-        );
-        assert_eq!(pending[1].safe_url(), None);
+        assert_eq!(status.pending_items().len(), 3);
+        assert!(!status.is_finished());
 
-        let after_one = confirm_item(&path, "microsoft/account", Some("control-center")).unwrap();
-        assert_eq!(after_one.pending_items().len(), 1);
-        assert_eq!(
-            after_one.extra.get("extra_meta").and_then(Value::as_str),
-            Some("keep-me")
+        // Refuses confirming a revoked item.
+        assert!(confirm_item(&path, "aws/iam", Some("control-center"), None).is_err());
+
+        // Refuses ambiguous multi-host ID without --host.
+        assert!(confirm_item(&path, "openrouter/key", None, None).is_err());
+        // Succeeds when host is specified.
+        let after_a = confirm_item(&path, "openrouter/key", Some("host-a"), None).unwrap();
+        assert_eq!(after_a.pending_items().len(), 2);
+
+        // Preserves unknown status string `"retrying"` verbatim on round-trip.
+        let raw_after = fs::read_to_string(&path).unwrap();
+        assert!(raw_after.contains("\"retrying\""), "{raw_after}");
+
+        // Rejects stale expectation when steps changed.
+        let stale = LockdownExpectation {
+            started_at: Some(1_700_000_000),
+            status: LockdownItemStatus::Manual,
+            steps: Some("Old steps".to_owned()),
+            reason: None,
+        };
+        assert!(
+            confirm_item(
+                &path,
+                "microsoft/account",
+                Some("control-center"),
+                Some(&stale)
+            )
+            .is_err()
         );
 
-        let after_two = confirm_item(&path, "openrouter/key", Some("control-center")).unwrap();
-        assert!(after_two.is_finished());
+        let matching = LockdownExpectation {
+            started_at: Some(1_700_000_000),
+            status: LockdownItemStatus::Manual,
+            steps: Some("Sign out everywhere".to_owned()),
+            reason: None,
+        };
+        let after_ms = confirm_item(
+            &path,
+            "microsoft/account",
+            Some("control-center"),
+            Some(&matching),
+        )
+        .unwrap();
+        assert_eq!(after_ms.pending_items().len(), 1);
+        // Unconfirmed `"retrying"` row still keeps `is_finished() == false` even after all manual/failed rows are done.
+        let after_b = confirm_item(&path, "openrouter/key", Some("host-b"), None).unwrap();
+        assert!(after_b.pending_items().is_empty());
+        assert!(!after_b.is_finished());
     }
 }

@@ -23,7 +23,7 @@ use ksni::menu::{MenuItem, StandardItem, SubMenu};
 
 use crate::error::TrayError;
 use crate::launch::{open_http_url, spawn_editor, spawn_reaped, spawn_terminal};
-use crate::lockdown::{self, LockdownItem};
+use crate::lockdown::{self, LockdownExpectation, LockdownItem};
 use crate::notify::{NotificationTracker, NotifyMessage, format_notification_body, start_notifier};
 use crate::sources::{SharedTrayConfig, TraySnapshot, poll_all};
 use crate::summary::{folder_status_lines, lockdown_item_detail_lines, summarize_tray};
@@ -31,6 +31,13 @@ use crate::summary::{folder_status_lines, lockdown_item_detail_lines, summarize_
 const ACTION_TIMEOUT: Duration = Duration::from_secs(120);
 const PUSH_TIMEOUT: Duration = Duration::from_secs(300);
 const TRAY_TITLE: &str = "Foldersync";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BusyKind {
+    None,
+    Push,
+    Sync,
+}
 
 #[derive(Clone)]
 enum TrayEvent {
@@ -71,10 +78,12 @@ enum TrayEvent {
     LockdownDone {
         id: String,
         host: Option<String>,
+        expected: LockdownExpectation,
     },
     OpenUrl(String),
     InTerminal(Vec<String>),
     ActionFinished {
+        busy: BusyKind,
         error: Option<String>,
         refresh: bool,
     },
@@ -161,6 +170,7 @@ impl SharedTray {
         &self,
         item: &LockdownItem,
         default_host: Option<&str>,
+        started_at: Option<u64>,
     ) -> Vec<MenuItem<Self>> {
         let mut items: Vec<MenuItem<Self>> = lockdown_item_detail_lines(item, default_host)
             .into_iter()
@@ -185,6 +195,12 @@ impl SharedTray {
                     .host
                     .clone()
                     .or_else(|| default_host.map(ToOwned::to_owned)),
+                expected: LockdownExpectation {
+                    started_at,
+                    status: item.status.clone(),
+                    steps: item.steps.clone(),
+                    reason: item.reason.clone(),
+                },
             },
         ));
         items
@@ -389,7 +405,11 @@ impl ksni::Tray for SharedTray {
                     );
                     items.push(sub_menu(
                         &title,
-                        self.build_lockdown_submenu(row, lockdown.host.as_deref()),
+                        self.build_lockdown_submenu(
+                            row,
+                            lockdown.host.as_deref(),
+                            lockdown.started_at,
+                        ),
                     ));
                 }
                 items.push(MenuItem::Separator);
@@ -577,6 +597,8 @@ pub fn run(cfg: &SharedTrayConfig) -> Result<(), TrayError> {
 
     let mut polling = false;
     let mut poll_queued = false;
+    let mut busy_push = false;
+    let mut busy_sync = false;
     let trigger_poll = |polling: &mut bool, poll_queued: &mut bool| {
         if *polling {
             *poll_queued = true;
@@ -590,8 +612,14 @@ pub fn run(cfg: &SharedTrayConfig) -> Result<(), TrayError> {
         });
     };
 
+    let next_deadline = |interval: Duration| {
+        Instant::now()
+            .checked_add(interval)
+            .unwrap_or_else(Instant::now)
+    };
+
     trigger_poll(&mut polling, &mut poll_queued);
-    let mut next_poll = Instant::now() + cfg.poll_interval;
+    let mut next_poll = next_deadline(cfg.poll_interval);
 
     loop {
         if stop_flag.load(Ordering::Relaxed) || handle.is_closed() {
@@ -605,7 +633,7 @@ pub fn run(cfg: &SharedTrayConfig) -> Result<(), TrayError> {
             Ok(TrayEvent::Quit) | Err(RecvTimeoutError::Disconnected) => break,
             Ok(TrayEvent::Poll) => {
                 trigger_poll(&mut polling, &mut poll_queued);
-                next_poll = Instant::now() + cfg.poll_interval;
+                next_poll = next_deadline(cfg.poll_interval);
             }
             Ok(TrayEvent::PollDone(snap)) => {
                 polling = false;
@@ -619,7 +647,7 @@ pub fn run(cfg: &SharedTrayConfig) -> Result<(), TrayError> {
                 });
                 if poll_queued {
                     trigger_poll(&mut polling, &mut poll_queued);
-                    next_poll = Instant::now() + cfg.poll_interval;
+                    next_poll = next_deadline(cfg.poll_interval);
                 }
             }
             Ok(TrayEvent::FgReviewDiff { name, path }) => {
@@ -634,6 +662,7 @@ pub fn run(cfg: &SharedTrayConfig) -> Result<(), TrayError> {
             Ok(TrayEvent::FgApproveApply { name, path, remote }) => {
                 spawn_cli(
                     &tx,
+                    BusyKind::None,
                     cfg.fetch_guard_command(),
                     vec!["apply".into(), path, remote],
                     ACTION_TIMEOUT,
@@ -643,6 +672,7 @@ pub fn run(cfg: &SharedTrayConfig) -> Result<(), TrayError> {
             Ok(TrayEvent::FgApproveTrust { name, path, remote }) => {
                 spawn_cli(
                     &tx,
+                    BusyKind::None,
                     cfg.fetch_guard_command(),
                     vec!["trust".into(), path, remote],
                     ACTION_TIMEOUT,
@@ -650,6 +680,10 @@ pub fn run(cfg: &SharedTrayConfig) -> Result<(), TrayError> {
                 );
             }
             Ok(TrayEvent::FgPush(paths)) => {
+                if busy_push {
+                    continue;
+                }
+                busy_push = true;
                 handle.update(|t| t.busy_push = true);
                 let mut args = vec!["push".to_owned()];
                 match paths {
@@ -658,6 +692,7 @@ pub fn run(cfg: &SharedTrayConfig) -> Result<(), TrayError> {
                 }
                 spawn_cli(
                     &tx,
+                    BusyKind::Push,
                     cfg.fetch_guard_command(),
                     args,
                     PUSH_TIMEOUT,
@@ -673,17 +708,37 @@ pub fn run(cfg: &SharedTrayConfig) -> Result<(), TrayError> {
                 schedule_poll(&tx, Duration::from_secs(5));
             }
             Ok(TrayEvent::FgFetch) => {
-                let started = spawn_reaped(
-                    "systemctl",
-                    &["--user".into(), "start".into(), cfg.fetch_unit.clone()],
+                let (tx_c, unit, fg_cmd) = (
+                    tx.clone(),
+                    cfg.fetch_unit.clone(),
+                    cfg.fetch_guard_command(),
                 );
-                if !started
-                    && let Some(argv) = cfg.fetch_guard_argv(&["fetch"])
-                    && let Some((prog, args)) = argv.split_first()
-                {
-                    let _ = spawn_reaped(prog, args);
-                }
-                schedule_poll(&tx, Duration::from_secs(8));
+                thread::spawn(move || {
+                    let mut sys = Command::new("systemctl");
+                    sys.args(["--user", "start", &unit]);
+                    let unit_ok = run_command_captured(&mut sys, Some(Duration::from_secs(15)))
+                        .is_ok_and(|o| o.success());
+                    let error = if unit_ok {
+                        None
+                    } else if let Some(mut cmd) = fg_cmd {
+                        cmd.arg("fetch");
+                        match run_command_captured(&mut cmd, Some(ACTION_TIMEOUT)) {
+                            Ok(o) if o.success() => None,
+                            Ok(o) if o.timed_out => Some("Fetch failed: timed out".to_owned()),
+                            Ok(o) => {
+                                Some(o.stderr_tail().unwrap_or_else(|| "Fetch failed".to_owned()))
+                            }
+                            Err(e) => Some(format!("Fetch failed: {e}")),
+                        }
+                    } else {
+                        Some(format!("Failed to start {unit}"))
+                    };
+                    let _ = tx_c.send(TrayEvent::ActionFinished {
+                        busy: BusyKind::None,
+                        error,
+                        refresh: true,
+                    });
+                });
             }
             Ok(TrayEvent::FsReviewHeld { folder, item }) => {
                 spawn_diff(
@@ -702,6 +757,7 @@ pub fn run(cfg: &SharedTrayConfig) -> Result<(), TrayError> {
             Ok(TrayEvent::FsApproveHeld { folder, item }) => {
                 spawn_cli(
                     &tx,
+                    BusyKind::None,
                     cfg.foldersync_command(),
                     vec!["approve".into(), folder.clone(), item],
                     ACTION_TIMEOUT,
@@ -723,22 +779,29 @@ pub fn run(cfg: &SharedTrayConfig) -> Result<(), TrayError> {
                 );
             }
             Ok(TrayEvent::FsSyncNow) => {
+                if busy_sync {
+                    continue;
+                }
+                busy_sync = true;
                 handle.update(|t| t.busy_sync = true);
                 spawn_cli(
                     &tx,
+                    BusyKind::Sync,
                     cfg.foldersync_command(),
                     vec!["sync".into(), "--if-online".into()],
                     ACTION_TIMEOUT,
                     "foldersync sync failed".to_owned(),
                 );
             }
-            Ok(TrayEvent::LockdownDone { id, host }) => {
+            Ok(TrayEvent::LockdownDone { id, host, expected }) => {
                 let (tx_c, path) = (tx.clone(), cfg.lockdown_status_path.clone());
                 thread::spawn(move || {
-                    let error = lockdown::confirm_item(&path, &id, host.as_deref())
-                        .err()
-                        .map(|e| format!("Failed to confirm {id}: {e}"));
+                    let error =
+                        lockdown::confirm_item(&path, &id, host.as_deref(), Some(&expected))
+                            .err()
+                            .map(|e| format!("Failed to confirm {id}: {e}"));
                     let _ = tx_c.send(TrayEvent::ActionFinished {
+                        busy: BusyKind::None,
                         error,
                         refresh: true,
                     });
@@ -754,12 +817,32 @@ pub fn run(cfg: &SharedTrayConfig) -> Result<(), TrayError> {
                     });
                 }
             }
-            Ok(TrayEvent::InTerminal(command)) => spawn_terminal(&cfg.terminal, &command),
-            Ok(TrayEvent::ActionFinished { error, refresh }) => {
-                handle.update(|t| {
-                    t.busy_push = false;
-                    t.busy_sync = false;
+            Ok(TrayEvent::InTerminal(command)) => {
+                let tx_c = tx.clone();
+                spawn_terminal(&cfg.terminal, &command, move |err| {
+                    let _ = tx_c.send(TrayEvent::ActionFinished {
+                        busy: BusyKind::None,
+                        error: Some(err),
+                        refresh: false,
+                    });
                 });
+            }
+            Ok(TrayEvent::ActionFinished {
+                busy,
+                error,
+                refresh,
+            }) => {
+                match busy {
+                    BusyKind::None => {}
+                    BusyKind::Push => {
+                        busy_push = false;
+                        handle.update(|t| t.busy_push = false);
+                    }
+                    BusyKind::Sync => {
+                        busy_sync = false;
+                        handle.update(|t| t.busy_sync = false);
+                    }
+                }
                 if let Some(body) = error {
                     let _ = notifier.send(NotifyMessage {
                         title: TRAY_TITLE.to_owned(),
@@ -774,7 +857,7 @@ pub fn run(cfg: &SharedTrayConfig) -> Result<(), TrayError> {
             }
             Err(RecvTimeoutError::Timeout) if Instant::now() >= next_poll => {
                 trigger_poll(&mut polling, &mut poll_queued);
-                next_poll = Instant::now() + cfg.poll_interval;
+                next_poll = next_deadline(cfg.poll_interval);
             }
             Err(RecvTimeoutError::Timeout) => {}
         }
@@ -814,6 +897,7 @@ fn spawn_diff(
             None => Some(format!("{label}: CLI not configured")),
         };
         let _ = tx_c.send(TrayEvent::ActionFinished {
+            busy: BusyKind::None,
             error,
             refresh: false,
         });
@@ -822,6 +906,7 @@ fn spawn_diff(
 
 fn spawn_cli(
     tx: &Sender<TrayEvent>,
+    busy: BusyKind,
     cmd_opt: Option<Command>,
     args: Vec<String>,
     timeout: Duration,
@@ -842,6 +927,7 @@ fn spawn_cli(
             None => Some(format!("{fallback}: CLI not configured")),
         };
         let _ = tx_c.send(TrayEvent::ActionFinished {
+            busy,
             error,
             refresh: true,
         });

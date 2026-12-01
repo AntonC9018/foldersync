@@ -37,10 +37,15 @@
           cargoLock.lockFile = ./Cargo.lock;
           cargoBuildFlags = [ "-p" "foldersync" ];
           cargoTestFlags = [ "-p" "foldersync" ];
+          nativeBuildInputs = [ pkgs.makeWrapper ];
           nativeCheckInputs = [ pkgs.unison ];
           postInstall = ''
+            wrapProgram "$out/bin/foldersync" \
+              --suffix PATH : "${pkgs.lib.makeBinPath [ pkgs.unison pkgs.openssh ]}"
             install -Dm644 crates/foldersync/systemd/foldersync.service \
               "$out/share/systemd/user/foldersync.service"
+            substituteInPlace "$out/share/systemd/user/foldersync.service" \
+              --replace-fail "ExecStart=foldersync" "ExecStart=$out/bin/foldersync"
             install -Dm644 crates/foldersync/systemd/foldersync.timer \
               "$out/share/systemd/user/foldersync.timer"
           '';

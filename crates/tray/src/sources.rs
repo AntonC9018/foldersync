@@ -1,10 +1,12 @@
 //! Data-source polling for the shared tray (`fetch-guard`, `foldersync`, and lockdown `status.json`).
 
 use std::env;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+use fetch_guard::error::GuardError;
 use fetch_guard::git::run_command_captured;
 use fetch_guard::status::{StatusReport as FetchGuardReport, StatusWire};
 use foldersync::status::FoldersyncStatusReport;
@@ -18,8 +20,10 @@ const POLL_TIMEOUT: Duration = Duration::from_secs(45);
 #[derive(Debug, Clone)]
 pub struct SharedTrayConfig {
     pub fetch_guard_cli: Option<String>,
+    pub fetch_guard_explicit: bool,
     pub fetch_guard_config: Option<PathBuf>,
     pub foldersync_cli: Option<String>,
+    pub foldersync_explicit: bool,
     pub foldersync_config: Option<PathBuf>,
     pub lockdown_status_path: PathBuf,
     pub fetch_unit: String,
@@ -37,19 +41,20 @@ impl SharedTrayConfig {
         lockdown_status_path: Option<&Path>,
         poll_seconds: u64,
     ) -> Self {
-        let fetch_guard_cli = env::var("FETCH_GUARD")
+        let fetch_guard_env = env::var("FETCH_GUARD")
             .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| Some("fetch-guard".to_owned()));
-        let foldersync_cli = env::var("FOLDERSYNC")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| Some("foldersync".to_owned()));
+            .filter(|s| !s.trim().is_empty());
+        let foldersync_env = env::var("FOLDERSYNC").ok().filter(|s| !s.trim().is_empty());
+
+        let fetch_guard_explicit = fetch_guard_env.is_some() || fetch_guard_config.is_some();
+        let foldersync_explicit = foldersync_env.is_some() || foldersync_config.is_some();
 
         Self {
-            fetch_guard_cli,
+            fetch_guard_cli: Some(fetch_guard_env.unwrap_or_else(|| "fetch-guard".to_owned())),
+            fetch_guard_explicit,
             fetch_guard_config: fetch_guard_config.map(foldersync::config::realpath_lossy),
-            foldersync_cli,
+            foldersync_cli: Some(foldersync_env.unwrap_or_else(|| "foldersync".to_owned())),
+            foldersync_explicit,
             foldersync_config: foldersync_config.map(foldersync::config::realpath_lossy),
             lockdown_status_path: lockdown_status_path
                 .map_or_else(lockdown::default_status_path, Path::to_path_buf),
@@ -59,7 +64,7 @@ impl SharedTrayConfig {
                 .unwrap_or_else(|_| "foldersync.service".to_owned()),
             editor: default_editor(),
             terminal: default_terminal(),
-            poll_interval: Duration::from_secs(poll_seconds.max(5)),
+            poll_interval: Duration::from_secs(poll_seconds.clamp(5, 86_400)),
         }
     }
 
@@ -127,7 +132,7 @@ pub fn poll_all(cfg: &SharedTrayConfig) -> TraySnapshot {
                 );
             }
             Err(err) => {
-                if !is_not_found(&err.to_string()) {
+                if cfg.fetch_guard_explicit || !is_io_not_found(&err) {
                     snap.fetch_guard_error = Some(err.to_string());
                 }
             }
@@ -150,7 +155,7 @@ pub fn poll_all(cfg: &SharedTrayConfig) -> TraySnapshot {
                 );
             }
             Err(err) => {
-                if !is_not_found(&err.to_string()) {
+                if cfg.foldersync_explicit || !is_io_not_found(&err) {
                     snap.foldersync_error = Some(err.to_string());
                 }
             }
@@ -165,6 +170,6 @@ pub fn poll_all(cfg: &SharedTrayConfig) -> TraySnapshot {
     snap
 }
 
-fn is_not_found(msg: &str) -> bool {
-    msg.contains("No such file or directory") || msg.contains("entity not found")
+fn is_io_not_found(err: &GuardError) -> bool {
+    matches!(err, GuardError::Io(io_err) if io_err.kind() == ErrorKind::NotFound)
 }

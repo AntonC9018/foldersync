@@ -95,12 +95,24 @@ pub fn spawn_editor(editor_cmd: &str, files: &[String]) -> Result<(), String> {
         return Err("empty editor command".to_owned());
     };
 
+    // `xdg-open` only accepts a single file/URL per invocation.
+    if is_single_arg_opener(program) && files.len() > 1 {
+        for file in files {
+            spawn_editor_one(program, rest, std::slice::from_ref(file))?;
+        }
+        return Ok(());
+    }
+
+    spawn_editor_one(program, rest, files)
+}
+
+fn spawn_editor_one(program: &str, rest: &[String], files: &[String]) -> Result<(), String> {
     #[cfg(feature = "kde")]
     {
         let mut unit_args = systemd_run_base_args();
         unit_args.push("--property=ExitType=cgroup".to_owned());
         unit_args.push("--".to_owned());
-        unit_args.push(program.clone());
+        unit_args.push(program.to_owned());
         unit_args.extend(rest.iter().cloned());
         unit_args.extend(files.iter().cloned());
         let systemd_ok = Command::new("systemd-run")
@@ -124,8 +136,18 @@ pub fn spawn_editor(editor_cmd: &str, files: &[String]) -> Result<(), String> {
     }
 }
 
-/// Launches an interactive terminal running `command`.
-pub fn spawn_terminal(terminal: &str, command: &[String]) {
+fn is_single_arg_opener(program: &str) -> bool {
+    std::path::Path::new(program)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name == "xdg-open")
+}
+
+/// Launches an interactive terminal running `command`, invoking `on_error` if launch fails.
+pub fn spawn_terminal<F>(terminal: &str, command: &[String], on_error: F)
+where
+    F: FnOnce(String) + Send + 'static,
+{
     let terminal_owned = terminal.to_owned();
     let command_owned = command.to_vec();
     thread::spawn(move || {
@@ -148,7 +170,9 @@ pub fn spawn_terminal(terminal: &str, command: &[String]) {
         }
         let mut direct_args = vec!["-e".to_owned()];
         direct_args.extend(command_owned);
-        let _ = spawn_reaped(&terminal_owned, &direct_args);
+        if !spawn_reaped(&terminal_owned, &direct_args) {
+            on_error(format!("failed to start terminal '{terminal_owned}'"));
+        }
     });
 }
 

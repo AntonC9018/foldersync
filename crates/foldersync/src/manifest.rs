@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{SecretOverlapError, SyncError};
-use crate::glob::{GlobPattern, GlobSet, default_cache_excludes};
+use crate::glob::{GlobPattern, GlobSet, OverlapCheck, default_cache_excludes};
 
 pub const MANIFEST_FILE: &str = ".sync.toml";
 
@@ -348,6 +348,12 @@ impl ValidatedManifest {
         self.all_sync_excludes.unison_ignores()
     }
 
+    /// Generates Unison `-ignore` arguments preserving exact UTF-8 semantics for `?` and classes.
+    #[must_use]
+    pub fn unison_ignores_os(&self) -> Vec<std::ffi::OsString> {
+        self.all_sync_excludes.unison_ignores_os()
+    }
+
     /// Generates Restic exclude patterns covering default caches, `exclude`, and `[[secret]]`.
     #[must_use]
     pub fn restic_excludes(&self, folder_prefix: Option<&str>) -> Vec<String> {
@@ -369,21 +375,38 @@ fn check_secret_overlaps(
                     if d1 != p2.fixed_prefix_depth() {
                         continue;
                     }
-                    if let Some(witness) = p1.find_overlap_witness(p2) {
-                        // Ensure neither rule has an even deeper pattern that resolves the tie at
-                        // this witness (still reject if witness ties between r1 and r2).
-                        let m1 = r1.max_matching_depth(&witness).unwrap_or(d1);
-                        let m2 = r2.max_matching_depth(&witness).unwrap_or(d1);
-                        if m1 == m2 {
+                    // Any pattern across ALL rules with strictly deeper fixed-prefix depth resolves
+                    // ties on the paths it matches. Search only for paths where no strictly deeper
+                    // rule wins.
+                    let deeper: Vec<&GlobPattern> = rules
+                        .iter()
+                        .flat_map(|r| r.patterns.iter())
+                        .filter(|p| p.fixed_prefix_depth() > d1)
+                        .collect();
+                    match p1.check_unresolved_overlap(p2, &deeper) {
+                        OverlapCheck::Disjoint => {}
+                        OverlapCheck::Witness(witness) => {
                             return Err(SyncError::SecretOverlap(Box::new(SecretOverlapError {
                                 path: manifest_path.display().to_string(),
                                 first_rule: r1.name.clone(),
                                 first_pattern: p1.raw().to_owned(),
                                 second_rule: r2.name.clone(),
                                 second_pattern: p2.raw().to_owned(),
-                                depth: m1,
+                                depth: d1,
                                 witness,
                             })));
+                        }
+                        OverlapCheck::BudgetExceeded => {
+                            return Err(SyncError::manifest(
+                                manifest_path,
+                                format!(
+                                    "could not prove secret rules '{}' ({}) and '{}' ({}) disjoint within search budget",
+                                    r1.name,
+                                    p1.raw(),
+                                    r2.name,
+                                    p2.raw()
+                                ),
+                            ));
                         }
                     }
                 }
@@ -583,5 +606,75 @@ plugin = "microsoft"
 stop = "systemctl --user stop app"
 "#;
         assert!(ValidatedManifest::parse_str(half_hook, Path::new(".sync.toml")).is_err());
+    }
+
+    #[test]
+    fn parses_published_design_doc_manifest_example() {
+        let doc = include_str!("../../../docs/design.md");
+        let marker = "### Manifest: `.sync.toml` at the folder root";
+        let after = doc.split_once(marker).expect("manifest section").1;
+        let toml_start = after.split_once("```toml\n").expect("toml fence").1;
+        let toml = toml_start.split_once("\n```").expect("closing fence").0;
+        let manifest = ValidatedManifest::parse_str(toml, Path::new("docs/design.md"))
+            .expect("docs/design.md .sync.toml example must parse");
+        assert_eq!(manifest.secrets.len(), 1);
+        assert_eq!(manifest.secrets[0].name, "microsoft");
+    }
+
+    #[test]
+    fn deeper_third_rule_resolves_covered_overlap_and_still_catches_uncovered_tie() {
+        // `x/[a]/*.json` and `x/?/a.json` (both depth 1) intersect exclusively on `x/a/a.json`,
+        // which is strictly superseded by `x/a/a.json` (depth 3).
+        let covered = r#"
+[[secret]]
+name   = "by-suffix"
+paths  = ["x/[a]/*.json"]
+plugin = "report"
+
+[[secret]]
+name   = "by-name"
+paths  = ["x/?/a.json"]
+plugin = "report"
+
+[[secret]]
+name   = "exact-tie-breaker"
+paths  = ["x/a/a.json"]
+plugin = "microsoft"
+"#;
+        let m = ValidatedManifest::parse_str(covered, Path::new(".sync.toml"))
+            .expect("covered tie should be accepted");
+        assert_eq!(
+            m.classify_secret("x/a/a.json").unwrap().unwrap().name,
+            "exact-tie-breaker"
+        );
+
+        // `x/[ab]/*.json` and `x/?/a.json` (both depth 1) intersect on `{x/a/a.json, x/b/a.json}`.
+        // `x/a/a.json` is covered by the deeper rule, leaving `x/b/a.json` as an unresolved tie.
+        let partial = r#"
+[[secret]]
+name   = "by-suffix"
+paths  = ["x/[ab]/*.json"]
+plugin = "report"
+
+[[secret]]
+name   = "by-name"
+paths  = ["x/?/a.json"]
+plugin = "report"
+
+[[secret]]
+name   = "only-a"
+paths  = ["x/a/a.json"]
+plugin = "microsoft"
+"#;
+        let err = ValidatedManifest::parse_str(partial, Path::new(".sync.toml")).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("by-suffix") && msg.contains("by-name"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("'x/b/a.json'"),
+            "expected unresolved witness x/b/a.json: {msg}"
+        );
     }
 }

@@ -68,6 +68,7 @@ exclude = ["locks/", "remote-locks/", "*.lock"]   # caches are always excluded
 sqlite = ["private/**/*.db"]
 
 [[secret]]
+name   = "microsoft"
 paths  = ["auth/microsoft/**"]
 plugin = "microsoft"
 [secret.config]
