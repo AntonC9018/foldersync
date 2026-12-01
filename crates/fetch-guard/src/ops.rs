@@ -2,11 +2,11 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock, mpsc};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -21,7 +21,7 @@ use crate::diff_view::{
 };
 use crate::error::GuardError;
 use crate::git::{
-    LEGACY_REVIEWED_REF, MAX_DRAIN_BYTES_PER_TURN, NO_HOOKS, Repo, SHOW_SUBMODULES, Tracking,
+    LEGACY_REVIEWED_REF, NO_HOOKS, Repo, SHOW_SUBMODULES, Tracking, drain_nonblocking,
     group_by_common_dir, is_linked_worktree, noninteractive_git_env, run_command_captured,
     run_parallel_groups, sanitize_remote_url, set_nonblocking,
 };
@@ -1057,30 +1057,16 @@ impl ChildGuard {
         Self { child: Some(child) }
     }
 
-    /// Polls for child exit while remaining responsive to `stop_flag` and `deadline`.
-    fn wait_interruptible(
-        &mut self,
-        stop_flag: &AtomicBool,
-        deadline: Instant,
-    ) -> Result<WaitOutcome, std::io::Error> {
-        loop {
-            if let Some(child) = self.child.as_mut() {
-                if let Some(status) = child.try_wait()? {
-                    self.child = None;
-                    return Ok(WaitOutcome::Exited(status));
-                }
-            } else {
-                return Ok(WaitOutcome::Interrupted);
-            }
-            if stop_flag.load(Ordering::Relaxed) {
-                return Ok(WaitOutcome::Interrupted);
-            }
-            if Instant::now() >= deadline {
-                return Ok(WaitOutcome::TimedOut);
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            thread::sleep(remaining.min(Duration::from_millis(25)));
+    /// Reaps the child if it has exited.
+    fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
+        let Some(child) = self.child.as_mut() else {
+            return Ok(None);
+        };
+        let status = child.try_wait()?;
+        if status.is_some() {
+            self.child = None;
         }
+        Ok(status)
     }
 
     /// Gracefully terminates the child's process group with `SIGTERM`, waiting up to 20 s for
@@ -1155,8 +1141,10 @@ fn run_reviewer(
     run_reviewer_with_timeout(repo, reviewer, prompt, title, record, open_ui, timeout)
 }
 
-/// How long to wait for the reviewer's stderr to close after it exits.
+/// How long to keep reading the reviewer's pipes after it exits.
 const PIPE_CLOSE_GRACE: Duration = Duration::from_secs(2);
+/// The most reviewer stderr kept for its error message.
+const MAX_REVIEWER_STDERR_BYTES: usize = 64 * 1024;
 
 fn run_reviewer_with_timeout(
     repo: &Repo,
@@ -1197,25 +1185,17 @@ fn run_reviewer_with_timeout(
     let mut stdout = child.stdout.take().expect("stdout piped");
     let mut stderr = child.stderr.take().expect("stderr piped");
     set_nonblocking(&stdout);
+    set_nonblocking(&stderr);
     let mut guard = ChildGuard::new(child);
 
-    // Neither pipe thread is joined: a helper the reviewer leaves running can hold the pipes open
-    // indefinitely, so stderr is awaited for at most `PIPE_CLOSE_GRACE` after the reviewer exits.
+    // Not joined: a helper the reviewer leaves running could hold stdin open without reading it.
     let prompt_bytes = prompt.as_bytes().to_vec();
     thread::spawn(move || {
         let _ = stdin.write_all(&prompt_bytes);
     });
-    let (stderr_tx, stderr_rx) = mpsc::channel();
-    thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stderr.read_to_end(&mut buf);
-        let _ = stderr_tx.send(String::from_utf8_lossy(&buf).into_owned());
-    });
 
     let mut result_event: Option<Value> = None;
     let mut pending_buf = Vec::new();
-    let mut chunk = [0u8; 8192];
-    let mut interrupted = false;
     let mut progress_dirty = false;
     let mut last_persist_attempt = Instant::now();
 
@@ -1272,63 +1252,67 @@ fn run_reviewer_with_timeout(
             }
         };
 
-    let mut timed_out = false;
-    loop {
+    // Both pipes are read until the reviewer exits and they close, or for at most
+    // `PIPE_CLOSE_GRACE` after it exits, since a helper it leaves running may hold them open.
+    let mut stdout_open = true;
+    let mut stderr_open = true;
+    let mut stderr_buf = Vec::new();
+    let mut stderr_truncated = false;
+    let mut exited: Option<(std::process::ExitStatus, Instant)> = None;
+    let outcome = loop {
         if stop_flag.load(Ordering::Relaxed) {
-            interrupted = true;
-            break;
+            break WaitOutcome::Interrupted;
         }
-        if Instant::now() >= deadline {
-            timed_out = true;
-            break;
+        let now = Instant::now();
+        if exited.is_none()
+            && let Some(status) = guard.try_wait()?
+        {
+            exited = Some((status, now + PIPE_CLOSE_GRACE));
         }
+        let wait_until = match exited {
+            Some((status, drain_until)) => {
+                if !(stdout_open || stderr_open) || now >= drain_until {
+                    break WaitOutcome::Exited(status);
+                }
+                drain_until
+            }
+            None if now >= deadline => break WaitOutcome::TimedOut,
+            None => deadline,
+        };
         if progress_dirty && last_persist_attempt.elapsed() >= Duration::from_millis(500) {
             progress_dirty = !persist_reviewer_progress(repo, record);
             last_persist_attempt = Instant::now();
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let wait = remaining.min(Duration::from_millis(100));
+        let wait = wait_until
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(100));
         let slice = Timespec {
             tv_sec: wait.as_secs().try_into().unwrap_or(0),
             tv_nsec: i64::from(wait.subsec_nanos()),
         };
-        let mut fds = [PollFd::new(&stdout, PollFlags::IN)];
+        let mut fds = Vec::with_capacity(2);
+        if stdout_open {
+            fds.push(PollFd::new(&stdout, PollFlags::IN));
+        }
+        if stderr_open {
+            fds.push(PollFd::new(&stderr, PollFlags::IN));
+        }
         let _ = poll(&mut fds, Some(&slice));
 
-        let mut eof = false;
-        let mut drained = 0usize;
-        loop {
-            match stdout.read(&mut chunk) {
-                Ok(0) => {
-                    eof = true;
-                    break;
-                }
-                Ok(n) => {
-                    drained += n;
-                    pending_buf.extend_from_slice(&chunk[..n]);
-                    while let Some(pos) = pending_buf.iter().position(|&b| b == b'\n') {
-                        let line: Vec<u8> = pending_buf.drain(..=pos).collect();
-                        process_line(
-                            &line,
-                            record,
-                            &mut progress_dirty,
-                            &mut last_persist_attempt,
-                        );
-                    }
-                    if drained >= MAX_DRAIN_BYTES_PER_TURN {
-                        break;
-                    }
-                }
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-                Err(_) => {
-                    eof = true;
-                    break;
-                }
+        if stdout_open {
+            let mut unused = false;
+            stdout_open =
+                !drain_nonblocking(&mut stdout, &mut pending_buf, usize::MAX, &mut unused);
+            while let Some(pos) = pending_buf.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = pending_buf.drain(..=pos).collect();
+                process_line(
+                    &line,
+                    record,
+                    &mut progress_dirty,
+                    &mut last_persist_attempt,
+                );
             }
-        }
-        if eof {
-            if !pending_buf.is_empty() {
+            if !stdout_open && !pending_buf.is_empty() {
                 process_line(
                     &pending_buf,
                     record,
@@ -1337,20 +1321,15 @@ fn run_reviewer_with_timeout(
                 );
                 pending_buf.clear();
             }
-            break;
         }
-    }
-
-    let early_stop = if interrupted || stop_flag.load(Ordering::Relaxed) {
-        Some(WaitOutcome::Interrupted)
-    } else if timed_out {
-        Some(WaitOutcome::TimedOut)
-    } else {
-        None
-    };
-    let outcome = match early_stop {
-        Some(stop) => stop,
-        None => guard.wait_interruptible(stop_flag, deadline)?,
+        if stderr_open {
+            stderr_open = !drain_nonblocking(
+                &mut stderr,
+                &mut stderr_buf,
+                MAX_REVIEWER_STDERR_BYTES,
+                &mut stderr_truncated,
+            );
+        }
     };
     let status = match outcome {
         WaitOutcome::Exited(status) => status,
@@ -1368,7 +1347,7 @@ fn run_reviewer_with_timeout(
             return Ok((None, Some(reason)));
         }
     };
-    let errors = stderr_rx.recv_timeout(PIPE_CLOSE_GRACE).unwrap_or_default();
+    let errors = String::from_utf8_lossy(&stderr_buf);
     if stop_flag.load(Ordering::Relaxed) {
         return Err(GuardError::Interrupted);
     }
@@ -1893,11 +1872,11 @@ mod tests {
 
     #[test]
     fn run_reviewer_returns_when_a_leftover_helper_holds_its_pipes() {
-        // The helper inherits stdin and stderr, so they stay open after the reviewer exits.
-        let script = "(exec 1>&-; sleep 10) &\nexit 1\n";
+        // The helper inherits every pipe, so they stay open after the reviewer exits.
+        let script = "sleep 10 &\necho boom >&2\nexit 1\n";
         let ((reply, err), elapsed) = run_script_reviewer(script, Duration::from_secs(60));
         assert!(reply.is_none());
-        assert!(err.is_some());
+        assert_eq!(err.as_deref(), Some("boom"));
         assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
     }
 }

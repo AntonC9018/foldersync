@@ -89,13 +89,13 @@ pub(crate) fn set_nonblocking<Fd: std::os::fd::AsFd>(fd: &Fd) {
 
 /// Maximum bytes drained per call to [`drain_nonblocking`] so a continuously readable pipe
 /// cannot starve the other pipe or delay deadline checks in the outer `poll` loop.
-pub(crate) const MAX_DRAIN_BYTES_PER_TURN: usize = 256 * 1024;
+const MAX_DRAIN_BYTES_PER_TURN: usize = 256 * 1024;
 
 /// Drains available bytes from a non-blocking pipe into `dest` (capping retained bytes at
 /// `max_bytes` while still discarding overflow to prevent pipe deadlocks).
 /// Sets `*truncated = true` if any bytes were discarded.
 /// Returns `true` when EOF or a fatal read error is reached.
-fn drain_nonblocking<R: Read>(
+pub(crate) fn drain_nonblocking<R: Read>(
     pipe: &mut R,
     dest: &mut Vec<u8>,
     max_bytes: usize,
