@@ -16,9 +16,18 @@ the content or credentials that come from it.
 
 - `crates/review-rules`: shared path and file-mode rules for flagging incoming changes.
 - `crates/review-view`: shared text sanitization, terminal paging, and `.diff` review file helpers.
-- `crates/fetch-guard`: `fetch-guard` CLI and tray. Reads repositories from configuration by
-  default (`$XDG_CONFIG_HOME/fetch-guard/config.json` or `--config`). Pass `--features t3` to
-  enable optional T3 project discovery and `t3-review`.
+- `crates/foldersync`: `foldersync` core CLI — `.sync.toml` manifest parsing and validation,
+  unified glob matcher emitting Unison ignores and Restic excludes, discovery and local cache
+  registry, OpenSSH + Unison sync, conflict preservation (`discarded/`), mass-deletion guard,
+  `enroll` / `--re-enroll`, `secrets --json`, `status`, and hourly systemd user units.
+- `crates/tray`: `foldersync-tray` shared StatusNotifierItem indicator combining `fetch-guard`,
+  `foldersync`, and lockdown's `status.json` pending rows with one-click diff/approve/"Done"
+  actions and state-change-only notifications. Pass `--features kde` (flake package
+  `foldersync-tray-kde`) for optional KDE Plasma integration (`konsole`, `kioclient`, systemd
+  transient editor/terminal scopes, rich notification markup).
+- `crates/fetch-guard`: `fetch-guard` CLI and standalone tray. Reads repositories from
+  configuration by default (`$XDG_CONFIG_HOME/fetch-guard/config.json` or `--config`). Pass
+  `--features t3` to enable optional T3 project discovery and `t3-review`.
 
 ## fetch-guard configuration notes
 

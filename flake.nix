@@ -19,6 +19,8 @@
           ./rustfmt.toml
           ./crates/review-rules
           ./crates/review-view
+          ./crates/foldersync
+          ./crates/tray
           ./crates/fetch-guard/Cargo.toml
           ./crates/fetch-guard/src
           ./crates/fetch-guard/review-git.sh
@@ -27,6 +29,46 @@
         ];
       };
 
+      mkFoldersync = pkgs:
+        pkgs.rustPlatform.buildRustPackage {
+          pname = "foldersync";
+          version = workspaceVersion;
+          src = workspaceSrc pkgs;
+          cargoLock.lockFile = ./Cargo.lock;
+          cargoBuildFlags = [ "-p" "foldersync" ];
+          cargoTestFlags = [ "-p" "foldersync" ];
+          nativeCheckInputs = [ pkgs.unison ];
+          postInstall = ''
+            install -Dm644 crates/foldersync/systemd/foldersync.service \
+              "$out/share/systemd/user/foldersync.service"
+            install -Dm644 crates/foldersync/systemd/foldersync.timer \
+              "$out/share/systemd/user/foldersync.timer"
+          '';
+          meta = {
+            description = "Sync stateful folders between a trusted laptop and an untrusted control center";
+            license = pkgs.lib.licenses.mit;
+            mainProgram = "foldersync";
+            platforms = pkgs.lib.platforms.linux;
+          };
+        };
+
+      mkSharedTray = pkgs: { withKde ? false }:
+        pkgs.rustPlatform.buildRustPackage {
+          pname = if withKde then "foldersync-tray-kde" else "foldersync-tray";
+          version = workspaceVersion;
+          src = workspaceSrc pkgs;
+          cargoLock.lockFile = ./Cargo.lock;
+          cargoBuildFlags = [ "-p" "foldersync-tray" ];
+          cargoTestFlags = [ "-p" "foldersync-tray" ];
+          buildFeatures = pkgs.lib.optionals withKde [ "foldersync-tray/kde" ];
+          meta = {
+            description = "Shared StatusNotifierItem tray for fetch-guard, foldersync, and lockdown";
+            license = pkgs.lib.licenses.mit;
+            mainProgram = "foldersync-tray";
+            platforms = pkgs.lib.platforms.linux;
+          };
+        };
+
       mkFetchGuard = pkgs: { withT3 ? false }:
         pkgs.rustPlatform.buildRustPackage {
           pname = if withT3 then "fetch-guard-t3" else "fetch-guard";
@@ -34,7 +76,7 @@
           src = workspaceSrc pkgs;
           cargoLock.lockFile = ./Cargo.lock;
           cargoBuildFlags = [ "-p" "fetch-guard" ];
-          cargoTestFlags = [ "--workspace" ];
+          cargoTestFlags = [ "-p" "review-rules" "-p" "review-view" "-p" "fetch-guard" ];
           buildFeatures = pkgs.lib.optionals withT3 [ "fetch-guard/t3" ];
           nativeCheckInputs = [ pkgs.git ];
           meta = {
@@ -54,22 +96,39 @@
     {
       packages = forEachSystem (pkgs:
         let
+          foldersync = mkFoldersync pkgs;
+          foldersync-tray = mkSharedTray pkgs { withKde = false; };
+          foldersync-tray-kde = mkSharedTray pkgs { withKde = true; };
           fetch-guard = mkFetchGuard pkgs { withT3 = false; };
           fetch-guard-t3 = mkFetchGuard pkgs { withT3 = true; };
           fetch-guard-review-git = mkReviewGit pkgs;
         in
         {
-          inherit fetch-guard fetch-guard-t3 fetch-guard-review-git;
-          default = fetch-guard;
+          inherit
+            foldersync
+            foldersync-tray
+            foldersync-tray-kde
+            fetch-guard
+            fetch-guard-t3
+            fetch-guard-review-git;
+          default = foldersync;
         });
 
       checks = forEachSystem (pkgs:
         let
+          foldersync = mkFoldersync pkgs;
+          foldersync-tray = mkSharedTray pkgs { withKde = false; };
+          foldersync-tray-kde = mkSharedTray pkgs { withKde = true; };
           fetch-guard = mkFetchGuard pkgs { withT3 = false; };
           fetch-guard-t3 = mkFetchGuard pkgs { withT3 = true; };
         in
         {
-          inherit fetch-guard fetch-guard-t3;
+          inherit
+            foldersync
+            foldersync-tray
+            foldersync-tray-kde
+            fetch-guard
+            fetch-guard-t3;
           # writeShellApplication runs shellcheck on the wrapper while building it.
           fetch-guard-review-git = mkReviewGit pkgs;
           workspace-lint = fetch-guard-t3.overrideAttrs (old: {
@@ -91,7 +150,7 @@
 
       devShells = forEachSystem (pkgs: {
         default = pkgs.mkShell {
-          packages = [ pkgs.rustc pkgs.cargo pkgs.rustfmt pkgs.clippy pkgs.git ];
+          packages = [ pkgs.rustc pkgs.cargo pkgs.rustfmt pkgs.clippy pkgs.git pkgs.unison ];
         };
       });
     };
