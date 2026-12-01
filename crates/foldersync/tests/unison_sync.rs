@@ -689,4 +689,57 @@ plugin = "report"
             .status
             .success()
     );
+
+    // Greptile G2: accepting or enrolling a child folder inside an already-enrolled parent must fail.
+    let child_inside = folder.join("nested_child");
+    fs::create_dir_all(&child_inside).unwrap();
+    fs::write(child_inside.join(MANIFEST_FILE), "exclude = []\n").unwrap();
+    assert!(
+        !run_cli(&["accept", child_inside.to_str().unwrap()])
+            .status
+            .success()
+    );
+    assert!(
+        !run_cli(&["enroll", child_inside.to_str().unwrap()])
+            .status
+            .success()
+    );
+    fs::remove_dir_all(&child_inside).unwrap();
+
+    // Greptile G3: accepting a folder whose preferred ID AND fallback `rel_home` are both taken
+    // must fail instead of overwriting another folder's snapshot.
+    let dir_taken_name = laptop_home.join("other/taken_name");
+    let dir_target = laptop_home.join("app");
+    fs::create_dir_all(&dir_taken_name).unwrap();
+    fs::create_dir_all(&dir_target).unwrap();
+    fs::write(dir_taken_name.join(MANIFEST_FILE), "name = \"app\"\n").unwrap();
+    fs::write(dir_target.join(MANIFEST_FILE), "name = \"HardenedApp\"\n").unwrap();
+    assert!(
+        run_cli(&["accept", dir_taken_name.to_str().unwrap()])
+            .status
+            .success()
+    );
+    let collide_res = run_cli(&["accept", dir_target.to_str().unwrap()]);
+    assert!(!collide_res.status.success());
+    assert!(
+        String::from_utf8_lossy(&collide_res.stderr).contains("duplicate folder ID"),
+        "{}",
+        String::from_utf8_lossy(&collide_res.stderr)
+    );
+
+    // Greptile G4: manifests with `[databases]` / `[hooks]` must fail closed on `enroll` until #7.
+    let db_folder = laptop_home.join("apps/DbApp");
+    fs::create_dir_all(&db_folder).unwrap();
+    fs::write(
+        db_folder.join(MANIFEST_FILE),
+        "[databases]\nsqlite = [\"data.db\"]\n[hooks]\nlock = \"app.lock\"\n",
+    )
+    .unwrap();
+    let db_enr = run_cli(&["enroll", db_folder.to_str().unwrap()]);
+    assert!(!db_enr.status.success());
+    assert!(
+        String::from_utf8_lossy(&db_enr.stderr).contains("#7"),
+        "{}",
+        String::from_utf8_lossy(&db_enr.stderr)
+    );
 }

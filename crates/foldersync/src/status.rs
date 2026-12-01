@@ -1,7 +1,7 @@
 //! Per-folder persisted sync state and live per-folder / per-host status reporting
 //! (including missing secrets without invoking any credential plugin).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 
@@ -233,7 +233,11 @@ pub struct RemoteStatusCache {
     #[serde(default)]
     pub folder_missing_secrets: BTreeMap<String, Vec<MissingSecret>>,
     #[serde(default)]
+    pub folder_check_errors: BTreeMap<String, String>,
+    #[serde(default)]
     pub delivered_missing_secrets: BTreeMap<String, Vec<MissingSecret>>,
+    #[serde(default)]
+    pub delivered_check_errors: BTreeMap<String, String>,
 }
 
 impl RemoteStatusCache {
@@ -418,22 +422,8 @@ pub fn read_status(
         {
             match list_local_files(&path) {
                 Ok(local_files) => {
-                    let missing_local: Vec<MissingSecret> = manifest
-                        .secrets
-                        .iter()
-                        .filter(|rule| !local_files.iter().any(|f| rule.matches(f)))
-                        .map(|rule| MissingSecret {
-                            id: rule.full_id(&id),
-                            host: local_host.clone(),
-                            kind: MissingSecretKind::FolderSecret,
-                            folder: Some(id.clone()),
-                            expected_paths: rule
-                                .patterns
-                                .iter()
-                                .map(|p| p.raw().to_owned())
-                                .collect(),
-                        })
-                        .collect();
+                    let missing_local =
+                        missing_secrets_for_files(manifest, &local_files, &id, &local_host);
                     if !missing_local.is_empty() {
                         missing_secrets.insert(local_host.clone(), missing_local);
                     }
@@ -446,22 +436,8 @@ pub fn read_status(
             if live_remote_reachable && let Some(tr) = &transport {
                 match tr.list_remote_files(&rel_home) {
                     Ok(remote_files) => {
-                        let missing_remote: Vec<MissingSecret> = manifest
-                            .secrets
-                            .iter()
-                            .filter(|rule| !remote_files.iter().any(|f| rule.matches(f)))
-                            .map(|rule| MissingSecret {
-                                id: rule.full_id(&id),
-                                host: remote_host.clone(),
-                                kind: MissingSecretKind::FolderSecret,
-                                folder: Some(id.clone()),
-                                expected_paths: rule
-                                    .patterns
-                                    .iter()
-                                    .map(|p| p.raw().to_owned())
-                                    .collect(),
-                            })
-                            .collect();
+                        let missing_remote =
+                            missing_secrets_for_files(manifest, &remote_files, &id, &remote_host);
                         if !missing_remote.is_empty() {
                             missing_secrets.insert(remote_host.clone(), missing_remote);
                         }
@@ -470,12 +446,15 @@ pub fn read_status(
                         secret_check_errors.insert(remote_host.clone(), err.detail());
                     }
                 }
-            } else if local_only
-                && let Some(cache) = &cached_remote
-                && let Some(cached_missing) = cache.folder_missing_secrets.get(&id)
-                && !cached_missing.is_empty()
-            {
-                missing_secrets.insert(remote_host.clone(), cached_missing.clone());
+            } else if local_only && let Some(cache) = &cached_remote {
+                if let Some(cached_missing) = cache.folder_missing_secrets.get(&id)
+                    && !cached_missing.is_empty()
+                {
+                    missing_secrets.insert(remote_host.clone(), cached_missing.clone());
+                }
+                if let Some(cached_err) = cache.folder_check_errors.get(&id) {
+                    secret_check_errors.insert(remote_host.clone(), cached_err.clone());
+                }
             }
         }
 
@@ -557,36 +536,65 @@ pub fn read_status(
                         delivered_check_errors.insert(host, err.detail());
                     }
                 }
-            } else if local_only
-                && let Some(cache) = &cached_remote
-                && let Some(cached_missing) = cache.delivered_missing_secrets.get(&host)
-                && !cached_missing.is_empty()
-            {
-                missing_delivered_secrets.insert(host, cached_missing.clone());
+            } else if local_only && let Some(cache) = &cached_remote {
+                if let Some(cached_missing) = cache.delivered_missing_secrets.get(&host)
+                    && !cached_missing.is_empty()
+                {
+                    missing_delivered_secrets.insert(host.clone(), cached_missing.clone());
+                }
+                if let Some(cached_err) = cache.delivered_check_errors.get(&host) {
+                    delivered_check_errors.insert(host, cached_err.clone());
+                }
             }
         }
     }
 
     if live_remote_checked && filter.is_empty() {
         if live_remote_reachable {
+            let prev = RemoteStatusCache::load(&state_dir).unwrap_or_default();
             let mut folder_missing_secrets = BTreeMap::new();
+            let mut folder_check_errors = BTreeMap::new();
             for folder in &folders {
-                if let Some(list) = folder.missing_secrets.get(&remote_host)
+                if let Some(err) = folder.secret_check_errors.get(&remote_host) {
+                    // Preserve previous missing-secret warnings on transient check error.
+                    if let Some(prev_list) = prev.folder_missing_secrets.get(&folder.id)
+                        && !prev_list.is_empty()
+                    {
+                        folder_missing_secrets.insert(folder.id.clone(), prev_list.clone());
+                    }
+                    folder_check_errors.insert(folder.id.clone(), err.clone());
+                } else if let Some(list) = folder.missing_secrets.get(&remote_host)
                     && !list.is_empty()
                 {
                     folder_missing_secrets.insert(folder.id.clone(), list.clone());
                 }
             }
-            let delivered_missing_secrets = missing_delivered_secrets
-                .iter()
-                .filter(|(h, _)| h.as_str() == remote_host || h.as_str() == "control-center")
-                .map(|(h, v)| (h.clone(), v.clone()))
-                .collect();
+            let mut cached_delivered_missing = BTreeMap::new();
+            let mut cached_delivered_errors = BTreeMap::new();
+            for (h, err) in &delivered_check_errors {
+                if h.as_str() == remote_host || h.as_str() == "control-center" {
+                    if let Some(prev_list) = prev.delivered_missing_secrets.get(h)
+                        && !prev_list.is_empty()
+                    {
+                        cached_delivered_missing.insert(h.clone(), prev_list.clone());
+                    }
+                    cached_delivered_errors.insert(h.clone(), err.clone());
+                }
+            }
+            for (h, list) in &missing_delivered_secrets {
+                if (h.as_str() == remote_host || h.as_str() == "control-center")
+                    && !cached_delivered_errors.contains_key(h)
+                {
+                    cached_delivered_missing.insert(h.clone(), list.clone());
+                }
+            }
             let cache = RemoteStatusCache {
                 checked_at: now_unix(),
                 remote_reachable: true,
                 folder_missing_secrets,
-                delivered_missing_secrets,
+                folder_check_errors,
+                delivered_missing_secrets: cached_delivered_missing,
+                delivered_check_errors: cached_delivered_errors,
             };
             let _ = cache.save_locked(&state_dir);
         } else {
@@ -604,6 +612,34 @@ pub fn read_status(
         delivered_check_errors,
         snapshot_errors,
     })
+}
+
+/// Computes missing secret rules by owning-rule classification (`classify_secret`) so a file
+/// owned by a more specific rule (e.g. `auth/microsoft/**`) never falsely satisfies a broader
+/// rule (e.g. `auth/**`).
+fn missing_secrets_for_files(
+    manifest: &ValidatedManifest,
+    files: &[String],
+    folder_id: &str,
+    host: &str,
+) -> Vec<MissingSecret> {
+    let present_rules: HashSet<&str> = files
+        .iter()
+        .filter_map(|f| manifest.classify_secret(f).ok().flatten())
+        .map(|rule| rule.name.as_str())
+        .collect();
+    manifest
+        .secrets
+        .iter()
+        .filter(|rule| !present_rules.contains(rule.name.as_str()))
+        .map(|rule| MissingSecret {
+            id: rule.full_id(folder_id),
+            host: host.to_owned(),
+            kind: MissingSecretKind::FolderSecret,
+            folder: Some(folder_id.to_owned()),
+            expected_paths: rule.patterns.iter().map(|p| p.raw().to_owned()).collect(),
+        })
+        .collect()
 }
 
 /// Formats a human-readable status summary for terminal output.
@@ -689,4 +725,30 @@ pub fn format_status_lines(report: &FoldersyncStatusReport) -> Vec<String> {
         lines.push(format!("  delivered secret check failed on {host}: {err}"));
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_secrets_uses_owning_rule_not_any_matching_rule() {
+        let toml = r#"
+[[secret]]
+name   = "generic"
+paths  = ["auth/**"]
+plugin = "report"
+
+[[secret]]
+name   = "microsoft"
+paths  = ["auth/microsoft/**"]
+plugin = "microsoft"
+"#;
+        let m = ValidatedManifest::parse_str(toml, Path::new(".sync.toml")).unwrap();
+        // A lone file under `auth/microsoft/` is owned by `microsoft`, so `generic` is still missing.
+        let files = vec!["auth/microsoft/token.json".to_owned()];
+        let missing = missing_secrets_for_files(&m, &files, "app", "laptop");
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].id, "app/generic");
+    }
 }

@@ -23,7 +23,7 @@ use crate::discovery::{
     DiscoveredFolder, discover_folders_with_known, find_nested_manifest, preferred_folder_id,
 };
 use crate::error::SyncError;
-use crate::manifest::{MANIFEST_FILE, ValidatedManifest};
+use crate::manifest::{HooksConfig, MANIFEST_FILE, ValidatedManifest};
 use crate::notify::{Urgency, notify_once_per_state};
 use crate::registry::{AcceptedManifest, LenientManifestLoad, Registry, RegistryEntry, now_unix};
 use crate::ssh::{RemoteTransport, list_local_files};
@@ -77,6 +77,35 @@ fn prepare_acceptance(cfg: &Config, folder_path: &Path) -> Result<AcceptedManife
             outer: canon,
             inner: nested,
         });
+    }
+    // Check ancestors above `canon` so a child folder cannot be accepted/enrolled inside an
+    // existing manifest folder.
+    for ancestor in canon.ancestors().skip(1) {
+        if ancestor.join(MANIFEST_FILE).is_file() {
+            return Err(SyncError::NestedManifest {
+                outer: ancestor.to_path_buf(),
+                inner: manifest_path,
+            });
+        }
+    }
+    // Also reject any candidate that is an ancestor or descendant of an already-accepted folder.
+    let (accepted_all, _) = AcceptedManifest::load_all_lenient(&cfg.resolved_state_dir())?;
+    for acc in &accepted_all {
+        if acc.path == canon {
+            continue;
+        }
+        if canon.starts_with(&acc.path) {
+            return Err(SyncError::NestedManifest {
+                outer: acc.path.clone(),
+                inner: manifest_path,
+            });
+        }
+        if acc.path.starts_with(&canon) {
+            return Err(SyncError::NestedManifest {
+                outer: canon,
+                inner: acc.path.join(MANIFEST_FILE),
+            });
+        }
     }
     let validated = ValidatedManifest::load_file(&manifest_path)?;
     let rel_home = relative_to_home(&canon)?;
@@ -219,6 +248,7 @@ pub fn enroll_folder(
     };
 
     let validated = accepted.to_validated()?;
+    ensure_sync_supported(&validated)?;
     let transport = RemoteTransport::from_config(cfg)?;
     if !transport.is_online()? {
         record_remote_offline(&state_dir);
@@ -508,6 +538,7 @@ fn sync_one_inner(
     update.conflicts.retain(|c| c.discarded_path.exists());
 
     let validated = accepted.to_validated()?;
+    ensure_sync_supported(&validated)?;
     let ignores = validated.unison_ignores_os();
     let now = now_unix();
 
@@ -1372,10 +1403,28 @@ fn resolve_sync_targets(
     Ok((chosen, damaged))
 }
 
+/// Fails closed on manifests requiring locks, app hooks, groups, or `SQLite` checkpointing until
+/// #7 implements them, preventing unsafe copies of live databases.
+fn ensure_sync_supported(manifest: &ValidatedManifest) -> Result<(), SyncError> {
+    if !manifest.raw.databases.sqlite.is_empty()
+        || manifest
+            .raw
+            .hooks
+            .as_ref()
+            .is_some_and(HooksConfig::has_mechanism)
+        || manifest.raw.group.is_some()
+    {
+        return Err(SyncError::refused(
+            "manifests declaring [databases], [hooks], or [group] cannot be enrolled or synced yet (locks/hooks/SQLite support is tracked in #7)",
+        ));
+    }
+    Ok(())
+}
+
 /// Resolves folder ID using the same identity policy as discovery:
 /// 1. Preserve an existing accepted ID for this exact canonical path (unless manifest explicitly renamed it).
 /// 2. Use preferred ID (`name`, `group.name`, or basename) if unused by any other folder.
-/// 3. Fall back to `rel_home` on collision.
+/// 3. Fall back to `rel_home` on collision, refusing if `rel_home` is also already taken.
 fn resolve_folder_id(
     cfg: &Config,
     canon_path: &Path,
@@ -1395,31 +1444,50 @@ fn resolve_folder_id(
         return Ok(existing.folder_id.clone());
     }
 
-    let preferred = preferred_folder_id(canon_path, rel_home, manifest);
-    let mut collides = accepted_all
-        .iter()
-        .any(|a| a.folder_id == preferred && a.path != canon_path);
-    if !collides && let Ok(reg) = Registry::load(&cfg.resolved_cache_dir()) {
-        collides = reg
-            .folders
-            .iter()
-            .any(|f| f.id == preferred && f.path != canon_path);
-    }
-    if !collides
-        && !cfg.roots.is_empty()
-        && let Ok(discovered) = discover_folders_with_known(&cfg.expanded_roots(), &HashMap::new())
-    {
-        collides = discovered.iter().any(|f| {
-            f.path != canon_path
-                && (f.id == preferred
-                    || preferred_folder_id(&f.path, &f.rel_home, &f.manifest) == preferred)
-        });
-    }
-    Ok(if collides {
-        rel_home.to_owned()
+    let reg = Registry::load(&cfg.resolved_cache_dir()).ok();
+    let discovered = if cfg.roots.is_empty() {
+        None
     } else {
-        preferred
-    })
+        discover_folders_with_known(&cfg.expanded_roots(), &HashMap::new()).ok()
+    };
+
+    let id_taken = |candidate: &str| -> bool {
+        if accepted_all
+            .iter()
+            .any(|a| a.folder_id == candidate && a.path != canon_path)
+        {
+            return true;
+        }
+        if let Some(r) = &reg
+            && r.folders
+                .iter()
+                .any(|f| f.id == candidate && f.path != canon_path)
+        {
+            return true;
+        }
+        if let Some(list) = &discovered
+            && list.iter().any(|f| {
+                f.path != canon_path
+                    && (f.id == candidate
+                        || preferred_folder_id(&f.path, &f.rel_home, &f.manifest) == candidate)
+            })
+        {
+            return true;
+        }
+        false
+    };
+
+    let preferred = preferred_folder_id(canon_path, rel_home, manifest);
+    if !id_taken(&preferred) {
+        return Ok(preferred);
+    }
+    if !id_taken(rel_home) {
+        return Ok(rel_home.to_owned());
+    }
+    Err(SyncError::refused(format!(
+        "duplicate folder ID '{rel_home}' for {} (both preferred ID '{preferred}' and fallback '{rel_home}' are already used by another folder); set a unique `name` in .sync.toml",
+        canon_path.display()
+    )))
 }
 
 pub fn discover_and_update_registry(cfg: &Config) -> Result<Vec<DiscoveredFolder>, SyncError> {

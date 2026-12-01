@@ -17,6 +17,7 @@
           ./Cargo.toml
           ./Cargo.lock
           ./rustfmt.toml
+          ./docs/design.md
           ./crates/review-rules
           ./crates/review-view
           ./crates/foldersync
