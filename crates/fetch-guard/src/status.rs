@@ -596,7 +596,7 @@ fn classified(repo: &Repo, shas: &[String]) -> Result<HashMap<String, Vec<Flag>>
     }
     let rule_set = repo.settings.rules();
     let fingerprint = format!(
-        "{}:{}",
+        "{}:d{DIFF_READER_VERSION}:{}",
         rules::classifier_fingerprint(&rule_set),
         attributes_fingerprint(repo)
     );
@@ -636,6 +636,10 @@ fn classified(repo: &Repo, shas: &[String]) -> Result<HashMap<String, Vec<Flag>>
     }
     Ok(result)
 }
+
+/// Bump whenever [`classify_diff`] reads diffs differently, so cached flags are recomputed; rule
+/// matching has its own `review_rules::CLASSIFIER_VERSION`.
+const DIFF_READER_VERSION: u32 = 1;
 
 /// Flags for a `git diff-tree` invocation: matching paths, modes and binary files, deduped.
 pub fn classify_diff(
