@@ -9,7 +9,7 @@ pub use review_view::{
 };
 
 use crate::error::GuardError;
-use crate::git::{Repo, SHOW_SUBMODULES};
+use crate::git::{Repo, SHOW_SUBMODULES, STABLE_PATCH_OPTIONS};
 use crate::status::{LlmState, Status, read_status};
 
 /// Shared incoming/tags/held status summary lines used by CLI `describe`, diff headers, and tray.
@@ -182,23 +182,18 @@ pub fn show_review(repo: &Repo, status: &Status) {
 }
 
 fn print_log(repo: &Repo, revisions: &str) {
-    let Ok(out) = repo.run_raw(
-        &[
-            "-c",
-            "color.ui=never",
-            "log",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--reverse",
-            "--date=short",
-            "--format=  %h  %ad  %an <%ae>%n      %s",
-            "--name-status",
-            "--diff-merges=first-parent",
-            revisions,
-        ],
-        None,
-        &[],
-    ) else {
+    let Ok(out) = repo.run_patch(&[
+        "log",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--reverse",
+        "--date=short",
+        "--format=  %h  %ad  %an <%ae>%n      %s",
+        "--name-status",
+        "--diff-merges=first-parent",
+        SHOW_SUBMODULES,
+        revisions,
+    ]) else {
         return;
     };
     for line in out.stdout.split('\n') {
@@ -416,21 +411,15 @@ pub fn review_header(repo: &Repo, status: &Status) -> String {
 
 fn append_short_log(repo: &Repo, range: &str, lines: &mut Vec<String>) {
     let out = repo
-        .run_raw(
-            &[
-                "-c",
-                "color.ui=never",
-                "log",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--reverse",
-                "--date=short",
-                "--format=  %h  %ad  %an <%ae>  %s",
-                range,
-            ],
-            None,
-            &[],
-        )
+        .run_patch(&[
+            "log",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--reverse",
+            "--date=short",
+            "--format=  %h  %ad  %an <%ae>  %s",
+            range,
+        ])
         .map(|o| o.stdout.trim().to_owned())
         .unwrap_or_default();
     if out.is_empty() {
@@ -574,16 +563,16 @@ impl<'a> IncomingDiff<'a> {
 
     /// Paths [`Self::flagged_args`] could show.
     pub fn changed_paths(&self, repo: &Repo) -> Result<BTreeSet<String>, GuardError> {
-        let out = match self.base {
-            Some(base) => repo.run_checked(&[
+        let args: &[&str] = match self.base {
+            Some(base) => &[
                 "diff",
                 "-z",
                 "--name-only",
                 SHOW_SUBMODULES,
                 base,
                 self.remote,
-            ])?,
-            None => repo.run_checked(&[
+            ],
+            None => &[
                 "log",
                 "--format=",
                 "--name-only",
@@ -591,8 +580,9 @@ impl<'a> IncomingDiff<'a> {
                 "--diff-merges=first-parent",
                 SHOW_SUBMODULES,
                 self.remote,
-            ])?,
+            ],
         };
+        let out = repo.run_checked(&[STABLE_PATCH_OPTIONS, args].concat())?;
         Ok(out
             .stdout
             .split('\0')

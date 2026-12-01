@@ -1344,6 +1344,59 @@ fn flagged_mode_reviews_each_new_range_once() {
 }
 
 #[test]
+fn reading_untrusted_commits_never_runs_signature_verifiers() {
+    let e = Env::new();
+    let (server, laptop) = (&e.project.server, &e.project.laptop);
+    commit_str(
+        server,
+        "package.json",
+        "{\"scripts\":{\"postinstall\":\"x\"}}\n",
+        None,
+    );
+    // Re-create the commit with a bogus signature, which log.showSignature would verify.
+    let tree = git(server, &["rev-parse", "HEAD^{tree}"]);
+    let parent = git(server, &["rev-parse", "HEAD~1"]);
+    let object = e.dir.path().join("signed-commit");
+    fs::write(
+        &object,
+        format!(
+            "tree {tree}\nparent {parent}\nauthor A <a@example.com> 1700000000 +0000\n\
+             committer A <a@example.com> 1700000000 +0000\n\
+             gpgsig -----BEGIN PGP SIGNATURE-----\n \n -----END PGP SIGNATURE-----\n\nsigned\n"
+        ),
+    )
+    .unwrap();
+    let signed = git(
+        server,
+        &[
+            "hash-object",
+            "-t",
+            "commit",
+            "-w",
+            object.to_str().unwrap(),
+        ],
+    );
+    git(server, &["reset", "-q", "--hard", &signed]);
+    git(server, &["push", "-q", "origin", "HEAD:main"]);
+
+    let marker = e.dir.path().join("verifier-ran");
+    let verifier = e.dir.path().join("verifier.sh");
+    write_exec(
+        &verifier,
+        &format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
+    );
+    git(laptop, &["config", "log.showSignature", "true"]);
+    git(
+        laptop,
+        &["config", "gpg.program", verifier.to_str().unwrap()],
+    );
+    e.cli(&["fetch"]);
+    e.cli(&["review", laptop.to_str().unwrap(), "--print-files"]);
+    e.cli(&["dump-prompt", laptop.to_str().unwrap()]);
+    assert!(!marker.exists(), "a signature verifier ran");
+}
+
+#[test]
 fn submodule_bump_hidden_by_gitmodules_ignore_is_still_held() {
     let e = Env::new();
     let gitlink = |target: &str, message: &str| {

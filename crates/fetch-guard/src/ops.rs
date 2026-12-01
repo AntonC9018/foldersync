@@ -1586,19 +1586,15 @@ pub fn llm_prompt(
         .filter(|p| !p.is_empty())
         .map(ToOwned::to_owned)
         .collect();
-    let commit_paths_out = repo.run_raw(
-        &[
-            "log",
-            "--format=",
-            "--name-only",
-            "-z",
-            "--diff-merges=first-parent",
-            SHOW_SUBMODULES,
-            &range,
-        ],
-        None,
-        &[],
-    )?;
+    let commit_paths_out = repo.run_patch(&[
+        "log",
+        "--format=",
+        "--name-only",
+        "-z",
+        "--diff-merges=first-parent",
+        SHOW_SUBMODULES,
+        &range,
+    ])?;
     if !commit_paths_out.success() {
         return Err(GuardError::CommandFailed {
             command: format!("git -C {} log --name-only -z {range}", repo.path_str()),
