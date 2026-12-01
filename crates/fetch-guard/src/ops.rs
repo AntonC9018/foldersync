@@ -6,7 +6,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1156,6 +1156,9 @@ fn run_reviewer(
     run_reviewer_with_timeout(repo, reviewer, prompt, title, record, open_ui, timeout)
 }
 
+/// How long to wait for the reviewer's stderr to close after it exits.
+const PIPE_CLOSE_GRACE: Duration = Duration::from_secs(2);
+
 fn run_reviewer_with_timeout(
     repo: &Repo,
     reviewer: &ReviewerConfig,
@@ -1197,15 +1200,17 @@ fn run_reviewer_with_timeout(
     set_nonblocking(&stdout);
     let mut guard = ChildGuard::new(child);
 
+    // Neither pipe thread is joined: a helper the reviewer leaves running can hold the pipes open
+    // indefinitely, so stderr is awaited for at most `PIPE_CLOSE_GRACE` after the reviewer exits.
     let prompt_bytes = prompt.as_bytes().to_vec();
-    let writer = thread::spawn(move || {
+    thread::spawn(move || {
         let _ = stdin.write_all(&prompt_bytes);
-        drop(stdin);
     });
-    let err_reader = thread::spawn(move || {
+    let (stderr_tx, stderr_rx) = mpsc::channel();
+    thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = stderr.read_to_end(&mut buf);
-        String::from_utf8_lossy(&buf).into_owned()
+        let _ = stderr_tx.send(String::from_utf8_lossy(&buf).into_owned());
     });
 
     let mut result_event: Option<Value> = None;
@@ -1357,8 +1362,6 @@ fn run_reviewer_with_timeout(
                 stop_flag.store(false, Ordering::Relaxed);
             }
             guard.terminate(Some(stop_flag));
-            let _ = writer.join();
-            let _ = err_reader.join();
             if matches!(stop, WaitOutcome::Interrupted) {
                 return Err(GuardError::Interrupted);
             }
@@ -1366,8 +1369,9 @@ fn run_reviewer_with_timeout(
             return Ok((None, Some(reason)));
         }
     };
-    let _ = writer.join();
-    let errors = err_reader.join().unwrap_or_default();
+    let errors = stderr_rx
+        .recv_timeout(PIPE_CLOSE_GRACE)
+        .unwrap_or_default();
     if stop_flag.load(Ordering::Relaxed) {
         return Err(GuardError::Interrupted);
     }
@@ -1834,8 +1838,11 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
-    #[test]
-    fn run_reviewer_times_out_when_stdout_hangs_or_child_stays_alive_after_eof() {
+    /// Runs `script` as the reviewer with `timeout`, returning its outcome and duration.
+    fn run_script_reviewer(
+        script: &str,
+        timeout: Duration,
+    ) -> ((Option<String>, Option<String>), Duration) {
         let tmp = tempfile::tempdir().unwrap();
         let repo_dir = tmp.path().join("repo");
         fs::create_dir_all(&repo_dir).unwrap();
@@ -1847,57 +1854,49 @@ mod tests {
                 .success()
         );
         let repo = Repo::new(repo_dir, crate::config::RepoSettings::default());
-
-        // Case 1: reviewer reads stdin and keeps stdout open forever.
-        let hang_stdout = tmp.path().join("hang_stdout.sh");
-        fs::write(&hang_stdout, "#!/bin/sh\ncat >/dev/null\nexec sleep 30\n").unwrap();
-        fs::set_permissions(&hang_stdout, fs::Permissions::from_mode(0o755)).unwrap();
-        let cfg1 = ReviewerConfig {
-            command: vec![hang_stdout.to_string_lossy().into_owned()],
+        let path = tmp.path().join("reviewer.sh");
+        fs::write(&path, format!("#!/bin/sh\n{script}")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        let cfg = ReviewerConfig {
+            command: vec![path.to_string_lossy().into_owned()],
             ..ReviewerConfig::default()
         };
-        let mut rec1 = LlmState::default();
-        let start1 = Instant::now();
-        let (reply1, err1) = run_reviewer_with_timeout(
+        let mut record = LlmState::default();
+        let start = Instant::now();
+        let outcome = run_reviewer_with_timeout(
             &repo,
-            &cfg1,
+            &cfg,
             "prompt",
             "title",
-            &mut rec1,
+            &mut record,
             false,
-            Duration::from_millis(200),
+            timeout,
         )
         .unwrap();
-        assert!(reply1.is_none());
-        assert!(err1.as_deref().is_some_and(|m| m.contains("timed out")));
-        assert!(start1.elapsed() < Duration::from_secs(5));
+        (outcome, start.elapsed())
+    }
 
-        // Case 2: reviewer closes stdout immediately but remains alive in wait_interruptible.
-        let hang_wait = tmp.path().join("hang_wait.sh");
-        fs::write(
-            &hang_wait,
-            "#!/bin/sh\ncat >/dev/null\nexec 1>&-\nexec sleep 30\n",
-        )
-        .unwrap();
-        fs::set_permissions(&hang_wait, fs::Permissions::from_mode(0o755)).unwrap();
-        let cfg2 = ReviewerConfig {
-            command: vec![hang_wait.to_string_lossy().into_owned()],
-            ..ReviewerConfig::default()
-        };
-        let mut rec2 = LlmState::default();
-        let start2 = Instant::now();
-        let (reply2, err2) = run_reviewer_with_timeout(
-            &repo,
-            &cfg2,
-            "prompt",
-            "title",
-            &mut rec2,
-            false,
-            Duration::from_millis(200),
-        )
-        .unwrap();
-        assert!(reply2.is_none());
-        assert!(err2.as_deref().is_some_and(|m| m.contains("timed out")));
-        assert!(start2.elapsed() < Duration::from_secs(5));
+    #[test]
+    fn run_reviewer_times_out_when_stdout_hangs_or_child_stays_alive_after_eof() {
+        // The reviewer keeps stdout open, or closes it but stays alive.
+        for script in [
+            "cat >/dev/null\nexec sleep 30\n",
+            "cat >/dev/null\nexec 1>&-\nexec sleep 30\n",
+        ] {
+            let ((reply, err), elapsed) = run_script_reviewer(script, Duration::from_millis(200));
+            assert!(reply.is_none());
+            assert!(err.as_deref().is_some_and(|m| m.contains("timed out")));
+            assert!(elapsed < Duration::from_secs(5));
+        }
+    }
+
+    #[test]
+    fn run_reviewer_returns_when_a_leftover_helper_holds_its_pipes() {
+        // The helper inherits stdin and stderr, so they stay open after the reviewer exits.
+        let script = "(exec 1>&-; sleep 10) &\nexit 1\n";
+        let ((reply, err), elapsed) = run_script_reviewer(script, Duration::from_secs(60));
+        assert!(reply.is_none());
+        assert!(err.is_some());
+        assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
     }
 }
