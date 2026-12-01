@@ -6,8 +6,13 @@
 
 read_only=(status log diff show rev-parse rev-list merge-base ls-tree ls-files cat-file blame
   shortlog describe name-rev show-ref)
-# Long options (and every unambiguous abbreviation git accepts) that write or execute.
-refused=(--output --ext-diff --textconv --filters --exec --exec-path --upload-pack)
+# Long options (and every unambiguous abbreviation git accepts) that write, execute, or (with
+# --no-index) read files outside the repository.
+refused=(--output --ext-diff --textconv --filters --exec --exec-path --upload-pack
+  --show-signature --no-index)
+# Signature verification runs the configured gpg.program; it is also disabled below.
+no_verify=(-c log.showSignature=false -c gpg.program=false -c gpg.openpgp.program=false
+  -c gpg.ssh.program=false -c gpg.x509.program=false)
 
 die() {
   printf 'fetch-guard-review-git: %s\n' "$1" >&2
@@ -20,6 +25,8 @@ shift
 
 for arg in "$@"; do
   [[ "$arg" == -- ]] && break
+  # Format placeholders %G? %GS %GK ... request signature verification.
+  [[ "$arg" == *%G* ]] && die "signature placeholders are not allowed"
   [[ "$arg" == --?* ]] || continue
   name="${arg%%=*}"
   for bad in "${refused[@]}"; do
@@ -49,8 +56,9 @@ for grant in "$grants"/*; do
 done
 [[ -n "$granted" ]] || die "no fetch-guard review is running for $top"
 
+git=(git --no-pager -c core.fsmonitor=false "${no_verify[@]}")
 case "$sub" in
-  log | diff | show) exec git --no-pager -c core.fsmonitor=false "$sub" --no-ext-diff --no-textconv "$@" ;;
-  blame) exec git --no-pager -c core.fsmonitor=false "$sub" --no-textconv "$@" ;;
-  *) exec git --no-pager -c core.fsmonitor=false "$sub" "$@" ;;
+  log | diff | show) exec "${git[@]}" "$sub" --no-ext-diff --no-textconv "$@" ;;
+  blame) exec "${git[@]}" "$sub" --no-textconv "$@" ;;
+  *) exec "${git[@]}" "$sub" "$@" ;;
 esac
