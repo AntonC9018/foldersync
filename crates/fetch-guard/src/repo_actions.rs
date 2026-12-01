@@ -136,9 +136,12 @@ pub fn entities(repos: &[StatusWire]) -> Vec<Entity> {
         .collect()
 }
 
+/// Makes untrusted text inert in the panel's HTML: control and bidi characters become visible
+/// escapes, then markup characters become entities.
 fn escape_html(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
+    let clean = review_view::sanitize_line(text, false);
+    let mut out = String::with_capacity(clean.len());
+    for c in clean.chars() {
         match c {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
@@ -161,5 +164,11 @@ mod tests {
             escape_html(r#"<a href="x">&'"#),
             "&lt;a href=&quot;x&quot;&gt;&amp;&#39;"
         );
+    }
+
+    #[test]
+    fn neutralizes_control_and_bidi_characters() {
+        let escaped = escape_html("a\u{202e}b\u{1b}[31mc");
+        assert!(!escaped.contains(['\u{202e}', '\u{1b}']), "{escaped}");
     }
 }
