@@ -3,7 +3,7 @@
 
 use sha2::{Digest, Sha256};
 
-pub const CLASSIFIER_VERSION: u32 = 2;
+pub const CLASSIFIER_VERSION: u32 = 3;
 
 pub const EXECUTABLE: &str = "executable file";
 pub const BINARY: &str = "binary file";
