@@ -111,6 +111,9 @@ fn refuses_writes_commands_and_outside_reads() {
         &["log", "--ext-diff", "-p", "-1"],
         &["log", "--show-signature", "-1"],
         &["log", "--format=%G?", "-1"],
+        &["log", "--format=%+G?", "-1"],
+        &["log", "--pretty=format:%-GS", "-1"],
+        &["log", "--format=% GK", "-1"],
         &["log", &order_file, "-p", "-1"],
         &["blame", "--contents", &secret, "HEAD", "--", "a.txt"],
         &["blame", "-S", &secret, "HEAD", "--", "a.txt"],
@@ -127,6 +130,8 @@ fn refuses_writes_commands_and_outside_reads() {
         &["status", "--verb"],
         &["ls-files", "-X", &secret, "-o"],
         &["ls-files", &exclude_from, "-o"],
+        &["ls-files", "--exclude-per-directory=../secret.txt", "-o"],
+        &["ls-files", "--exclude-per", "../secret.txt", "-o"],
         &["rev-parse", "--resolve-git-dir", &secret],
         &["status log"],
     ];
@@ -167,4 +172,30 @@ fn refuses_everything_without_a_grant() {
     let out = f.run(&["log", "--oneline", "-1"]);
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("no fetch-guard review is running"));
+}
+
+/// Grants count only in real directories and files, so a symlink planted in a shared temporary
+/// directory cannot borrow another grant.
+#[test]
+fn ignores_symlinked_grants() {
+    let f = fixture();
+    let state = f.runtime.join("fetch-guard");
+    let real = f.dir.path().join("real-state");
+    fs::rename(&state, &real).unwrap();
+
+    std::os::unix::fs::symlink(&real, &state).unwrap();
+    assert_eq!(f.run(&["rev-parse", "HEAD"]).status.code(), Some(2));
+    fs::remove_file(&state).unwrap();
+
+    fs::create_dir_all(state.join("review-grants")).unwrap();
+    std::os::unix::fs::symlink(
+        real.join("review-grants/grant"),
+        state.join("review-grants/grant"),
+    )
+    .unwrap();
+    assert_eq!(f.run(&["rev-parse", "HEAD"]).status.code(), Some(2));
+
+    fs::remove_file(state.join("review-grants/grant")).unwrap();
+    f.grant();
+    assert!(f.run(&["rev-parse", "HEAD"]).status.success());
 }

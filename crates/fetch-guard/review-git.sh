@@ -11,7 +11,7 @@ read_only=(status log diff show rev-parse rev-list merge-base ls-tree ls-files c
 # files outside the repository. `--verbose` is for `status`, whose verbose diff runs textconv.
 refused=(--output --ext-diff --textconv --filters --exec --exec-path --upload-pack
   --show-signature --no-index --submodule --contents --ignore-revs-file --verbose
-  --exclude-from --resolve-git-dir)
+  --exclude-from --exclude-per-directory --resolve-git-dir)
 # Exact options that merely share a prefix with a refused one.
 harmless=(--exclude)
 # Short options, alone or bundled, refused per subcommand: blame -S, ls-files -X and the -O
@@ -36,10 +36,12 @@ done
 shift
 
 short="${refused_short[$sub]:-}"
+signature_placeholder='%[-+ ]?G'
 for arg in "$@"; do
   [[ "$arg" == -- ]] && break
-  # Format placeholders %G? %GS %GK ... request signature verification.
-  [[ "$arg" == *%G* ]] && die "signature placeholders are not allowed"
+  # Format placeholders %G? %GS %GK ..., also with a +, - or space modifier, request signature
+  # verification.
+  [[ "$arg" =~ $signature_placeholder ]] && die "signature placeholders are not allowed"
   if [[ -n "$short" && "$arg" == -[!-]* && "$arg" == *["$short"]* ]]; then
     die "$arg is not allowed for $sub"
   fi
@@ -70,16 +72,20 @@ if [[ "$sub" == diff ]]; then
   done
 fi
 
-# The same directory as fetch-guard's review_dir().
+# The same directory as fetch-guard's review_dir(). Another user can create the shared /tmp
+# fallback first, so only directories and grants that are ours, and not symlinks, count.
 if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
-  grants="$XDG_RUNTIME_DIR/fetch-guard/review-grants"
+  state="$XDG_RUNTIME_DIR/fetch-guard"
 else
-  grants="${TMPDIR:-/tmp}/fetch-guard-$(id -u)/review-grants"
+  state="${TMPDIR:-/tmp}/fetch-guard-$(id -u)"
 fi
+grants="$state/review-grants"
+ours() { [[ -O "$1" && ! -L "$1" ]]; }
 now="$(date +%s)"
 granted=""
 for grant in "$grants"/*; do
-  [[ -f "$grant" ]] || continue
+  ours "$state" && ours "$grants" || break
+  [[ -f "$grant" ]] && ours "$grant" || continue
   path="" expiry=""
   { IFS= read -r path && IFS= read -r expiry; } < "$grant" || true
   if [[ "$path" == "$top" && "$expiry" =~ ^[0-9]+$ ]] && (( expiry > now )); then
