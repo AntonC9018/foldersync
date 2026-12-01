@@ -3,6 +3,7 @@
 //! through while a review grant covers the repository.
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -75,19 +76,27 @@ impl Fixture {
         self.dir.path().join("secret.txt").display().to_string()
     }
 
-    /// Runs the wrapper as `writeShellApplication` does, with strict mode on.
+    /// Runs the wrapper as `writeShellApplication` does, with strict mode on. The wrapper drops
+    /// `GIT_*` variables, so a fresh home keeps the user's own git config out.
     fn run(&self, args: &[&str]) -> Output {
+        self.run_with_env(args, &[])
+    }
+
+    fn run_with_env(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("review-git.sh");
-        with_git_env(
-            Command::new("bash")
-                .args(["-euo", "pipefail"])
-                .arg(script)
-                .args(args)
-                .current_dir(&self.repo)
-                .env("XDG_RUNTIME_DIR", &self.runtime),
-        )
-        .output()
-        .unwrap()
+        let home = self.dir.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        Command::new("bash")
+            .args(["-euo", "pipefail"])
+            .arg(script)
+            .args(args)
+            .current_dir(&self.repo)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &home)
+            .env("XDG_RUNTIME_DIR", &self.runtime)
+            .envs(env.iter().copied())
+            .output()
+            .unwrap()
     }
 }
 
@@ -104,12 +113,18 @@ fn refuses_writes_commands_and_outside_reads() {
         &["diff", "/dev/null", &secret],
         &["diff", "--", &secret, "a.txt"],
         &["diff", "--", "-x/../../secret.txt", "a.txt"],
+        &["diff", "--end-of-options", "a.txt", "-x/../../secret.txt"],
         &["diff", "--no-index", &secret, "a.txt"],
         &["diff", "--no-ind", &secret, "a.txt"],
         &["diff", &output, "HEAD~1", "HEAD"],
         &["diff", "--submodule=diff", "HEAD~1", "HEAD"],
         &["log", "--ext-diff", "-p", "-1"],
         &["log", "--show-signature", "-1"],
+        &["show", "--remerge-diff", "HEAD"],
+        &["show", "--remerge", "HEAD"],
+        &["log", "--diff-merges=remerge", "-1"],
+        &["log", "--diff-merges=r", "-1"],
+        &["log", "--diff-merges", "r", "-1"],
         &["log", "--format=%G?", "-1"],
         &["log", "--format=%+G?", "-1"],
         &["log", "--pretty=format:%-GS", "-1"],
@@ -163,6 +178,101 @@ fn allows_ordinary_inspection() {
         let out = f.run(args);
         assert!(out.status.success(), "{args:?} was refused: {out:?}");
     }
+}
+
+/// Untrusted content selects drivers and filters through attributes, and the user's config may
+/// turn on signature checks, re-merge diffs or hidden root patches; none of that may run or
+/// hide anything during ordinary inspection.
+#[test]
+fn ordinary_inspection_runs_no_configured_commands() {
+    let f = fixture();
+    // Both sides edit c.txt, so re-merging needs a content merge, the merge driver's job.
+    fs::write(f.repo.join("c.txt"), "1\n2\n3\n4\n5\n6\n").unwrap();
+    git(&f.repo, &["add", "c.txt"]);
+    git(&f.repo, &["commit", "-q", "-m", "base"]);
+    git(&f.repo, &["checkout", "-q", "-b", "side"]);
+    fs::write(f.repo.join("c.txt"), "side\n2\n3\n4\n5\n6\n").unwrap();
+    git(&f.repo, &["commit", "-q", "-am", "side"]);
+    git(&f.repo, &["checkout", "-q", "-"]);
+    fs::write(f.repo.join("c.txt"), "1\n2\n3\n4\n5\nmain\n").unwrap();
+    git(&f.repo, &["commit", "-q", "-am", "main"]);
+    git(&f.repo, &["merge", "-q", "--no-ff", "-m", "merge", "side"]);
+
+    let marker = f.dir.path().join("command-ran");
+    let command = f.dir.path().join("command.sh");
+    fs::write(
+        &command,
+        format!(
+            "#!/bin/sh\necho \"$0 $*\" >> '{}'\nexit 1\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&command, fs::Permissions::from_mode(0o755)).unwrap();
+    let command = command.display().to_string();
+    for key in [
+        "diff.external",
+        "diff.drv.command",
+        "diff.drv.textconv",
+        "merge.drv.driver",
+        "filter.drv.clean",
+        "filter.drv.smudge",
+        "gpg.program",
+        "core.fsmonitor",
+        "core.pager",
+    ] {
+        git(&f.repo, &["config", key, &command]);
+    }
+    for (key, value) in [
+        ("log.showSignature", "true"),
+        ("log.diffMerges", "remerge"),
+        ("log.showRoot", "false"),
+        ("merge.renormalize", "true"),
+    ] {
+        git(&f.repo, &["config", key, value]);
+    }
+    fs::write(
+        f.repo.join(".git/info/attributes"),
+        "* diff=drv merge=drv filter=drv\n",
+    )
+    .unwrap();
+
+    let inspections: &[&[&str]] = &[
+        &["log", "-p"],
+        &["log", "-m", "-p", "-1"],
+        &["log", "--cc", "-1"],
+        &["show", "HEAD"],
+        &["show", "HEAD^2"],
+        &["blame", "HEAD", "--", "a.txt"],
+        &["diff", "HEAD~2", "HEAD"],
+    ];
+    // `status` is left out: like the user's own `git status`, it passes racily clean working
+    // tree files through their clean filter, and the working tree holds only merged content.
+    for args in inspections {
+        let out = f.run(args);
+        assert!(out.status.success(), "{args:?} failed: {out:?}");
+        assert!(
+            !marker.exists(),
+            "{args:?} ran a configured command: {}",
+            fs::read_to_string(&marker).unwrap()
+        );
+    }
+    let root = f.run(&["log", "-p", "--reverse", "--format=%s"]);
+    assert!(
+        String::from_utf8_lossy(&root.stdout).contains("+one"),
+        "the root commit's patch is hidden: {root:?}"
+    );
+}
+
+/// Variables such as `GIT_DIR` would point the wrapper at another repository.
+#[test]
+fn ignores_git_environment() {
+    let f = fixture();
+    let out = f.run_with_env(
+        &["rev-parse", "--show-toplevel"],
+        &[("GIT_DIR", "/nonexistent")],
+    );
+    assert!(out.status.success(), "{out:?}");
 }
 
 #[test]
