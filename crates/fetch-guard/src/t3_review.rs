@@ -183,10 +183,17 @@ impl McpSession {
         self.send_depth(message, 0)
     }
 
-    fn dispatch_server_request(&mut self, payload: &Value, depth: usize) -> Result<(), GuardError> {
-        if payload.get("id").is_some()
-            && let Some(method) = payload.get("method").and_then(Value::as_str)
-        {
+    /// Answers a server-initiated request and returns whether `payload` came from the server
+    /// (has a `method`) rather than being a response, which may reuse a client request's id.
+    fn dispatch_server_message(
+        &mut self,
+        payload: &Value,
+        depth: usize,
+    ) -> Result<bool, GuardError> {
+        let Some(method) = payload.get("method").and_then(Value::as_str) else {
+            return Ok(false);
+        };
+        if payload.get("id").is_some() {
             if depth >= MAX_SERVER_REQUEST_DEPTH {
                 return Err(GuardError::t3("nested MCP server request limit exceeded"));
             }
@@ -201,7 +208,7 @@ impl McpSession {
             };
             let _ = self.send_depth(&reply, depth + 1)?;
         }
-        Ok(())
+        Ok(true)
     }
 
     fn send_depth(&mut self, message: &Value, depth: usize) -> Result<Vec<Value>, GuardError> {
@@ -251,8 +258,9 @@ impl McpSession {
             let mut payloads = Vec::new();
             if !body.trim().is_empty() {
                 let payload: Value = serde_json::from_str(&body)?;
-                self.dispatch_server_request(&payload, depth)?;
-                payloads.push(payload);
+                if !self.dispatch_server_message(&payload, depth)? {
+                    payloads.push(payload);
+                }
             }
             return Ok(payloads);
         }
@@ -286,8 +294,9 @@ impl McpSession {
             };
             if let Some(data) = event {
                 let payload: Value = serde_json::from_str(&data)?;
-                self.dispatch_server_request(&payload, depth)?;
-                payloads.push(payload);
+                if !self.dispatch_server_message(&payload, depth)? {
+                    payloads.push(payload);
+                }
             }
             if read == 0 {
                 break;
@@ -1648,12 +1657,14 @@ mod tests {
         assert!(err.to_string().contains("302"), "{err}");
         redir_srv.join().unwrap();
 
-        // 2) Full MCP flow: initialize -> 202 notifications/initialized -> SSE ping + null structuredContent -> DELETE.
+        // 2) Full MCP flow: initialize -> 202 notifications/initialized -> SSE ping (reusing the
+        // call's id, which MCP allows across directions) + null structuredContent -> DELETE.
         let mcp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mcp_addr = mcp_listener.local_addr().unwrap();
         let mcp_srv = thread::spawn(move || {
             let mut saw_ping_reply = false;
             let mut saw_delete = false;
+            let mut ping_id = None;
             for _ in 0..5 {
                 let (mut s, _) = mcp_listener.accept().unwrap();
                 let (line, body) = read_http_req(&mut s);
@@ -1685,7 +1696,8 @@ mod tests {
                         );
                     }
                     Some("tools/call") => {
-                        let ping = json!({"jsonrpc": "2.0", "id": "srv-ping", "method": "ping"})
+                        ping_id = Some(msg["id"].clone());
+                        let ping = json!({"jsonrpc": "2.0", "id": msg["id"], "method": "ping"})
                             .to_string();
                         let reply = json!({
                             "jsonrpc": "2.0",
@@ -1703,7 +1715,7 @@ mod tests {
                         );
                         let _ = s.write_all(http.as_bytes());
                     }
-                    None if msg.get("id").and_then(Value::as_str) == Some("srv-ping") => {
+                    None if msg.get("id") == ping_id.as_ref() => {
                         saw_ping_reply = true;
                         let _ = s.write_all(
                             b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
