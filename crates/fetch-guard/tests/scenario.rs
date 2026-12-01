@@ -6,7 +6,10 @@ use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use fetch_guard::status::{StatusReport, StatusWire};
 use fetch_guard::tray::format as tray_fmt;
@@ -321,6 +324,34 @@ impl Env {
         self.fetch();
         assert_eq!(self.project.head(), before);
         (before, remote)
+    }
+}
+
+/// Waits until `child` prints `prompt` on stdout, so a test changes state only once the command
+/// has captured what it asks about. Kills the child and fails if the prompt never appears.
+fn wait_for_prompt(child: &mut Child, prompt: &str) {
+    use std::io::Read as _;
+    let mut stdout = child.stdout.take().expect("stdout piped");
+    let (tx, rx) = mpsc::channel();
+    // Keeps draining after the prompt so the child never blocks on a full pipe.
+    thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n @ 1..) = stdout.read(&mut buf) {
+            let _ = tx.send(buf[..n].to_vec());
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut seen = Vec::new();
+    while !String::from_utf8_lossy(&seen).contains(prompt) {
+        let Ok(chunk) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "no {prompt:?} prompt; stdout: {}",
+                String::from_utf8_lossy(&seen)
+            );
+        };
+        seen.extend(chunk);
     }
 }
 
@@ -1837,8 +1868,6 @@ fn linked_worktree_fetch_does_not_delete_legacy_ref_before_main_migrates() {
 #[test]
 fn trust_confirm_does_not_block_concurrent_fetch() {
     use std::io::Write as _;
-    use std::process::Stdio;
-    use std::time::{Duration, Instant};
 
     let e = Env::new();
     let (_, remote) = e.flagged_push();
@@ -1858,8 +1887,7 @@ fn trust_confirm_does_not_block_concurrent_fetch() {
         .stderr(Stdio::piped());
     apply_git_env(&mut trust_cmd);
     let mut child = trust_cmd.spawn().unwrap();
-    // Wait briefly so `trust --confirm` reaches the interactive prompt.
-    std::thread::sleep(Duration::from_millis(250));
+    wait_for_prompt(&mut child, "[y/N] ");
 
     // Concurrent `fetch` must complete promptly without blocking on the confirm prompt.
     let mut fetch_cmd = Command::new(env!("CARGO_BIN_EXE_fetch-guard"));
@@ -1905,9 +1933,6 @@ fn trust_confirm_does_not_block_concurrent_fetch() {
 
 #[test]
 fn interrupted_llm_review_marks_interrupted_pid_and_stops_flagged_loop() {
-    use std::process::Stdio;
-    use std::time::Duration;
-
     let e = Env::new();
     e.flagged_push();
     commit_str(&e.nix.server, "configuration.nix", "# edit\n", None);
@@ -2050,7 +2075,6 @@ fn intermediate_commit_injection_reverted_in_net_diff_is_caught_by_prechecks() {
 #[test]
 fn trust_confirm_refuses_when_new_tag_arrives_during_prompt() {
     use std::io::Write as _;
-    use std::time::Duration;
 
     let e = Env::new();
     let (_, remote) = e.flagged_push();
@@ -2070,7 +2094,7 @@ fn trust_confirm_refuses_when_new_tag_arrives_during_prompt() {
         .stderr(Stdio::piped());
     apply_git_env(&mut trust_cmd);
     let mut child = trust_cmd.spawn().unwrap();
-    std::thread::sleep(Duration::from_millis(250));
+    wait_for_prompt(&mut child, "[y/N] ");
 
     // A brand-new tag arrives and is fetched while the confirm prompt is waiting.
     git(&e.project.server, &["tag", "v-sneaky", &remote]);
@@ -2174,7 +2198,6 @@ fn side_branch_merge_injection_reverted_before_merge_is_caught_by_prechecks() {
 #[test]
 fn interactive_review_apply_refuses_when_new_tag_arrives() {
     use std::io::Write as _;
-    use std::time::Duration;
 
     let e = Env::new();
     let (_, remote) = e.flagged_push();
@@ -2192,7 +2215,7 @@ fn interactive_review_apply_refuses_when_new_tag_arrives() {
         .stderr(Stdio::piped());
     apply_git_env(&mut rev_cmd);
     let mut child = rev_cmd.spawn().unwrap();
-    std::thread::sleep(Duration::from_millis(250));
+    wait_for_prompt(&mut child, "[q]uit: ");
 
     // A new tag arrives while the user is reading the review prompt.
     git(&e.project.server, &["tag", "v-mid-review", &remote]);
@@ -2409,9 +2432,14 @@ fn full_review_diff_includes_merge_resolution_changes() {
         "--print-files",
     ]);
     let files: Vec<String> = serde_json::from_str(&res.stdout).unwrap();
-    let full_diff = fs::read_to_string(&files[0]).unwrap();
+    // The flagged-files diff also shows package.json; the full log is the one without a suffix.
+    let full = files
+        .iter()
+        .find(|f| !f.ends_with("-flagged.diff"))
+        .expect("full review diff");
+    let full_diff = fs::read_to_string(full).unwrap();
     assert!(
-        full_diff.contains("package.json") && full_diff.contains("postinstall"),
+        full_diff.contains("+{\"scripts\":{\"postinstall\":\"echo hi\"}}"),
         "expected merge resolution change in full review diff:\n{full_diff}"
     );
 }
@@ -2419,8 +2447,6 @@ fn full_review_diff_includes_merge_resolution_changes() {
 #[test]
 fn interactive_review_apply_refuses_when_reviewed_commit_changes() {
     use std::io::Write;
-    use std::process::Stdio;
-    use std::time::Duration;
 
     let e = Env::new();
     let commit_a = git(&e.project.laptop, &["rev-parse", "HEAD"]);
@@ -2443,7 +2469,7 @@ fn interactive_review_apply_refuses_when_reviewed_commit_changes() {
     .stderr(Stdio::piped());
     apply_git_env(&mut cmd);
     let mut child = cmd.spawn().unwrap();
-    std::thread::sleep(Duration::from_millis(250));
+    wait_for_prompt(&mut child, "[q]uit: ");
 
     // Move reviewed back to A while the interactive review prompt is open.
     e.cli(&["trust", e.project.laptop.to_str().unwrap(), &commit_a]);
@@ -2464,8 +2490,6 @@ fn interactive_review_apply_refuses_when_reviewed_commit_changes() {
 #[test]
 fn batch_push_confirm_refuses_when_branch_switches_during_prompt() {
     use std::io::Write;
-    use std::process::Stdio;
-    use std::time::Duration;
 
     let e = Env::new();
     // Create a second tracked branch `topic` with a local commit ahead of origin/topic.
@@ -2497,7 +2521,7 @@ fn batch_push_confirm_refuses_when_branch_switches_during_prompt() {
     .stderr(Stdio::piped());
     apply_git_env(&mut cmd);
     let mut child = cmd.spawn().unwrap();
-    std::thread::sleep(Duration::from_millis(250));
+    wait_for_prompt(&mut child, "[y/N] ");
 
     // Switch to `topic` before confirming the prompt that displayed `main -> origin/main`.
     git(&e.project.laptop, &["checkout", "-q", "topic"]);
@@ -2586,8 +2610,6 @@ fn cached_flags_invalidate_when_a_diff_driver_becomes_binary() {
 #[test]
 fn trust_confirm_and_review_trust_refuse_when_reviewed_commit_changes() {
     use std::io::Write;
-    use std::process::Stdio;
-    use std::time::Duration;
 
     let e = Env::new();
     let commit_a = git(&e.project.laptop, &["rev-parse", "HEAD"]);
@@ -2611,7 +2633,7 @@ fn trust_confirm_and_review_trust_refuse_when_reviewed_commit_changes() {
         .stderr(Stdio::piped());
     apply_git_env(&mut review_cmd);
     let mut child = review_cmd.spawn().unwrap();
-    std::thread::sleep(Duration::from_millis(250));
+    wait_for_prompt(&mut child, "[q]uit: ");
     e.cli(&["trust", e.project.laptop.to_str().unwrap(), &commit_a]);
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(b"t\n");
@@ -2644,7 +2666,7 @@ fn trust_confirm_and_review_trust_refuse_when_reviewed_commit_changes() {
         .stderr(Stdio::piped());
     apply_git_env(&mut trust_cmd);
     let mut child = trust_cmd.spawn().unwrap();
-    std::thread::sleep(Duration::from_millis(250));
+    wait_for_prompt(&mut child, "[y/N] ");
     e.cli(&["trust", e.project.laptop.to_str().unwrap(), &commit_a]);
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(b"y\n");
