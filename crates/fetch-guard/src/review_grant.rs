@@ -14,8 +14,23 @@ use crate::error::GuardError;
 
 /// The review timeout when the configuration names none, as in `fetch-guard t3-review`.
 pub const DEFAULT_TIMEOUT_MINUTES: u64 = 30;
+/// The longest review timeout accepted (a day), so deadlines and grant expiries stay
+/// representable.
+pub const MAX_TIMEOUT_MINUTES: u64 = 24 * 60;
 /// How long a grant outlives the review timeout, should the guard die before removing it.
-const SLACK_MINUTES: u64 = 5;
+const SLACK: Duration = Duration::from_secs(5 * 60);
+
+/// The review timeout for `minutes` (default [`DEFAULT_TIMEOUT_MINUTES`]), refusing values
+/// outside `1..=MAX_TIMEOUT_MINUTES`.
+pub fn review_timeout(minutes: Option<u64>) -> Result<Duration, GuardError> {
+    let minutes = minutes.unwrap_or(DEFAULT_TIMEOUT_MINUTES);
+    if !(1..=MAX_TIMEOUT_MINUTES).contains(&minutes) {
+        return Err(GuardError::refused(format!(
+            "reviewer.timeoutMinutes must be between 1 and {MAX_TIMEOUT_MINUTES}, not {minutes}"
+        )));
+    }
+    Ok(Duration::from_secs(minutes * 60))
+}
 
 /// A grant file, removed when dropped.
 #[derive(Debug)]
@@ -24,10 +39,9 @@ pub struct ReviewGrant {
 }
 
 impl ReviewGrant {
-    /// Grants `repo` for one review of at most `timeout_minutes`.
-    pub fn for_review(repo: &Path, timeout_minutes: Option<u64>) -> Result<Self, GuardError> {
-        let minutes = timeout_minutes.unwrap_or(DEFAULT_TIMEOUT_MINUTES) + SLACK_MINUTES;
-        Self::issue(repo, Duration::from_secs(minutes * 60))
+    /// Grants `repo` for one review of at most `timeout` (see [`review_timeout`]).
+    pub fn for_review(repo: &Path, timeout: Duration) -> Result<Self, GuardError> {
+        Self::issue(repo, timeout + SLACK)
     }
 
     /// Grants `repo` (canonicalised) until `ttl` from now.
@@ -91,5 +105,13 @@ mod tests {
         let path = grant.path.clone();
         drop(grant);
         assert!(!path.exists());
+    }
+    #[test]
+    fn review_timeout_defaults_and_refuses_unrepresentable_values() {
+        assert_eq!(review_timeout(None).unwrap(), Duration::from_secs(30 * 60));
+        assert_eq!(review_timeout(Some(1)).unwrap(), Duration::from_secs(60));
+        for bad in [0, MAX_TIMEOUT_MINUTES + 1, u64::MAX] {
+            assert!(review_timeout(Some(bad)).is_err(), "{bad} should be refused");
+        }
     }
 }

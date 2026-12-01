@@ -18,6 +18,8 @@ use crate::ops::{
     summarize, trust, wants_llm_review,
 };
 use crate::repo_actions;
+#[cfg(feature = "t3")]
+use crate::review_grant::{DEFAULT_TIMEOUT_MINUTES, MAX_TIMEOUT_MINUTES};
 use crate::status::{StatusReport, read_status};
 #[cfg(feature = "t3")]
 use crate::t3_review::{self, T3ReviewArgs};
@@ -145,7 +147,11 @@ pub enum Command {
         /// Model options replacing the route entry's own (ID=VALUE)
         #[arg(long, value_name = "ID=VALUE")]
         option: Vec<String>,
-        #[arg(long, default_value_t = 30)]
+        #[arg(
+            long,
+            default_value_t = DEFAULT_TIMEOUT_MINUTES,
+            value_parser = clap::value_parser!(u64).range(1..=MAX_TIMEOUT_MINUTES)
+        )]
         timeout_minutes: u64,
         /// The t3 CLI executable
         #[arg(long, default_value = "t3")]

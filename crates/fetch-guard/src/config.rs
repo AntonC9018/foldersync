@@ -157,9 +157,10 @@ pub struct ReviewerConfig {
     /// `fetch-guard-review-git`, the read-only git the reviewer may run without approval.
     #[serde(default)]
     pub git_wrapper: Option<String>,
-    /// How long one review may run (default 30) before fetch-guard kills the reviewer and records
-    /// a failure; a review grant outlives it by a few minutes. This is the limit that counts: a
-    /// timeout inside `command` (such as `t3-review --timeout-minutes`) should not exceed it.
+    /// How long one review may run (default 30, at most 1440) before fetch-guard kills the
+    /// reviewer and records a failure; a review grant outlives it by a few minutes. This is the
+    /// limit that counts: a timeout inside `command` (such as `t3-review --timeout-minutes`)
+    /// should not exceed it.
     #[serde(default)]
     pub timeout_minutes: Option<u64>,
 }

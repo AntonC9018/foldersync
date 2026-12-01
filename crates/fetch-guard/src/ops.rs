@@ -1152,10 +1152,7 @@ fn run_reviewer(
     record: &mut LlmState,
     open_ui: bool,
 ) -> Result<(Option<String>, Option<String>), GuardError> {
-    let minutes = reviewer
-        .timeout_minutes
-        .unwrap_or(crate::review_grant::DEFAULT_TIMEOUT_MINUTES);
-    let timeout = Duration::from_secs(minutes.saturating_mul(60));
+    let timeout = crate::review_grant::review_timeout(reviewer.timeout_minutes)?;
     run_reviewer_with_timeout(repo, reviewer, prompt, title, record, open_ui, timeout)
 }
 
@@ -1189,10 +1186,7 @@ fn run_reviewer_with_timeout(
     // Lets the reviewer run the pre-approved read-only git wrapper in this repository, and only
     // while this review runs; dropped (removed) when this function returns.
     let _grant = match reviewer.git_wrapper {
-        Some(_) => Some(ReviewGrant::for_review(
-            &repo.path,
-            reviewer.timeout_minutes,
-        )?),
+        Some(_) => Some(ReviewGrant::for_review(&repo.path, timeout)?),
         None => None,
     };
 
