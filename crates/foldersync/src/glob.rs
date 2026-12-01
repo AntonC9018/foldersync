@@ -13,8 +13,9 @@ use regex_automata::util::start;
 
 use crate::error::SyncError;
 
-/// Cache and platform-specific build outputs always excluded from sync and backups.
+/// Cache, VCS metadata, and platform-specific build outputs always excluded from sync and backups.
 pub const DEFAULT_CACHE_EXCLUDES: &[&str] = &[
+    ".git/",
     "__pycache__/",
     ".venv/",
     ".mypy_cache/",
@@ -591,7 +592,7 @@ fn push_rust_segment(out: &mut String, seg: &Segment) {
 }
 
 fn build_rust_regex(anchored: bool, dir_only: bool, segments: &[Segment]) -> String {
-    let mut out = String::from(if anchored { "^" } else { "^(.+/)?" });
+    let mut out = String::from(if anchored { "(?s)^" } else { "(?s)^(.+/)?" });
     let len = segments.len();
     for (idx, seg) in segments.iter().enumerate() {
         match seg {

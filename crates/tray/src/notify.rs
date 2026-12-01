@@ -10,7 +10,6 @@ use fetch_guard::tray::format::escape_notification_body;
 use foldersync::notify::{Urgency, send_on_connection};
 use review_view::sanitize_line;
 
-use crate::launch::kde_integration_enabled;
 use crate::sources::TraySnapshot;
 
 const APP_TITLE: &str = "Foldersync";
@@ -91,13 +90,18 @@ fn snapshot_state_map(snapshot: &TraySnapshot) -> HashMap<String, (String, Notif
 
     if let Some(lockdown) = &snapshot.lockdown {
         for item in lockdown.pending_items() {
+            let host = item
+                .host
+                .as_deref()
+                .or(lockdown.host.as_deref())
+                .unwrap_or("");
             let detail = item
                 .steps
                 .as_deref()
                 .or(item.reason.as_deref())
                 .unwrap_or("requires confirmation");
             map.insert(
-                format!("lockdown:{}", item.id),
+                format!("lockdown:{host}:{}", item.id),
                 (
                     format!("{}:{detail}", item.kind_label()),
                     NotifyMessage::new(
@@ -270,11 +274,7 @@ fn snapshot_state_map(snapshot: &TraySnapshot) -> HashMap<String, (String, Notif
 
 #[must_use]
 pub fn format_notification_body(body: &str) -> String {
-    if kde_integration_enabled() {
-        escape_notification_body(body)
-    } else {
-        sanitize_line(body, false)
-    }
+    escape_notification_body(body)
 }
 
 #[must_use]
@@ -372,6 +372,7 @@ mod tests {
                 path: ".envrc".to_owned(),
                 reason: "direnv".to_owned(),
                 staged_path: None,
+                staged_sha256: None,
                 detected_at: 200,
             });
         snap4.lockdown = Some(LockdownStatus {

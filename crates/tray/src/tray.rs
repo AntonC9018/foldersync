@@ -30,6 +30,7 @@ use crate::summary::{folder_status_lines, lockdown_item_detail_lines, summarize_
 
 const ACTION_TIMEOUT: Duration = Duration::from_secs(120);
 const PUSH_TIMEOUT: Duration = Duration::from_secs(300);
+const SYNC_TIMEOUT: Duration = Duration::from_secs(45 * 60);
 const TRAY_TITLE: &str = "Foldersync";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -69,6 +70,7 @@ enum TrayEvent {
     FsApproveHeld {
         folder: String,
         item: String,
+        expected_sha256: Option<String>,
     },
     FsReviewConflict {
         folder: String,
@@ -228,12 +230,17 @@ impl SharedTray {
                         },
                     ),
                     action_item(
-                        "Approve",
-                        true,
+                        if held.staged_sha256.is_some() {
+                            "Approve"
+                        } else {
+                            "Approve (review diff first)"
+                        },
+                        held.staged_sha256.is_some(),
                         &self.tx,
                         TrayEvent::FsApproveHeld {
                             folder: folder.id.clone(),
                             item: held.id.clone(),
+                            expected_sha256: held.staged_sha256.clone(),
                         },
                     ),
                 ];
@@ -657,6 +664,7 @@ pub fn run(cfg: &SharedTrayConfig) -> Result<(), TrayError> {
                     vec!["review".into(), path, "--print-files".into()],
                     &cfg.editor,
                     &name,
+                    false,
                 );
             }
             Ok(TrayEvent::FgApproveApply { name, path, remote }) => {
@@ -752,14 +760,24 @@ pub fn run(cfg: &SharedTrayConfig) -> Result<(), TrayError> {
                     ],
                     &cfg.editor,
                     &folder,
+                    true,
                 );
             }
-            Ok(TrayEvent::FsApproveHeld { folder, item }) => {
+            Ok(TrayEvent::FsApproveHeld {
+                folder,
+                item,
+                expected_sha256,
+            }) => {
+                let mut args = vec!["approve".into(), folder.clone(), item];
+                if let Some(sha) = expected_sha256 {
+                    args.push("--expected-sha256".into());
+                    args.push(sha);
+                }
                 spawn_cli(
                     &tx,
                     BusyKind::None,
                     cfg.foldersync_command(),
-                    vec!["approve".into(), folder.clone(), item],
+                    args,
                     ACTION_TIMEOUT,
                     format!("{folder}: approve failed"),
                 );
@@ -776,6 +794,7 @@ pub fn run(cfg: &SharedTrayConfig) -> Result<(), TrayError> {
                     ],
                     &cfg.editor,
                     &folder,
+                    false,
                 );
             }
             Ok(TrayEvent::FsSyncNow) => {
@@ -784,14 +803,37 @@ pub fn run(cfg: &SharedTrayConfig) -> Result<(), TrayError> {
                 }
                 busy_sync = true;
                 handle.update(|t| t.busy_sync = true);
-                spawn_cli(
-                    &tx,
-                    BusyKind::Sync,
-                    cfg.foldersync_command(),
-                    vec!["sync".into(), "--if-online".into()],
-                    ACTION_TIMEOUT,
-                    "foldersync sync failed".to_owned(),
-                );
+                let (tx_c, unit, fs_cmd) =
+                    (tx.clone(), cfg.sync_unit.clone(), cfg.foldersync_command());
+                thread::spawn(move || {
+                    let mut sys = Command::new("systemctl");
+                    sys.args(["--user", "start", &unit]);
+                    let unit_ok = run_command_captured(&mut sys, Some(SYNC_TIMEOUT))
+                        .is_ok_and(|o| o.success());
+                    let error = if unit_ok {
+                        None
+                    } else if let Some(mut cmd) = fs_cmd {
+                        cmd.args(["sync", "--if-online"]);
+                        match run_command_captured(&mut cmd, Some(SYNC_TIMEOUT)) {
+                            Ok(o) if o.success() => None,
+                            Ok(o) if o.timed_out => {
+                                Some("foldersync sync failed: timed out".to_owned())
+                            }
+                            Ok(o) => Some(
+                                o.stderr_tail()
+                                    .unwrap_or_else(|| "foldersync sync failed".to_owned()),
+                            ),
+                            Err(e) => Some(format!("foldersync sync failed: {e}")),
+                        }
+                    } else {
+                        Some(format!("Failed to start {unit}"))
+                    };
+                    let _ = tx_c.send(TrayEvent::ActionFinished {
+                        busy: BusyKind::Sync,
+                        error,
+                        refresh: true,
+                    });
+                });
             }
             Ok(TrayEvent::LockdownDone { id, host, expected }) => {
                 let (tx_c, path) = (tx.clone(), cfg.lockdown_status_path.clone());
@@ -873,6 +915,7 @@ fn spawn_diff(
     args: Vec<String>,
     editor: &str,
     label: &str,
+    refresh: bool,
 ) {
     let (tx_c, editor, label) = (tx.clone(), editor.to_owned(), label.to_owned());
     thread::spawn(move || {
@@ -899,7 +942,7 @@ fn spawn_diff(
         let _ = tx_c.send(TrayEvent::ActionFinished {
             busy: BusyKind::None,
             error,
-            refresh: false,
+            refresh,
         });
     });
 }

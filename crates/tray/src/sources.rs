@@ -140,7 +140,7 @@ pub fn poll_all(cfg: &SharedTrayConfig) -> TraySnapshot {
     }
 
     if let Some(mut cmd) = cfg.foldersync_command() {
-        cmd.args(["status", "--json"]);
+        cmd.args(["status", "--local-only", "--json"]);
         match run_command_captured(&mut cmd, Some(POLL_TIMEOUT)) {
             Ok(out) if out.success() => {
                 match serde_json::from_str::<FoldersyncStatusReport>(&out.stdout) {

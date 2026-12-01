@@ -69,7 +69,12 @@ pub enum Command {
     },
 
     /// Record a folder's current .sync.toml manifest as accepted on the laptop
-    Accept { folder: PathBuf },
+    Accept {
+        folder: PathBuf,
+        /// Required when replacing a previously accepted manifest whose content changed
+        #[arg(long)]
+        expected_sha256: Option<String>,
+    },
 
     /// Enroll (or re-enroll) a folder from the laptop, pushing the laptop's copy once
     Enroll {
@@ -77,6 +82,9 @@ pub enum Command {
         /// Replace an existing enrollment, making the laptop's copy the new truth
         #[arg(long)]
         re_enroll: bool,
+        /// Required if .sync.toml changed since the previously accepted snapshot
+        #[arg(long)]
+        expected_sha256: Option<String>,
     },
 
     /// Synchronize enrolled folders with the control center over OpenSSH
@@ -117,7 +125,13 @@ pub enum Command {
     },
 
     /// Approve a held incoming item
-    Approve { folder: String, item: String },
+    Approve {
+        folder: String,
+        item: String,
+        /// Expected SHA-256 of the reviewed staged item (prevents approving changed content)
+        #[arg(long)]
+        expected_sha256: Option<String>,
+    },
 
     /// Show the diff for a discarded laptop conflict copy (or print its .diff path for the tray)
     #[command(name = "diff-discarded")]
@@ -234,8 +248,11 @@ fn dispatch(cli: Cli) -> Result<i32, SyncError> {
             }
             Ok(0)
         }
-        Command::Accept { folder } => {
-            let accepted = accept_manifest(&cfg, &folder)?;
+        Command::Accept {
+            folder,
+            expected_sha256,
+        } => {
+            let accepted = accept_manifest(&cfg, &folder, expected_sha256.as_deref())?;
             println!(
                 "Accepted manifest for {} ({})",
                 accepted.folder_id,
@@ -243,8 +260,13 @@ fn dispatch(cli: Cli) -> Result<i32, SyncError> {
             );
             Ok(0)
         }
-        Command::Enroll { folder, re_enroll } => {
-            let (accepted, summary) = enroll_folder(&cfg, &folder, re_enroll)?;
+        Command::Enroll {
+            folder,
+            re_enroll,
+            expected_sha256,
+        } => {
+            let (accepted, summary) =
+                enroll_folder(&cfg, &folder, re_enroll, expected_sha256.as_deref())?;
             println!(
                 "Enrolled {} ({} transferred, {} skipped, {} failed)",
                 accepted.folder_id, summary.transferred, summary.skipped, summary.failed
@@ -317,8 +339,12 @@ fn dispatch(cli: Cli) -> Result<i32, SyncError> {
             show_diff_file(&diff_path, editor.as_deref(), print_files)?;
             Ok(0)
         }
-        Command::Approve { folder, item } => {
-            approve_held_item(&cfg, &folder, &item)?;
+        Command::Approve {
+            folder,
+            item,
+            expected_sha256,
+        } => {
+            approve_held_item(&cfg, &folder, &item, expected_sha256.as_deref())?;
             println!("Approved {item} in {folder}");
             Ok(0)
         }

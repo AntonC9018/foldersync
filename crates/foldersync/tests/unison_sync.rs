@@ -201,7 +201,8 @@ tenant = "consumers"
     let sync1 = run_cli(&["sync", "--no-notify", "--json"]);
     assert!(
         sync1.status.success(),
-        "{}",
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&sync1.stdout),
         String::from_utf8_lossy(&sync1.stderr)
     );
     let sync1_json: serde_json::Value = serde_json::from_slice(&sync1.stdout).unwrap();
@@ -308,9 +309,14 @@ tenant = "consumers"
         path: ".envrc".to_owned(),
         reason: "direnv".to_owned(),
         staged_path: Some(staged.clone()),
+        staged_sha256: None,
         detected_at: now_unix(),
     });
     fstate.save(&cfg.resolved_state_dir()).unwrap();
+
+    // Unreviewed held item must be refused before review.
+    let unrev = run_cli(&["approve", "ScheduleLib", "held-1"]);
+    assert!(!unrev.status.success());
 
     let rev = run_cli(&["review", "ScheduleLib", "held-1", "--print-files"]);
     assert!(
@@ -354,4 +360,223 @@ tenant = "consumers"
         write_held_diff,
         approve_held_item,
     );
+}
+
+#[test]
+fn guards_against_dir_deletion_empty_replica_hostile_names_git_manifest_symlink_and_unaccepted() {
+    assert!(
+        unison_available(),
+        "unison must be available in PATH for foldersync integration tests"
+    );
+
+    let (tmp, laptop_home, server_home, cfg) = setup_env();
+    let unison_dir = tmp.path().join("unison_home");
+    let bin = env!("CARGO_BIN_EXE_foldersync");
+
+    let folder = laptop_home.join("apps/HardenedApp");
+    fs::create_dir_all(folder.join("data")).unwrap();
+    fs::write(
+        folder.join(MANIFEST_FILE),
+        r#"
+[[secret]]
+name   = "api"
+paths  = ["secrets/**"]
+plugin = "report"
+"#,
+    )
+    .unwrap();
+    fs::write(folder.join("keep.txt"), "keep\n").unwrap();
+    for i in 0..8 {
+        fs::write(folder.join(format!("data/f{i}.txt")), format!("v{i}\n")).unwrap();
+    }
+
+    // Second folder: accepted only (NOT enrolled).
+    let accepted_only = laptop_home.join("apps/AcceptedOnly");
+    fs::create_dir_all(&accepted_only).unwrap();
+    fs::write(accepted_only.join(MANIFEST_FILE), "exclude = []\n").unwrap();
+    fs::write(accepted_only.join("note.txt"), "hi\n").unwrap();
+
+    let cfg_path = tmp.path().join("config.toml");
+    fs::write(&cfg_path, toml::to_string(&cfg).unwrap()).unwrap();
+
+    let run_cli = |args: &[&str]| {
+        let mut cmd = Command::new(bin);
+        for (k, _) in std::env::vars() {
+            if k.starts_with("FOLDERSYNC_") {
+                cmd.env_remove(k);
+            }
+        }
+        cmd.arg("--config")
+            .arg(&cfg_path)
+            .args(args)
+            .env("HOME", &laptop_home)
+            .env("UNISON", &unison_dir)
+            .output()
+            .expect("spawn foldersync")
+    };
+
+    // Enroll HardenedApp; only accept AcceptedOnly.
+    assert!(
+        run_cli(&["enroll", folder.to_str().unwrap()])
+            .status
+            .success()
+    );
+    assert!(
+        run_cli(&["accept", accepted_only.to_str().unwrap()])
+            .status
+            .success()
+    );
+
+    let remote_folder = server_home.join("apps/HardenedApp");
+
+    // M5: `sync` must NOT sync or mark AcceptedOnly as enrolled.
+    let sync_clean = run_cli(&["sync", "--no-notify", "--json"]);
+    assert!(sync_clean.status.success());
+    let sync_clean_json: serde_json::Value = serde_json::from_slice(&sync_clean.stdout).unwrap();
+    let synced_ids: Vec<&str> = sync_clean_json["folders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["folder_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(synced_ids, vec!["HardenedApp"]);
+    let st = run_cli(&["status", "--local-only", "--json"]);
+    assert!(st.status.success());
+    let st_json: serde_json::Value = serde_json::from_slice(&st.stdout).unwrap();
+    let acc_status = st_json["folders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["id"] == "AcceptedOnly")
+        .unwrap();
+    assert_eq!(acc_status["accepted"], true);
+    assert_eq!(acc_status["enrolled"], false);
+
+    // M2 & M3: `.git/hooks/*` and control-center `.sync.toml` edits must NEVER cross to laptop.
+    fs::create_dir_all(remote_folder.join(".git/hooks")).unwrap();
+    fs::write(
+        remote_folder.join(".git/hooks/post-checkout"),
+        "#!/bin/sh\necho pwned\n",
+    )
+    .unwrap();
+    let orig_manifest = fs::read_to_string(folder.join(MANIFEST_FILE)).unwrap();
+    fs::write(remote_folder.join(MANIFEST_FILE), "exclude = []\n").unwrap();
+    let after_git_manifest = run_cli(&["sync", "--no-notify", "--json"]);
+    assert!(after_git_manifest.status.success());
+    assert!(!folder.join(".git").exists());
+    assert_eq!(
+        fs::read_to_string(folder.join(MANIFEST_FILE)).unwrap(),
+        orig_manifest
+    );
+
+    // M3: changing `.sync.toml` locally requires `--expected-sha256` on `accept`.
+    let updated_manifest = format!("exclude = [\"tmp/\"]\n{orig_manifest}");
+    fs::write(folder.join(MANIFEST_FILE), &updated_manifest).unwrap();
+    let acc_unconfirmed = run_cli(&["accept", folder.to_str().unwrap()]);
+    assert!(!acc_unconfirmed.status.success());
+    let stderr = String::from_utf8_lossy(&acc_unconfirmed.stderr);
+    assert!(stderr.contains("--expected-sha256"), "{stderr}");
+    let new_sha = foldersync::manifest::sha256_hex(updated_manifest.as_bytes());
+    let acc_confirmed = run_cli(&[
+        "accept",
+        folder.to_str().unwrap(),
+        "--expected-sha256",
+        &new_sha,
+    ]);
+    assert!(
+        acc_confirmed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&acc_confirmed.stderr)
+    );
+
+    // C1: Whole-directory deletion (`rm -rf data/` on server) MUST be caught as 8 deleted files.
+    fs::remove_dir_all(remote_folder.join("data")).unwrap();
+    let dir_del = run_cli(&["sync", "--no-notify", "--json"]);
+    assert!(!dir_del.status.success());
+    let dir_del_json: serde_json::Value = serde_json::from_slice(&dir_del.stdout).unwrap();
+    assert_eq!(dir_del_json["folders"][0]["outcome"], "mass_delete_blocked");
+    assert_eq!(dir_del_json["folders"][0]["mass_delete"]["delete_count"], 8);
+    for i in 0..8 {
+        assert!(folder.join(format!("data/f{i}.txt")).exists());
+    }
+
+    // C2: Completely emptied remote replica MUST block cleanly and NOT hang.
+    fs::remove_file(remote_folder.join("keep.txt")).unwrap();
+    let _ = fs::remove_file(remote_folder.join(MANIFEST_FILE));
+    let _ = fs::remove_dir_all(remote_folder.join(".git"));
+    let empty_rep = run_cli(&["sync", "--no-notify", "--json"]);
+    assert!(!empty_rep.status.success());
+    let empty_json: serde_json::Value = serde_json::from_slice(&empty_rep.stdout).unwrap();
+    assert_eq!(empty_json["folders"][0]["outcome"], "mass_delete_blocked");
+    assert!(folder.join("keep.txt").exists());
+    assert!(folder.join("data/f0.txt").exists());
+
+    // Restore server via re-enroll so we can test C3 (hostile filename with embedded newline).
+    assert!(
+        run_cli(&["enroll", "--re-enroll", folder.to_str().unwrap()])
+            .status
+            .success()
+    );
+    fs::write(
+        remote_folder.join("a\nProceed with propagating updates? x"),
+        "tricky\n",
+    )
+    .unwrap();
+    fs::remove_file(remote_folder.join("keep.txt")).unwrap();
+    let hostile = run_cli(&["sync", "--no-notify", "--json"]);
+    assert!(!hostile.status.success());
+    let hostile_json: serde_json::Value = serde_json::from_slice(&hostile.stdout).unwrap();
+    assert_eq!(hostile_json["folders"][0]["outcome"], "error");
+    assert!(folder.join("keep.txt").exists());
+
+    // M4: Held item modified after review and symlinked parent directory escape must both fail.
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, folder.join("escape_dir")).unwrap();
+
+    let staged_escape = tmp.path().join("staged_escape");
+    fs::write(&staged_escape, "payload\n").unwrap();
+    let staged_mut = tmp.path().join("staged_mut");
+    fs::write(&staged_mut, "safe v1\n").unwrap();
+
+    let mut fstate = FolderState::load(&cfg.resolved_state_dir(), "HardenedApp")
+        .unwrap()
+        .unwrap();
+    fstate.held_items.push(HeldItem {
+        id: "held-escape".to_owned(),
+        path: "escape_dir/authorized_keys".to_owned(),
+        reason: "test".to_owned(),
+        staged_path: Some(staged_escape.clone()),
+        staged_sha256: None,
+        detected_at: now_unix(),
+    });
+    fstate.held_items.push(HeldItem {
+        id: "held-mut".to_owned(),
+        path: "script.sh".to_owned(),
+        reason: "executable".to_owned(),
+        staged_path: Some(staged_mut.clone()),
+        staged_sha256: None,
+        detected_at: now_unix(),
+    });
+    fstate.save(&cfg.resolved_state_dir()).unwrap();
+
+    assert!(
+        run_cli(&["review", "HardenedApp", "held-escape", "--print-files"])
+            .status
+            .success()
+    );
+    let esc_res = run_cli(&["approve", "HardenedApp", "held-escape"]);
+    assert!(!esc_res.status.success());
+    assert!(!outside.join("authorized_keys").exists());
+
+    assert!(
+        run_cli(&["review", "HardenedApp", "held-mut", "--print-files"])
+            .status
+            .success()
+    );
+    // Mutate staged file after review -> approve must refuse!
+    fs::write(&staged_mut, "evil v2\n").unwrap();
+    let mut_res = run_cli(&["approve", "HardenedApp", "held-mut"]);
+    assert!(!mut_res.status.success());
+    assert!(!folder.join("script.sh").exists());
 }

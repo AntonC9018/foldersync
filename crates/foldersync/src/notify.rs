@@ -10,6 +10,7 @@ use review_view::{ensure_private_dir, sanitize_line, write_private_file};
 use serde::{Deserialize, Serialize};
 
 use crate::manifest::sha256_hex;
+use crate::status::acquire_state_lock;
 
 const NOTIFY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -83,6 +84,22 @@ pub fn notify_once_per_state(
     })
 }
 
+/// Escapes XML markup (`&`, `<`, `>`) and control characters for desktop notification bodies.
+#[must_use]
+pub fn escape_notification_body(body: &str) -> String {
+    let clean = sanitize_line(body, false);
+    let mut out = String::with_capacity(clean.len());
+    for ch in clean.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 fn notify_once_with(
     state_dir: &Path,
     summary: Option<&str>,
@@ -90,6 +107,7 @@ fn notify_once_with(
     urgency: Urgency,
     sender: impl FnOnce(&str, Urgency) -> bool,
 ) -> bool {
+    let _lock = acquire_state_lock(state_dir).ok();
     let record_path = state_dir.join("last-notification.json");
     let previous = fs::read_to_string(&record_path)
         .ok()
@@ -110,7 +128,7 @@ fn notify_once_with(
         return false;
     }
 
-    let clean = sanitize_line(body, false);
+    let clean = escape_notification_body(body);
     if !sender(&clean, urgency) {
         return false;
     }

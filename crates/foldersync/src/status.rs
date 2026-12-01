@@ -2,10 +2,11 @@
 //! (including missing secrets without invoking any credential plugin).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 
 use review_view::{ensure_private_dir, write_private_file};
+use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{Config, expand_tilde, folder_storage_key};
@@ -55,6 +56,22 @@ pub struct UnpushedWorkState {
     pub summary: String,
 }
 
+/// Acquires an exclusive advisory `flock` on `<state_dir>/.state.lock` to serialize
+/// read-modify-write updates to folder state, accepted manifests, and notification records.
+pub fn acquire_state_lock(state_dir: &Path) -> Result<File, SyncError> {
+    ensure_private_dir(state_dir)?;
+    let lock_path = state_dir.join(".state.lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    flock(&file, FlockOperation::LockExclusive)
+        .map_err(|e| SyncError::Io(std::io::Error::from_raw_os_error(e.raw_os_error())))?;
+    Ok(file)
+}
+
 /// An incoming file held for user review on the laptop (displayed and approved via the tray).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeldItem {
@@ -63,6 +80,8 @@ pub struct HeldItem {
     pub reason: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub staged_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged_sha256: Option<String>,
     pub detected_at: u64,
 }
 
@@ -317,7 +336,7 @@ pub fn read_status(
         };
         let accepted = accepted_by_id.get(&id);
         let manifest_path = path.join(MANIFEST_FILE);
-        let (on_disk_manifest, manifest_error, manifest_changed) =
+        let (_on_disk_manifest, manifest_error, manifest_changed) =
             match ValidatedManifest::load_file(&manifest_path) {
                 Ok(disk) => {
                     let changed = accepted.is_some_and(|acc| acc.manifest_sha256 != disk.sha256);
@@ -326,9 +345,8 @@ pub fn read_status(
                 Err(err) => (None, Some(err.to_string()), accepted.is_some()),
             };
 
-        let validated_for_secrets = accepted
-            .and_then(|a| a.to_validated().ok())
-            .or(on_disk_manifest);
+        // Never fall back to an unaccepted on-disk manifest when reporting secrets.
+        let validated_for_secrets = accepted.and_then(|a| a.to_validated().ok());
 
         let mut missing_secrets: BTreeMap<String, Vec<MissingSecret>> = BTreeMap::new();
         let mut secret_check_errors: BTreeMap<String, String> = BTreeMap::new();
@@ -396,7 +414,7 @@ pub fn read_status(
             id,
             path,
             rel_home,
-            enrolled: persisted.enrolled || accepted.is_some(),
+            enrolled: persisted.enrolled,
             accepted: accepted.is_some(),
             manifest_changed,
             manifest_error,
