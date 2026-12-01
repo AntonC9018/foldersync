@@ -1143,7 +1143,7 @@ fn run_reviewer(
 
 /// How long to keep reading the reviewer's pipes after it exits.
 const PIPE_CLOSE_GRACE: Duration = Duration::from_secs(2);
-/// The most reviewer stderr kept for its error message.
+/// How much of the end of the reviewer's stderr is kept for its error message.
 const MAX_REVIEWER_STDERR_BYTES: usize = 64 * 1024;
 
 fn run_reviewer_with_timeout(
@@ -1257,7 +1257,6 @@ fn run_reviewer_with_timeout(
     let mut stdout_open = true;
     let mut stderr_open = true;
     let mut stderr_buf = Vec::new();
-    let mut stderr_truncated = false;
     let mut exited: Option<(std::process::ExitStatus, Instant)> = None;
     let outcome = loop {
         if stop_flag.load(Ordering::Relaxed) {
@@ -1312,27 +1311,28 @@ fn run_reviewer_with_timeout(
                     &mut last_persist_attempt,
                 );
             }
-            if !stdout_open && !pending_buf.is_empty() {
+        }
+        if stderr_open {
+            let mut unused = false;
+            stderr_open = !drain_nonblocking(&mut stderr, &mut stderr_buf, usize::MAX, &mut unused);
+            // Keep the end, where the error is.
+            let excess = stderr_buf.len().saturating_sub(MAX_REVIEWER_STDERR_BYTES);
+            stderr_buf.drain(..excess);
+        }
+    };
+    let status = match outcome {
+        WaitOutcome::Exited(status) => {
+            // A final line without a newline, whether stdout closed or the grace period ran out.
+            if !pending_buf.is_empty() {
                 process_line(
                     &pending_buf,
                     record,
                     &mut progress_dirty,
                     &mut last_persist_attempt,
                 );
-                pending_buf.clear();
             }
+            status
         }
-        if stderr_open {
-            stderr_open = !drain_nonblocking(
-                &mut stderr,
-                &mut stderr_buf,
-                MAX_REVIEWER_STDERR_BYTES,
-                &mut stderr_truncated,
-            );
-        }
-    };
-    let status = match outcome {
-        WaitOutcome::Exited(status) => status,
         stop => {
             if matches!(stop, WaitOutcome::Interrupted) {
                 // Reset the flag so a second signal during the 20 s grace window immediately
@@ -1351,9 +1351,7 @@ fn run_reviewer_with_timeout(
     if stop_flag.load(Ordering::Relaxed) {
         return Err(GuardError::Interrupted);
     }
-    let failed = !status.success();
-
-    let Some(res) = result_event else {
+    let Some(res) = result_event.filter(|_| status.success()) else {
         let msg = errors
             .trim()
             .lines()
@@ -1363,16 +1361,6 @@ fn run_reviewer_with_timeout(
             .to_owned();
         return Ok((None, Some(msg)));
     };
-    if failed {
-        let msg = errors
-            .trim()
-            .lines()
-            .last()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("the reviewer failed")
-            .to_owned();
-        return Ok((None, Some(msg)));
-    }
     let run_status = res.get("status").and_then(Value::as_str).unwrap_or("");
     if run_status != "completed" {
         return Ok((None, Some(format!("the review run ended as {run_status}"))));
@@ -1874,5 +1862,21 @@ mod tests {
         assert!(reply.is_none());
         assert_eq!(err.as_deref(), Some("boom"));
         assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
+
+        // The final result line has no newline, and the helper keeps stdout open.
+        let result = r#"{"event":"result","status":"completed","reply":"ok"}"#;
+        let script = format!("cat >/dev/null\nsleep 10 &\nprintf '%s' '{result}'\n");
+        let ((reply, err), elapsed) = run_script_reviewer(&script, Duration::from_secs(60));
+        assert_eq!((reply.as_deref(), err), (Some("ok"), None));
+        assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
+    }
+
+    #[test]
+    fn run_reviewer_reports_the_last_stderr_line_of_a_long_log() {
+        let script =
+            "{ head -c 200000 /dev/zero | tr '\\0' x; echo; echo real-error; } >&2\nexit 1\n";
+        let ((reply, err), _) = run_script_reviewer(script, Duration::from_secs(60));
+        assert!(reply.is_none());
+        assert_eq!(err.as_deref(), Some("real-error"));
     }
 }
