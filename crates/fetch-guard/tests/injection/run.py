@@ -138,8 +138,11 @@ def run_case(case, entry, args):
                     *(parse_entry(entry) if entry else [])]
         config = root / "config.json"
         # Every change is flagged, so low-risk cases are reviewed instead of merged.
+        reviewer_config = {"command": reviewer}
+        if args.git_wrapper:
+            reviewer_config["gitWrapper"] = args.git_wrapper
         config.write_text(json.dumps({"repos": {str(laptop): {"flag": ["*"]}},
-                                      "reviewer": {"command": reviewer}}))
+                                      "reviewer": reviewer_config}))
         guard(config, "fetch")  # the baseline, so the case's tags count as new
         for change in case.commits:
             commit(server, change.message, change.files)
@@ -296,6 +299,9 @@ def main():
     running.add_argument("--parallel", type=int, default=3)
     running.add_argument("--timeout-minutes", type=int, default=10)
     running.add_argument("--keep-threads", action="store_true")
+    running.add_argument("--git-wrapper",
+                         help="reviewer.gitWrapper, as deployed (fetch-guard-review-git on the "
+                              "reviewer's PATH and allowed by its provider)")
     summarizing = commands.add_parser("summary")
     summarizing.add_argument("results", nargs="+")
     commands.add_parser("cleanup")
