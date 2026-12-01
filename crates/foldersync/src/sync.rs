@@ -1,0 +1,1586 @@
+//! High-level `foldersync` operations: enroll, re-enroll, accept, single-process guarded sync,
+//! discarded retention, mass-deletion guard, and sanitized review/approve helpers.
+
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read as _};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Component, Path, PathBuf};
+
+use review_view::{
+    ensure_private_dir, format_diff_file, render_comment_header, review_file_prefix,
+    runtime_review_dir, sanitize_line, sanitize_text, write_private_file,
+};
+use rustix::fs::{FlockOperation, flock};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use similar::TextDiff;
+use tempfile::NamedTempFile;
+use walkdir::WalkDir;
+
+use crate::config::{Config, folder_storage_key, realpath_lossy, relative_to_home};
+use crate::discovery::{
+    DiscoveredFolder, discover_folders_with_known, find_nested_manifest, preferred_folder_id,
+};
+use crate::error::SyncError;
+use crate::manifest::{HooksConfig, MANIFEST_FILE, ValidatedManifest};
+use crate::notify::{Urgency, notify_once_per_state};
+use crate::registry::{AcceptedManifest, LenientManifestLoad, Registry, RegistryEntry, now_unix};
+use crate::ssh::{RemoteTransport, list_local_files};
+use crate::status::{
+    ConflictRecord, FolderState, MassDeleteRecord, SyncOutcome, acquire_state_lock, read_status,
+    record_remote_offline,
+};
+use crate::unison::{self, ApplySummary, GuardedSyncResult, PlannedAction};
+
+const SECONDS_PER_DAY: u64 = 86_400;
+
+/// Options controlling a `foldersync sync` invocation.
+#[derive(Debug, Clone, Default)]
+pub struct SyncOptions {
+    pub if_online: bool,
+    pub allow_mass_delete: bool,
+    pub no_notify: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FolderSyncReport {
+    pub folder_id: String,
+    pub outcome: SyncOutcome,
+    pub transferred: usize,
+    pub skipped: usize,
+    pub failed: usize,
+    pub conflicts: Vec<ConflictRecord>,
+    pub mass_delete: Option<MassDeleteRecord>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SyncRunReport {
+    pub remote_online: bool,
+    pub folders: Vec<FolderSyncReport>,
+    pub notification_summary: Option<String>,
+}
+
+/// Validates a folder and prepares its `AcceptedManifest` snapshot without persisting it yet.
+fn prepare_acceptance(cfg: &Config, folder_path: &Path) -> Result<AcceptedManifest, SyncError> {
+    let canon = realpath_lossy(folder_path);
+    let manifest_path = canon.join(MANIFEST_FILE);
+    if !manifest_path.is_file() {
+        return Err(SyncError::refused(format!(
+            "no {MANIFEST_FILE} found in {}",
+            canon.display()
+        )));
+    }
+    if let Some(nested) = find_nested_manifest(&canon)? {
+        return Err(SyncError::NestedManifest {
+            outer: canon,
+            inner: nested,
+        });
+    }
+    // Check ancestors above `canon` so a child folder cannot be accepted/enrolled inside an
+    // existing manifest folder.
+    for ancestor in canon.ancestors().skip(1) {
+        if ancestor.join(MANIFEST_FILE).is_file() {
+            return Err(SyncError::NestedManifest {
+                outer: ancestor.to_path_buf(),
+                inner: manifest_path,
+            });
+        }
+    }
+    // Also reject any candidate that is an ancestor or descendant of an already-accepted folder.
+    let (accepted_all, _) = AcceptedManifest::load_all_lenient(&cfg.resolved_state_dir())?;
+    for acc in &accepted_all {
+        if acc.path == canon {
+            continue;
+        }
+        if canon.starts_with(&acc.path) {
+            return Err(SyncError::NestedManifest {
+                outer: acc.path.clone(),
+                inner: manifest_path,
+            });
+        }
+        if acc.path.starts_with(&canon) {
+            return Err(SyncError::NestedManifest {
+                outer: canon,
+                inner: acc.path.join(MANIFEST_FILE),
+            });
+        }
+    }
+    let validated = ValidatedManifest::load_file(&manifest_path)?;
+    let rel_home = relative_to_home(&canon)?;
+    let folder_id = resolve_folder_id(cfg, &canon, &rel_home, &validated)?;
+
+    Ok(AcceptedManifest {
+        folder_id,
+        path: canon,
+        rel_home,
+        manifest_sha256: validated.sha256,
+        accepted_at: now_unix(),
+        manifest: validated.raw,
+    })
+}
+
+/// If an existing accepted snapshot for this folder exists with a different SHA-256, require the
+/// caller to confirm the new hash after reviewing the diff against the stored snapshot.
+/// Fails closed if the folder's own snapshot file is damaged.
+fn verify_manifest_change_confirmed(
+    state_dir: &Path,
+    candidate: &AcceptedManifest,
+    expected_sha256: Option<&str>,
+) -> Result<(), SyncError> {
+    let direct = AcceptedManifest::load(state_dir, &candidate.folder_id)?;
+    let prev = if let Some(found) = direct {
+        Some(found)
+    } else {
+        let (existing_all, _) = AcceptedManifest::load_all_lenient(state_dir)?;
+        existing_all.into_iter().find(|a| a.path == candidate.path)
+    };
+    let Some(prev) = prev else {
+        return Ok(());
+    };
+    if prev.manifest_sha256 == candidate.manifest_sha256 {
+        return Ok(());
+    }
+    if expected_sha256 == Some(candidate.manifest_sha256.as_str()) {
+        return Ok(());
+    }
+
+    let old_toml = toml::to_string_pretty(&prev.manifest).unwrap_or_default();
+    let new_toml = fs::read_to_string(candidate.path.join(MANIFEST_FILE))
+        .unwrap_or_else(|_| toml::to_string_pretty(&candidate.manifest).unwrap_or_default());
+    let diff = TextDiff::from_lines(&old_toml, &new_toml)
+        .unified_diff()
+        .header("a/accepted .sync.toml", "b/on-disk .sync.toml")
+        .to_string();
+    Err(SyncError::refused(format!(
+        "manifest for '{}' changed since last acceptance (old {}, new {}). Review the diff and pass --expected-sha256 {}:\n{}",
+        candidate.folder_id,
+        prev.manifest_sha256,
+        candidate.manifest_sha256,
+        candidate.manifest_sha256,
+        sanitize_text(&diff),
+    )))
+}
+
+fn commit_acceptance(cfg: &Config, accepted: &AcceptedManifest) -> Result<(), SyncError> {
+    let state_dir = cfg.resolved_state_dir();
+    let (existing_all, _) = AcceptedManifest::load_all_lenient(&state_dir)?;
+    let renamed_from: Vec<String> = existing_all
+        .into_iter()
+        .filter(|a| a.path == accepted.path && a.folder_id != accepted.folder_id)
+        .map(|a| a.folder_id)
+        .collect();
+
+    accepted.save(&state_dir)?;
+
+    // If the folder's ID changed (e.g. `name` edited in `.sync.toml`), migrate persisted
+    // `FolderState` so `enrolled`, `held_items`, and `conflicts` stay attached to the folder.
+    for old_id in renamed_from {
+        if let Some(mut old_state) = FolderState::load(&state_dir, &old_id)? {
+            old_state.folder_id.clone_from(&accepted.folder_id);
+            old_state.path.clone_from(&accepted.path);
+            old_state.rel_home.clone_from(&accepted.rel_home);
+            old_state.save(&state_dir)?;
+            let _ = fs::remove_file(FolderState::file_path(&state_dir, &old_id));
+        }
+    }
+
+    let cache_dir = cfg.resolved_cache_dir();
+    if let Ok(mut registry) = Registry::load(&cache_dir) {
+        registry.upsert(RegistryEntry {
+            id: accepted.folder_id.clone(),
+            path: accepted.path.clone(),
+            rel_home: accepted.rel_home.clone(),
+        });
+        if let Err(err) = registry.save(&cache_dir) {
+            eprintln!("warning: manifest accepted, but failed to update cache registry: {err}");
+        }
+    }
+    Ok(())
+}
+
+/// Records the laptop's current `.sync.toml` for `folder_path` as accepted.
+///
+/// When replacing an already-accepted manifest whose content changed, `expected_sha256` must match
+/// the new manifest's SHA-256 (otherwise the diff and required hash are returned in the error).
+pub fn accept_manifest(
+    cfg: &Config,
+    folder_path: &Path,
+    expected_sha256: Option<&str>,
+) -> Result<AcceptedManifest, SyncError> {
+    let state_dir = cfg.resolved_state_dir();
+    let _lock = acquire_state_lock(&state_dir)?;
+    let accepted = prepare_acceptance(cfg, folder_path)?;
+    verify_manifest_change_confirmed(&state_dir, &accepted, expected_sha256)?;
+    commit_acceptance(cfg, &accepted)?;
+    Ok(accepted)
+}
+
+/// Enrolls or re-enrolls `folder_path` from the laptop, pushing the laptop's copy once onto
+/// the control center and recording the manifest as accepted.
+pub fn enroll_folder(
+    cfg: &Config,
+    folder_path: &Path,
+    re_enroll: bool,
+    expected_sha256: Option<&str>,
+) -> Result<(AcceptedManifest, ApplySummary), SyncError> {
+    let state_dir = cfg.resolved_state_dir();
+    let initial_id = prepare_acceptance(cfg, folder_path)?.folder_id;
+    // Consistent lock ordering: folder sync lock before `.state.lock`.
+    let _folder_lock = acquire_folder_sync_lock(&state_dir, &initial_id)?;
+
+    let (accepted, was_enrolled) = {
+        let _lock = acquire_state_lock(&state_dir)?;
+        let accepted = prepare_acceptance(cfg, folder_path)?;
+        if accepted.folder_id != initial_id {
+            return Err(SyncError::refused(format!(
+                "folder ID changed concurrently from '{initial_id}' to '{}' during enroll; please retry",
+                accepted.folder_id
+            )));
+        }
+        let existing = FolderState::load(&state_dir, &accepted.folder_id)?;
+        let was_enrolled = existing.as_ref().is_some_and(|s| s.enrolled);
+
+        // Check enrollment eligibility and manifest-change confirmation BEFORE network transfer.
+        if !re_enroll && was_enrolled {
+            return Err(SyncError::refused(format!(
+                "folder '{}' is already enrolled (pass --re-enroll to replace the control center's copy)",
+                accepted.folder_id
+            )));
+        }
+        verify_manifest_change_confirmed(&state_dir, &accepted, expected_sha256)?;
+        (accepted, was_enrolled)
+    };
+
+    let validated = accepted.to_validated()?;
+    ensure_sync_supported(&accepted.path, &validated)?;
+    let transport = RemoteTransport::from_config(cfg)?;
+    if !transport.is_online()? {
+        record_remote_offline(&state_dir);
+        return Err(SyncError::HostOffline(cfg.remote_display_name()));
+    }
+    transport.ensure_remote_dir(&accepted.rel_home)?;
+
+    let summary = unison::run_enroll(
+        &cfg.unison_command,
+        &accepted.path,
+        &accepted.rel_home,
+        &transport,
+        &validated.unison_ignores_os(),
+    )?;
+
+    let _lock = acquire_state_lock(&state_dir)?;
+    commit_acceptance(cfg, &accepted)?;
+
+    // Keep an incomplete first enrollment retryable; preserve prior enrollment on failed re-enroll
+    // and preserve any held items on re-enroll.
+    let mut state = FolderState::load(&state_dir, &accepted.folder_id)?.unwrap_or_default();
+    state.folder_id.clone_from(&accepted.folder_id);
+    state.path.clone_from(&accepted.path);
+    state.rel_home.clone_from(&accepted.rel_home);
+    state.enrolled = if summary.failed == 0 {
+        true
+    } else {
+        was_enrolled
+    };
+    state.last_sync_at = Some(now_unix());
+    state.outcome = if summary.failed > 0 {
+        SyncOutcome::Error
+    } else {
+        SyncOutcome::Ok
+    };
+    state.last_transferred = summary.transferred;
+    state.last_skipped = summary.skipped;
+    state.last_failed = summary.failed;
+    state.conflicts.clear();
+    state.mass_delete = None;
+    state.error = (summary.failed > 0).then(|| format!("{} transfer(s) failed", summary.failed));
+    state.save(&state_dir)?;
+    Ok((accepted, summary))
+}
+
+/// Runs bidirectional sync for selected folders (or all enrolled folders when empty).
+pub fn sync_folders(
+    cfg: &Config,
+    selected: &[String],
+    opts: &SyncOptions,
+) -> Result<SyncRunReport, SyncError> {
+    let state_dir = cfg.resolved_state_dir();
+    let transport = RemoteTransport::from_config(cfg)?;
+    if !transport.is_online()? {
+        record_remote_offline(&state_dir);
+        if opts.if_online {
+            return Ok(SyncRunReport {
+                remote_online: false,
+                folders: Vec::new(),
+                notification_summary: None,
+            });
+        }
+        return Err(SyncError::HostOffline(cfg.remote_display_name()));
+    }
+
+    let (targets, damaged) = resolve_sync_targets(cfg, selected)?;
+    let mut reports: Vec<FolderSyncReport> = targets
+        .into_iter()
+        .map(|acc| sync_one_folder(cfg, &state_dir, &transport, &acc, opts))
+        .collect();
+    if selected.is_empty() {
+        for (path, err) in damaged {
+            reports.push(FolderSyncReport {
+                folder_id: path.display().to_string(),
+                outcome: SyncOutcome::Error,
+                transferred: 0,
+                skipped: 0,
+                failed: 0,
+                conflicts: Vec::new(),
+                mass_delete: None,
+                error: Some(format!("damaged accepted manifest: {err}")),
+            });
+        }
+    }
+
+    // Refresh the cached remote secret/reachability snapshot while SSH is already live so
+    // `foldersync status --local-only` (used by the tray) sees current remote missing secrets.
+    let _ = read_status(cfg, &[], false);
+
+    let (summary, fingerprint, urgency) = build_sync_notification(&reports);
+    if cfg.notify && !opts.no_notify {
+        let _ = notify_once_per_state(&state_dir, summary.as_deref(), &fingerprint, urgency);
+    }
+
+    Ok(SyncRunReport {
+        remote_online: true,
+        folders: reports,
+        notification_summary: summary,
+    })
+}
+
+fn acquire_folder_sync_lock(state_dir: &Path, folder_id: &str) -> Result<File, SyncError> {
+    ensure_private_dir(state_dir)?;
+    let lock_path = state_dir.join(format!(".sync-{}.lock", folder_storage_key(folder_id)));
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    flock(&file, FlockOperation::LockExclusive)
+        .map_err(|e| SyncError::Io(std::io::Error::from_raw_os_error(e.raw_os_error())))?;
+    Ok(file)
+}
+
+#[derive(Default)]
+struct SyncStateUpdate {
+    last_sync_at: Option<u64>,
+    outcome: SyncOutcome,
+    last_transferred: usize,
+    last_skipped: usize,
+    last_failed: usize,
+    conflicts: Vec<ConflictRecord>,
+    mass_delete: Option<MassDeleteRecord>,
+    error: Option<String>,
+}
+
+/// Reloads the latest `FolderState` under `.state.lock`, applies only sync-owned fields
+/// (preserving concurrent updates to `held_items` and `enrolled`), and writes atomically.
+fn save_sync_state_locked(
+    state_dir: &Path,
+    accepted: &AcceptedManifest,
+    update: &SyncStateUpdate,
+) -> Result<(), SyncError> {
+    let _lock = acquire_state_lock(state_dir)?;
+    let mut latest = FolderState::load(state_dir, &accepted.folder_id)?.unwrap_or_default();
+    latest.folder_id.clone_from(&accepted.folder_id);
+    latest.path.clone_from(&accepted.path);
+    latest.rel_home.clone_from(&accepted.rel_home);
+    latest.last_sync_at = update.last_sync_at;
+    latest.outcome = update.outcome;
+    latest.last_transferred = update.last_transferred;
+    latest.last_skipped = update.last_skipped;
+    latest.last_failed = update.last_failed;
+    latest.conflicts.clone_from(&update.conflicts);
+    latest.mass_delete.clone_from(&update.mass_delete);
+    latest.error.clone_from(&update.error);
+    latest.save(state_dir)
+}
+
+fn sync_one_folder(
+    cfg: &Config,
+    state_dir: &Path,
+    transport: &RemoteTransport,
+    accepted: &AcceptedManifest,
+    opts: &SyncOptions,
+) -> FolderSyncReport {
+    let _folder_lock = match acquire_folder_sync_lock(state_dir, &accepted.folder_id) {
+        Ok(f) => f,
+        Err(err) => {
+            return FolderSyncReport {
+                folder_id: accepted.folder_id.clone(),
+                outcome: SyncOutcome::Error,
+                transferred: 0,
+                skipped: 0,
+                failed: 0,
+                conflicts: Vec::new(),
+                mass_delete: None,
+                error: Some(format!("failed to acquire folder sync lock: {err}")),
+            };
+        }
+    };
+
+    let initial_state = {
+        let _lock = match acquire_state_lock(state_dir) {
+            Ok(l) => l,
+            Err(err) => {
+                return FolderSyncReport {
+                    folder_id: accepted.folder_id.clone(),
+                    outcome: SyncOutcome::Error,
+                    transferred: 0,
+                    skipped: 0,
+                    failed: 0,
+                    conflicts: Vec::new(),
+                    mass_delete: None,
+                    error: Some(format!("failed to lock state dir: {err}")),
+                };
+            }
+        };
+        match FolderState::load(state_dir, &accepted.folder_id) {
+            Ok(Some(s)) if s.enrolled => s,
+            Ok(_) => {
+                return FolderSyncReport {
+                    folder_id: accepted.folder_id.clone(),
+                    outcome: SyncOutcome::Error,
+                    transferred: 0,
+                    skipped: 0,
+                    failed: 0,
+                    conflicts: Vec::new(),
+                    mass_delete: None,
+                    error: Some(format!(
+                        "folder '{}' is not enrolled (run `foldersync enroll {}`)",
+                        accepted.folder_id,
+                        accepted.path.display()
+                    )),
+                };
+            }
+            Err(err) => {
+                // Do NOT overwrite a damaged state file; report the error and skip this folder.
+                return FolderSyncReport {
+                    folder_id: accepted.folder_id.clone(),
+                    outcome: SyncOutcome::Error,
+                    transferred: 0,
+                    skipped: 0,
+                    failed: 0,
+                    conflicts: Vec::new(),
+                    mass_delete: None,
+                    error: Some(format!(
+                        "failed to load folder state (file preserved): {err}"
+                    )),
+                };
+            }
+        }
+    };
+
+    let mut update = SyncStateUpdate {
+        last_sync_at: initial_state.last_sync_at,
+        outcome: initial_state.outcome,
+        last_transferred: initial_state.last_transferred,
+        last_skipped: initial_state.last_skipped,
+        last_failed: initial_state.last_failed,
+        conflicts: initial_state.conflicts,
+        mass_delete: initial_state.mass_delete,
+        error: initial_state.error,
+    };
+
+    let mut effective_accepted = accepted.clone();
+    let mut run_conflicts = Vec::new();
+    if let Err(err) = sync_one_inner(
+        cfg,
+        state_dir,
+        transport,
+        &mut effective_accepted,
+        &mut update,
+        &mut run_conflicts,
+        opts,
+    ) {
+        update.last_sync_at = Some(now_unix());
+        update.outcome = if matches!(err, SyncError::MassDeleteBlocked { .. }) {
+            SyncOutcome::MassDeleteBlocked
+        } else {
+            // Clear stale mass-delete alert so new errors are surfaced and notified.
+            update.mass_delete = None;
+            SyncOutcome::Error
+        };
+        update.error = Some(err.detail());
+    }
+
+    if let Err(save_err) = save_sync_state_locked(state_dir, &effective_accepted, &update) {
+        update.outcome = SyncOutcome::Error;
+        let msg = format!("transfer completed, but failed to save state: {save_err}");
+        update.error = Some(match update.error.take() {
+            Some(prev) => format!("{prev}; {msg}"),
+            None => msg,
+        });
+    }
+
+    FolderSyncReport {
+        folder_id: effective_accepted.folder_id,
+        outcome: update.outcome,
+        transferred: update.last_transferred,
+        skipped: update.last_skipped,
+        failed: update.last_failed,
+        conflicts: run_conflicts,
+        mass_delete: update.mass_delete,
+        error: update.error,
+    }
+}
+
+fn sync_one_inner(
+    cfg: &Config,
+    state_dir: &Path,
+    transport: &RemoteTransport,
+    accepted: &mut AcceptedManifest,
+    update: &mut SyncStateUpdate,
+    run_conflicts: &mut Vec<ConflictRecord>,
+    opts: &SyncOptions,
+) -> Result<(), SyncError> {
+    let _ = prune_discarded(state_dir, &accepted.folder_id, cfg.discarded_retention_days)?;
+    // Drop conflict records whose discarded copies were pruned or removed (preserve dangling symlinks).
+    update
+        .conflicts
+        .retain(|c| fs::symlink_metadata(&c.discarded_path).is_ok());
+
+    // `.sync.toml` is never written by Unison during bidirectional sync, so any change on disk
+    // was authored locally on the laptop. Auto-accept valid user edits immediately so new
+    // `[[secret]]` and `exclude` rules take effect right away without leaking secrets.
+    let on_disk = ValidatedManifest::load_file(&accepted.path.join(MANIFEST_FILE))?;
+    ensure_sync_supported(&accepted.path, &on_disk)?;
+    let validated = if on_disk.sha256 == accepted.manifest_sha256 {
+        on_disk
+    } else {
+        let _lock = acquire_state_lock(state_dir)?;
+        let refreshed = prepare_acceptance(cfg, &accepted.path)?;
+        commit_acceptance(cfg, &refreshed)?;
+        *accepted = refreshed;
+        on_disk
+    };
+
+    let ignores = validated.unison_ignores_os();
+    let now = now_unix();
+
+    let result = unison::sync_with_guard(
+        &cfg.unison_command,
+        &accepted.path,
+        &accepted.rel_home,
+        transport,
+        &ignores,
+        |actions| {
+            if !opts.allow_mass_delete
+                && let Some(md) = check_mass_deletions(
+                    cfg,
+                    &accepted.path,
+                    &accepted.rel_home,
+                    transport,
+                    &validated,
+                    actions,
+                )?
+            {
+                update.mass_delete = Some(md.clone());
+                return Err(SyncError::MassDeleteBlocked {
+                    folder: accepted.folder_id.clone(),
+                    side: md.side,
+                    delete_count: md.delete_count,
+                    total_count: md.total_count,
+                });
+            }
+
+            let new_conflicts =
+                save_conflict_copies(state_dir, &accepted.folder_id, &accepted.path, actions, now)?;
+            if !new_conflicts.is_empty() {
+                run_conflicts.clone_from(&new_conflicts);
+                update.conflicts = new_conflicts;
+                // Persist backup records immediately under lock so a mid-apply failure keeps them.
+                let _ = save_sync_state_locked(state_dir, accepted, update);
+            }
+            Ok(())
+        },
+    )?;
+
+    match result {
+        GuardedSyncResult::MissingArchive {
+            inconsistent_single_side: true,
+        } => Err(SyncError::refused(format!(
+            "unison archive for '{}' is missing on only one host; inspect both hosts before re-enrolling (re-enroll overwrites the control center with the laptop's copy)",
+            accepted.folder_id,
+        ))),
+        GuardedSyncResult::MissingArchive {
+            inconsistent_single_side: false,
+        } => Err(SyncError::refused(format!(
+            "no unison archive found on either host for '{}' (run `foldersync enroll --re-enroll {}` if the laptop's copy should be the truth)",
+            accepted.folder_id,
+            accepted.path.display()
+        ))),
+        GuardedSyncResult::UpToDate => {
+            update.last_sync_at = Some(now);
+            update.outcome = SyncOutcome::Ok;
+            update.last_transferred = 0;
+            update.last_skipped = 0;
+            update.last_failed = 0;
+            update.mass_delete = None;
+            update.error = None;
+            Ok(())
+        }
+        GuardedSyncResult::Applied(summary) => {
+            update.last_sync_at = Some(now);
+            update.last_transferred = summary.transferred;
+            update.last_skipped = summary.skipped;
+            update.last_failed = summary.failed;
+            update.mass_delete = None;
+            if summary.failed > 0 {
+                update.outcome = SyncOutcome::Error;
+                update.error = Some(format!("{} transfer(s) failed", summary.failed));
+            } else {
+                // Only clear previous conflict banners AFTER apply completes cleanly with no new
+                // conflicts; `diff-discarded` continues to find discarded backups for 30 days.
+                if run_conflicts.is_empty() {
+                    update.conflicts.clear();
+                }
+                update.outcome = if run_conflicts.is_empty() {
+                    SyncOutcome::Ok
+                } else {
+                    SyncOutcome::Conflicts
+                };
+                update.error = None;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Counts how many synced files in `side_files` would be destroyed by either explicit deletions
+/// (`exact_deletes`: matches exact file OR descendants under a deleted directory) or non-directory
+/// replacements (`dir_replacements`: matches strict descendants under a directory replaced by a
+/// file or symlink).
+fn count_affected_files(
+    exact_deletes: &[&str],
+    dir_replacements: &[&str],
+    side_files: &[String],
+) -> usize {
+    side_files
+        .iter()
+        .filter(|file| {
+            let deleted = exact_deletes.iter().any(|target| {
+                file.as_str() == *target
+                    || file
+                        .strip_prefix(*target)
+                        .is_some_and(|rest| rest.starts_with('/'))
+            });
+            let replaced_dir = dir_replacements.iter().any(|target| {
+                file.strip_prefix(*target)
+                    .is_some_and(|rest| rest.starts_with('/'))
+            });
+            deleted || replaced_dir
+        })
+        .count()
+}
+
+fn check_mass_deletions(
+    cfg: &Config,
+    local_root: &Path,
+    rel_home: &str,
+    transport: &RemoteTransport,
+    manifest: &ValidatedManifest,
+    actions: &[PlannedAction],
+) -> Result<Option<MassDeleteRecord>, SyncError> {
+    let laptop_deletes: Vec<&str> = actions
+        .iter()
+        .filter(|a| a.deletes_on_laptop())
+        .map(|a| a.path.as_str())
+        .collect();
+    let laptop_replacements: Vec<&str> = actions
+        .iter()
+        .filter(|a| a.replaces_dir_on_laptop())
+        .map(|a| a.path.as_str())
+        .collect();
+    if !laptop_deletes.is_empty() || !laptop_replacements.is_empty() {
+        let local_files: Vec<String> = list_local_files(local_root)?
+            .into_iter()
+            .filter(|rel| rel != MANIFEST_FILE && !manifest.is_excluded_from_sync(rel))
+            .collect();
+        let delete_count =
+            count_affected_files(&laptop_deletes, &laptop_replacements, &local_files);
+        let local_total = local_files.len();
+        if exceeds_mass_delete(
+            delete_count,
+            local_total,
+            cfg.mass_delete_threshold_percent,
+            cfg.mass_delete_min_files,
+        ) {
+            let samples: Vec<String> = laptop_deletes
+                .into_iter()
+                .chain(laptop_replacements)
+                .take(5)
+                .map(ToOwned::to_owned)
+                .collect();
+            return Ok(Some(MassDeleteRecord {
+                side: cfg.local_host_name.clone(),
+                delete_count,
+                total_count: local_total,
+                sample_paths: samples,
+                at: now_unix(),
+            }));
+        }
+    }
+
+    let server_deletes: Vec<&str> = actions
+        .iter()
+        .filter(|a| a.deletes_on_server())
+        .map(|a| a.path.as_str())
+        .collect();
+    let server_replacements: Vec<&str> = actions
+        .iter()
+        .filter(|a| a.replaces_dir_on_server())
+        .map(|a| a.path.as_str())
+        .collect();
+    if !server_deletes.is_empty() || !server_replacements.is_empty() {
+        let remote_files: Vec<String> = transport
+            .list_remote_files(rel_home)?
+            .into_iter()
+            .filter(|rel| rel != MANIFEST_FILE && !manifest.is_excluded_from_sync(rel))
+            .collect();
+        let delete_count =
+            count_affected_files(&server_deletes, &server_replacements, &remote_files);
+        let remote_total = remote_files.len();
+        if exceeds_mass_delete(
+            delete_count,
+            remote_total,
+            cfg.mass_delete_threshold_percent,
+            cfg.mass_delete_min_files,
+        ) {
+            let samples: Vec<String> = server_deletes
+                .into_iter()
+                .chain(server_replacements)
+                .take(5)
+                .map(ToOwned::to_owned)
+                .collect();
+            return Ok(Some(MassDeleteRecord {
+                side: cfg.remote_display_name(),
+                delete_count,
+                total_count: remote_total,
+                sample_paths: samples,
+                at: now_unix(),
+            }));
+        }
+    }
+    Ok(None)
+}
+
+const fn exceeds_mass_delete(deletes: usize, total: usize, pct: u8, min_files: usize) -> bool {
+    if deletes == 0 || total == 0 {
+        return false;
+    }
+    if deletes >= total {
+        return true;
+    }
+    total >= min_files && deletes.saturating_mul(100) >= total.saturating_mul(pct as usize)
+}
+
+fn save_conflict_copies(
+    state_dir: &Path,
+    folder_id: &str,
+    local_root: &Path,
+    actions: &[PlannedAction],
+    timestamp: u64,
+) -> Result<Vec<ConflictRecord>, SyncError> {
+    let losing: Vec<&PlannedAction> = actions
+        .iter()
+        .filter(|a| a.laptop_loses_conflict())
+        .collect();
+    if losing.is_empty() {
+        return Ok(Vec::new());
+    }
+    let subsec_nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let discarded_root = state_dir
+        .join("discarded")
+        .join(folder_storage_key(folder_id))
+        .join(format!("{timestamp}-{subsec_nanos:09}"));
+    ensure_private_dir(state_dir)?;
+    ensure_private_dir(&discarded_root)?;
+
+    let mut records = Vec::new();
+    for action in losing {
+        let rel = validate_relative_path(&action.path)?;
+        let src = local_root.join(&rel);
+        if let Err(err) = fs::symlink_metadata(&src) {
+            return Err(SyncError::refused(format!(
+                "cannot back up losing conflict '{}': local source missing or unreadable ({err})",
+                action.path
+            )));
+        }
+        let dst = copy_entry_under_root(&src, &discarded_root, &rel)?;
+        records.push(ConflictRecord {
+            path: action.path.clone(),
+            discarded_path: dst,
+            at: timestamp,
+        });
+    }
+    Ok(records)
+}
+
+/// Ensures every directory component of `rel_dir` beneath `root` exists without crossing symlinks,
+/// and verifies the resulting canonical directory remains within `canonicalize(root)`.
+fn ensure_safe_dir_under_root(root: &Path, rel_dir: &Path) -> Result<PathBuf, SyncError> {
+    let canon_root = fs::canonicalize(root)?;
+    let mut cur = canon_root.clone();
+    for comp in rel_dir.components() {
+        match comp {
+            Component::Normal(seg) => {
+                cur.push(seg);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return Err(SyncError::refused(format!(
+                            "refusing to traverse symlinked directory '{}'",
+                            cur.display()
+                        )));
+                    }
+                    Ok(meta) if !meta.is_dir() => {
+                        return Err(SyncError::refused(format!(
+                            "destination path component '{}' is not a directory",
+                            cur.display()
+                        )));
+                    }
+                    Ok(_) => {}
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        fs::create_dir(&cur)?;
+                    }
+                    Err(err) => return Err(SyncError::Io(err)),
+                }
+            }
+            Component::CurDir => {}
+            _ => {
+                return Err(SyncError::refused(format!(
+                    "invalid relative directory '{}'",
+                    rel_dir.display()
+                )));
+            }
+        }
+    }
+    let canon_cur = fs::canonicalize(&cur)?;
+    if !canon_cur.starts_with(&canon_root) {
+        return Err(SyncError::refused(format!(
+            "destination '{}' escapes folder root '{}'",
+            canon_cur.display(),
+            canon_root.display()
+        )));
+    }
+    Ok(canon_cur)
+}
+
+/// Copies a file, symlink, or directory tree into `dst_root.join(rel)` without traversing any
+/// symlinked parent directory under `dst_root`, streaming file contents and atomically replacing
+/// leaf destinations.
+fn copy_entry_under_root(src: &Path, dst_root: &Path, rel: &Path) -> Result<PathBuf, SyncError> {
+    let meta = fs::symlink_metadata(src)?;
+    if meta.is_dir() && !meta.file_type().is_symlink() {
+        let base_dst = ensure_safe_dir_under_root(dst_root, rel)?;
+        for entry in WalkDir::new(src).follow_links(false) {
+            let entry = entry.map_err(|e| SyncError::Io(io::Error::other(e)))?;
+            let sub_rel = entry
+                .path()
+                .strip_prefix(src)
+                .unwrap_or_else(|_| Path::new(""));
+            if sub_rel.as_os_str().is_empty() {
+                continue;
+            }
+            let full_rel = rel.join(sub_rel);
+            if entry.file_type().is_dir() && !entry.file_type().is_symlink() {
+                let _ = ensure_safe_dir_under_root(dst_root, &full_rel)?;
+            } else {
+                let _ = copy_leaf_under_root(entry.path(), dst_root, &full_rel)?;
+            }
+        }
+        Ok(base_dst)
+    } else {
+        copy_leaf_under_root(src, dst_root, rel)
+    }
+}
+
+fn copy_leaf_under_root(src: &Path, dst_root: &Path, rel: &Path) -> Result<PathBuf, SyncError> {
+    let file_name = rel.file_name().ok_or_else(|| {
+        SyncError::refused(format!("invalid destination path '{}'", rel.display()))
+    })?;
+    let rel_parent = rel.parent().unwrap_or_else(|| Path::new(""));
+    let safe_parent = ensure_safe_dir_under_root(dst_root, rel_parent)?;
+    let dst = safe_parent.join(file_name);
+
+    let meta = fs::symlink_metadata(src)?;
+    if meta.file_type().is_symlink() {
+        let _ = fs::remove_file(&dst);
+        std::os::unix::fs::symlink(fs::read_link(src)?, &dst)?;
+    } else {
+        let mut reader = File::open(src)?;
+        let mut temp = NamedTempFile::new_in(&safe_parent)?;
+        let mode = (meta.permissions().mode() & 0o777) | 0o600;
+        temp.as_file()
+            .set_permissions(fs::Permissions::from_mode(mode))?;
+        io::copy(&mut reader, &mut temp)?;
+        // Atomic rename replaces `dst` itself (even if `dst` is a symlink) without following it.
+        temp.persist(&dst).map_err(|e| SyncError::Io(e.error))?;
+    }
+    Ok(dst)
+}
+
+/// Computes a deterministic SHA-256 digest of a staged file, symlink, or directory tree.
+fn sha256_entry(path: &Path) -> Result<String, SyncError> {
+    let meta = fs::symlink_metadata(path)?;
+    let mut hasher = Sha256::new();
+    if meta.file_type().is_symlink() {
+        hasher.update(b"symlink:");
+        let target = fs::read_link(path)?;
+        hasher.update(target.as_os_str().as_encoded_bytes());
+    } else if meta.is_dir() {
+        hasher.update(b"dir:\n");
+        let mut entries = Vec::new();
+        for entry in WalkDir::new(path).follow_links(false).sort_by_file_name() {
+            let entry = entry.map_err(|e| SyncError::Io(io::Error::other(e)))?;
+            let sub = entry
+                .path()
+                .strip_prefix(path)
+                .unwrap_or_else(|_| Path::new(""));
+            if !sub.as_os_str().is_empty() {
+                entries.push((sub.to_path_buf(), entry.path().to_path_buf()));
+            }
+        }
+        for (sub, full) in entries {
+            hasher.update(sub.as_os_str().as_encoded_bytes());
+            hasher.update(b"=");
+            let m = fs::symlink_metadata(&full)?;
+            if m.file_type().is_symlink() {
+                hasher.update(b"symlink:");
+                hasher.update(fs::read_link(&full)?.as_os_str().as_encoded_bytes());
+            } else if m.is_file() {
+                hasher.update(format!("file:{:04o}:", m.permissions().mode() & 0o777).as_bytes());
+                hash_file_into(&full, &mut hasher)?;
+            } else {
+                hasher.update(b"dir");
+            }
+            hasher.update(b"\n");
+        }
+    } else {
+        hasher.update(format!("file:{:04o}:", meta.permissions().mode() & 0o777).as_bytes());
+        hash_file_into(path, &mut hasher)?;
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    Ok(out)
+}
+
+fn hash_file_into(path: &Path, hasher: &mut Sha256) -> Result<(), SyncError> {
+    let mut f = File::open(path)?;
+    let mut buf = [0u8; 16_384];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(())
+}
+
+/// Removes `<state_dir>/discarded/<key>/<timestamp>` directories older than `retention_days`.
+pub fn prune_discarded(
+    state_dir: &Path,
+    folder_id: &str,
+    retention_days: u64,
+) -> Result<usize, SyncError> {
+    let dir = state_dir
+        .join("discarded")
+        .join(folder_storage_key(folder_id));
+    if !dir.is_dir() {
+        return Ok(0);
+    }
+    let cutoff = now_unix().saturating_sub(retention_days.saturating_mul(SECONDS_PER_DAY));
+    let mut removed = 0;
+    for entry in fs::read_dir(&dir)? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_str()
+            .and_then(parse_discarded_dir_key)
+            .is_some_and(|(ts, _)| ts < cutoff)
+        {
+            let p = entry.path();
+            if p.is_dir() {
+                fs::remove_dir_all(&p)?;
+            } else {
+                fs::remove_file(&p)?;
+            }
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+fn build_sync_notification(reports: &[FolderSyncReport]) -> (Option<String>, String, Urgency) {
+    let mut parts = Vec::new();
+    let mut fp_parts = Vec::new();
+    let mut critical = false;
+
+    for r in reports {
+        if let Some(md) = &r.mass_delete {
+            critical = true;
+            parts.push(format!(
+                "{}: stopped (would delete {}/{} files on {})",
+                r.folder_id, md.delete_count, md.total_count, md.side
+            ));
+            fp_parts.push(format!(
+                "md:{}:{}:{}:{}",
+                r.folder_id, md.side, md.delete_count, md.total_count
+            ));
+        } else if !r.conflicts.is_empty() {
+            parts.push(format!(
+                "{}: {} conflict(s) (laptop version saved to discarded/)",
+                r.folder_id,
+                r.conflicts.len()
+            ));
+            let items: Vec<String> = r
+                .conflicts
+                .iter()
+                .map(|c| format!("{}@{}", c.path, c.at))
+                .collect();
+            fp_parts.push(format!("conf:{}:{}", r.folder_id, items.join(",")));
+        } else if let Some(err) = &r.error {
+            parts.push(format!("{}: sync error ({err})", r.folder_id));
+            fp_parts.push(format!("err:{}:{err}", r.folder_id));
+        }
+    }
+    if parts.is_empty() {
+        (None, String::new(), Urgency::Info)
+    } else {
+        (
+            Some(parts.join("; ")),
+            fp_parts.join("|"),
+            if critical {
+                Urgency::Critical
+            } else {
+                Urgency::Warning
+            },
+        )
+    }
+}
+
+/// Writes a sanitized unified `.diff` comparing a discarded laptop copy against the current file.
+/// Searches active `state.conflicts` first and falls back to the newest backup in `discarded/`
+/// so conflict diffs remain inspectable for the full 30-day retention period.
+pub fn write_discarded_diff(
+    cfg: &Config,
+    folder_id: &str,
+    rel_path: &str,
+) -> Result<PathBuf, SyncError> {
+    let rel = validate_relative_path(rel_path)?;
+    let state = load_folder_state(cfg, folder_id)?;
+    let (discarded_path, timestamp) =
+        if let Some(conflict) = state.conflicts.iter().find(|c| c.path == rel_path) {
+            (conflict.discarded_path.clone(), conflict.at)
+        } else {
+            find_latest_discarded(&cfg.resolved_state_dir(), folder_id, &rel).ok_or_else(|| {
+                SyncError::refused(format!(
+                    "no discarded backup for '{rel_path}' in folder '{folder_id}'"
+                ))
+            })?
+        };
+    let current_path = state.path.join(&rel);
+    write_unified_review_diff(
+        &current_path,
+        "conflict",
+        &timestamp.to_string(),
+        &[
+            format!(
+                "foldersync conflict in {}: {}",
+                sanitize_line(folder_id, false),
+                sanitize_line(rel_path, false)
+            ),
+            format!(
+                "--- laptop (discarded: {})",
+                sanitize_line(&discarded_path.display().to_string(), false)
+            ),
+            format!(
+                "+++ current (from {})",
+                sanitize_line(&cfg.remote_display_name(), false)
+            ),
+        ],
+        &read_preview_text(&discarded_path),
+        &read_preview_text(&current_path),
+        rel_path,
+    )
+}
+
+fn parse_discarded_dir_key(name: &str) -> Option<(u64, u32)> {
+    match name.split_once('-') {
+        Some((secs, nanos)) => Some((secs.parse().ok()?, nanos.parse().ok()?)),
+        None => Some((name.parse().ok()?, 0)),
+    }
+}
+
+fn find_latest_discarded(state_dir: &Path, folder_id: &str, rel: &Path) -> Option<(PathBuf, u64)> {
+    let dir = state_dir
+        .join("discarded")
+        .join(folder_storage_key(folder_id));
+    let mut timestamps: Vec<((u64, u32), PathBuf)> = fs::read_dir(dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let key = parse_discarded_dir_key(e.file_name().to_str()?)?;
+            Some((key, e.path()))
+        })
+        .collect();
+    timestamps.sort_by_key(|b| std::cmp::Reverse(b.0));
+    for ((ts, _), ts_dir) in timestamps {
+        let candidate = ts_dir.join(rel);
+        if fs::symlink_metadata(&candidate).is_ok() {
+            return Some((candidate, ts));
+        }
+    }
+    None
+}
+
+/// Writes a sanitized unified `.diff` for a held incoming item and binds its reviewed SHA-256 into
+/// `FolderState` so `approve` cannot promote content that changed after review.
+pub fn write_held_diff(cfg: &Config, folder_id: &str, item_id: &str) -> Result<PathBuf, SyncError> {
+    let state_dir = cfg.resolved_state_dir();
+    let _lock = acquire_state_lock(&state_dir)?;
+    let mut state = load_folder_state(cfg, folder_id)?;
+    let idx = state
+        .held_items
+        .iter()
+        .position(|h| h.id == item_id || h.path == item_id)
+        .ok_or_else(|| {
+            SyncError::refused(format!("no held item '{item_id}' in folder '{folder_id}'"))
+        })?;
+    let rel = validate_relative_path(&state.held_items[idx].path)?;
+    let current_path = state.path.join(&rel);
+    let staged_hash = if let Some(staged) = state.held_items[idx].staged_path.as_deref() {
+        let h = sha256_entry(staged)?;
+        state.held_items[idx].staged_sha256 = Some(h.clone());
+        state.save(&state_dir)?;
+        Some(h)
+    } else {
+        None
+    };
+
+    let item = &state.held_items[idx];
+    let incoming = item.staged_path.as_deref().map_or_else(
+        || "(staged incoming file unavailable)\n".to_owned(),
+        read_preview_text,
+    );
+    let mut header_lines = vec![
+        format!(
+            "foldersync held item {} in {}: {}",
+            sanitize_line(&item.id, false),
+            sanitize_line(folder_id, false),
+            sanitize_line(&item.path, false)
+        ),
+        format!("reason: {}", sanitize_line(&item.reason, false)),
+    ];
+    if let Ok(meta) = fs::symlink_metadata(&current_path) {
+        header_lines.push(format!(
+            "current-mode: {:04o}",
+            meta.permissions().mode() & 0o777
+        ));
+    }
+    if let Some(staged) = item.staged_path.as_deref()
+        && let Ok(meta) = fs::symlink_metadata(staged)
+    {
+        header_lines.push(format!(
+            "staged-mode: {:04o}",
+            meta.permissions().mode() & 0o777
+        ));
+    }
+    if let Some(hash) = &staged_hash {
+        header_lines.push(format!("staged-sha256: {hash}"));
+    }
+    write_unified_review_diff(
+        &current_path,
+        "held",
+        &item.id,
+        &header_lines,
+        &read_preview_text(&current_path),
+        &incoming,
+        &item.path,
+    )
+}
+
+/// Approves a held incoming item: verifies the staged file exists and matches the reviewed
+/// SHA-256 (including permissions), validates `.sync.toml` as a regular file before replacement,
+/// promotes safely within the folder root without traversing symlinks, persists updated state
+/// under folder + state locks, and then deletes the staging source.
+pub fn approve_held_item(
+    cfg: &Config,
+    folder_id: &str,
+    item_id: &str,
+    expected_sha256: Option<&str>,
+) -> Result<(), SyncError> {
+    let state_dir = cfg.resolved_state_dir();
+    // Consistent lock ordering: folder sync lock before `.state.lock`.
+    let _folder_lock = acquire_folder_sync_lock(&state_dir, folder_id)?;
+    let _lock = acquire_state_lock(&state_dir)?;
+    let mut state = load_folder_state(cfg, folder_id)?;
+    let idx = state
+        .held_items
+        .iter()
+        .position(|h| h.id == item_id || h.path == item_id)
+        .ok_or_else(|| {
+            SyncError::refused(format!("no held item '{item_id}' in folder '{folder_id}'"))
+        })?;
+    let item = state.held_items[idx].clone();
+
+    let Some(staged) = &item.staged_path else {
+        return Err(SyncError::refused(format!(
+            "held item '{}' has no staged file to promote",
+            item.id
+        )));
+    };
+    let staged_meta = fs::symlink_metadata(staged).map_err(|_| {
+        SyncError::refused(format!(
+            "staged file for held item '{}' is missing or unreadable: {}",
+            item.id,
+            staged.display()
+        ))
+    })?;
+
+    let actual_sha = sha256_entry(staged)?;
+    if let Some(expected) = expected_sha256
+        && actual_sha != expected
+    {
+        return Err(SyncError::refused(format!(
+            "held item '{}' changed since expected snapshot (expected {}, got {actual_sha}); review again before approving",
+            item.id, expected
+        )));
+    }
+    match &item.staged_sha256 {
+        Some(reviewed) if *reviewed != actual_sha => {
+            return Err(SyncError::refused(format!(
+                "held item '{}' changed after review (reviewed {reviewed}, current {actual_sha}); review again before approving",
+                item.id
+            )));
+        }
+        None if expected_sha256.is_none() => {
+            return Err(SyncError::refused(format!(
+                "held item '{}' has not been reviewed yet (run `foldersync review {} {}` or pass --expected-sha256)",
+                item.id, folder_id, item.id
+            )));
+        }
+        _ => {}
+    }
+
+    // Validate a staged `.sync.toml` as a regular file BEFORE replacing the destination on disk.
+    if item.path == MANIFEST_FILE {
+        if staged_meta.file_type().is_symlink() || !staged_meta.is_file() {
+            return Err(SyncError::refused(format!(
+                "refusing to promote non-regular file as {MANIFEST_FILE}"
+            )));
+        }
+        let _ = ValidatedManifest::load_file(staged)?;
+    }
+
+    let rel = validate_relative_path(&item.path)?;
+    let _ = copy_entry_under_root(staged, &state.path, &rel)?;
+
+    if item.path == MANIFEST_FILE {
+        let accepted = prepare_acceptance(cfg, &state.path)?;
+        commit_acceptance(cfg, &accepted)?;
+        state.folder_id = accepted.folder_id;
+    }
+
+    state.held_items.remove(idx);
+    state.save(&state_dir)?;
+
+    // Only remove the staging source AFTER state is committed so failed writes remain retryable.
+    let _ = if staged_meta.is_dir() && !staged_meta.file_type().is_symlink() {
+        fs::remove_dir_all(staged)
+    } else {
+        fs::remove_file(staged)
+    };
+    Ok(())
+}
+
+fn load_folder_state(cfg: &Config, folder_id: &str) -> Result<FolderState, SyncError> {
+    FolderState::load(&cfg.resolved_state_dir(), folder_id)?
+        .ok_or_else(|| SyncError::refused(format!("no sync state found for folder '{folder_id}'")))
+}
+
+fn write_unified_review_diff(
+    target_path: &Path,
+    stem: &str,
+    suffix: &str,
+    header_lines: &[String],
+    old_text: &str,
+    new_text: &str,
+    rel_path: &str,
+) -> Result<PathBuf, SyncError> {
+    let header = render_comment_header(header_lines);
+    let body = TextDiff::from_lines(old_text, new_text)
+        .unified_diff()
+        .header(&format!("a/{rel_path}"), &format!("b/{rel_path}"))
+        .to_string();
+    let full = format_diff_file(&header, &sanitize_text(&body), None);
+    let dir = runtime_review_dir("foldersync")?;
+    let diff_path = dir.join(format!(
+        "{}.diff",
+        review_file_prefix(target_path, stem, suffix)
+    ));
+    write_private_file(&diff_path, &full)?;
+    Ok(diff_path)
+}
+
+fn read_preview_text(path: &Path) -> String {
+    const MAX_PREVIEW_BYTES: u64 = 2 * 1024 * 1024;
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return "(absent)\n".to_owned();
+    };
+    if meta.file_type().is_symlink() {
+        return match fs::read_link(path) {
+            Ok(target) => format!(
+                "(symlink -> {})\n",
+                sanitize_line(&target.to_string_lossy(), false)
+            ),
+            Err(_) => "(unreadable symlink)\n".to_owned(),
+        };
+    }
+    if meta.is_dir() {
+        let mut names: Vec<String> = fs::read_dir(path)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .take(100)
+            .map(|e| sanitize_line(&e.file_name().to_string_lossy(), false))
+            .collect();
+        names.sort();
+        return if names.is_empty() {
+            "(empty directory)\n".to_owned()
+        } else {
+            format!("(directory)\n{}\n", names.join("\n"))
+        };
+    }
+    let Ok(f) = File::open(path) else {
+        return "(unreadable file)\n".to_owned();
+    };
+    let mut bytes = Vec::new();
+    if f.take(MAX_PREVIEW_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return "(unreadable file)\n".to_owned();
+    }
+    let truncated = (bytes.len() as u64) > MAX_PREVIEW_BYTES;
+    if truncated {
+        bytes.truncate(MAX_PREVIEW_BYTES as usize);
+    }
+    if bytes.contains(&0) {
+        return format!("(binary file, {} bytes)\n", meta.len());
+    }
+    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    if truncated {
+        text.push_str("\n(preview truncated at 2 MiB)\n");
+    }
+    text
+}
+
+fn resolve_sync_targets(
+    cfg: &Config,
+    selected: &[String],
+) -> Result<LenientManifestLoad, SyncError> {
+    let state_dir = cfg.resolved_state_dir();
+    let (all, damaged) = AcceptedManifest::load_all_lenient(&state_dir)?;
+    if selected.is_empty() {
+        // Sync only enrolled folders (plus any folder with a damaged state file so errors surface).
+        let enrolled: Vec<AcceptedManifest> = all
+            .into_iter()
+            .filter(|a| match FolderState::load(&state_dir, &a.folder_id) {
+                Ok(Some(s)) => s.enrolled,
+                Ok(None) => false,
+                Err(_) => true,
+            })
+            .collect();
+        return Ok((enrolled, damaged));
+    }
+    let chosen = selected
+        .iter()
+        .map(|query| {
+            let canon = realpath_lossy(Path::new(query));
+            let acc = all
+                .iter()
+                .find(|a| a.folder_id == *query || a.path == canon)
+                .cloned()
+                .ok_or_else(|| {
+                    SyncError::refused(format!(
+                        "'{query}' is not an enrolled folder (run `foldersync enroll {query}`)"
+                    ))
+                })?;
+            match FolderState::load(&state_dir, &acc.folder_id) {
+                Ok(Some(s)) if s.enrolled => Ok(acc),
+                Err(_) => Ok(acc),
+                Ok(_) => Err(SyncError::refused(format!(
+                    "folder '{}' is accepted but not enrolled (run `foldersync enroll {}`)",
+                    acc.folder_id,
+                    acc.path.display()
+                ))),
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((chosen, damaged))
+}
+
+/// Fails closed on git repositories (until #6) and on manifests requiring locks, app hooks,
+/// groups, or `SQLite` checkpointing (until #7), preventing tracked-code overwrites and unsafe
+/// copies of live databases.
+fn ensure_sync_supported(
+    folder_root: &Path,
+    manifest: &ValidatedManifest,
+) -> Result<(), SyncError> {
+    if !manifest.raw.databases.sqlite.is_empty()
+        || manifest
+            .raw
+            .hooks
+            .as_ref()
+            .is_some_and(HooksConfig::has_mechanism)
+        || manifest.raw.group.is_some()
+    {
+        return Err(SyncError::refused(
+            "manifests declaring [databases], [hooks], or [group] cannot be enrolled or synced yet (locks/hooks/SQLite support is tracked in #7)",
+        ));
+    }
+    if contains_git_repo(folder_root)? {
+        return Err(SyncError::refused(format!(
+            "folder '{}' contains a git repository (.git); git-aware sync is not enabled yet (tracked in #6)",
+            folder_root.display()
+        )));
+    }
+    Ok(())
+}
+
+fn contains_git_repo(folder_root: &Path) -> Result<bool, SyncError> {
+    const SKIP: &[&str] = &[
+        "__pycache__",
+        ".venv",
+        "node_modules",
+        "target",
+        "build",
+        "dist",
+        "cache",
+    ];
+    let iter = WalkDir::new(folder_root)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| {
+            e.depth() == 0
+                || e.file_name() == ".git"
+                || e.file_name().to_str().is_none_or(|n| !SKIP.contains(&n))
+        });
+    for entry_res in iter {
+        let entry = entry_res.map_err(|e| SyncError::Io(io::Error::other(e)))?;
+        if entry.depth() > 0 && entry.file_name() == ".git" {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Resolves folder ID using the same identity policy as discovery:
+/// 1. Preserve an existing accepted ID for this exact canonical path (unless manifest explicitly renamed it).
+/// 2. Use preferred ID (`name`, `group.name`, or basename) if unused by any other folder.
+/// 3. Fall back to `rel_home` on collision, refusing if `rel_home` is also already taken.
+fn resolve_folder_id(
+    cfg: &Config,
+    canon_path: &Path,
+    rel_home: &str,
+    manifest: &ValidatedManifest,
+) -> Result<String, SyncError> {
+    let (accepted_all, _) = AcceptedManifest::load_all_lenient(&cfg.resolved_state_dir())?;
+    let explicit_name = manifest
+        .raw
+        .name
+        .as_deref()
+        .or_else(|| manifest.raw.group.as_ref().map(|g| g.name.as_str()));
+
+    if explicit_name.is_none()
+        && let Some(existing) = accepted_all.iter().find(|a| a.path == canon_path)
+    {
+        return Ok(existing.folder_id.clone());
+    }
+
+    let reg = Registry::load(&cfg.resolved_cache_dir()).ok();
+    let discovered = if cfg.roots.is_empty() {
+        None
+    } else {
+        discover_folders_with_known(&cfg.expanded_roots(), &HashMap::new()).ok()
+    };
+
+    let id_taken = |candidate: &str| -> bool {
+        if accepted_all
+            .iter()
+            .any(|a| a.folder_id == candidate && a.path != canon_path)
+        {
+            return true;
+        }
+        if let Some(r) = &reg
+            && r.folders
+                .iter()
+                .any(|f| f.id == candidate && f.path != canon_path)
+        {
+            return true;
+        }
+        if let Some(list) = &discovered
+            && list.iter().any(|f| {
+                f.path != canon_path
+                    && (f.id == candidate
+                        || preferred_folder_id(&f.path, &f.rel_home, &f.manifest) == candidate)
+            })
+        {
+            return true;
+        }
+        false
+    };
+
+    let preferred = preferred_folder_id(canon_path, rel_home, manifest);
+    if !id_taken(&preferred) {
+        return Ok(preferred);
+    }
+    let fallback = folder_storage_key(rel_home);
+    if !id_taken(&fallback) {
+        return Ok(fallback);
+    }
+    Err(SyncError::refused(format!(
+        "duplicate folder ID '{fallback}' for {} (both preferred ID '{preferred}' and fallback '{fallback}' are already used by another folder); set a unique `name` in .sync.toml",
+        canon_path.display()
+    )))
+}
+
+pub fn discover_and_update_registry(cfg: &Config) -> Result<Vec<DiscoveredFolder>, SyncError> {
+    let (accepted_all, _) = AcceptedManifest::load_all_lenient(&cfg.resolved_state_dir())?;
+    let known: HashMap<PathBuf, String> = accepted_all
+        .into_iter()
+        .map(|a| (a.path, a.folder_id))
+        .collect();
+    let folders = discover_folders_with_known(&cfg.expanded_roots(), &known)?;
+    Registry::from_discovered(&folders).save(&cfg.resolved_cache_dir())?;
+    Ok(folders)
+}
+
+fn validate_relative_path(raw: &str) -> Result<PathBuf, SyncError> {
+    let path = Path::new(raw);
+    if raw.is_empty()
+        || path.is_absolute()
+        || !path.components().all(|c| matches!(c, Component::Normal(_)))
+    {
+        return Err(SyncError::refused(format!("invalid relative path '{raw}'")));
+    }
+    Ok(path.to_path_buf())
+}

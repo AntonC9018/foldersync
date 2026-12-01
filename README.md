@@ -1,24 +1,36 @@
 # foldersync
 
-This repository currently contains `fetch-guard`, a Linux tool that fetches project repositories
-and merges only low-risk or reviewed commits. It is intended to grow into tools for syncing
-stateful folders and safely handling code and credentials between a trusted laptop and a potentially
-compromised server. The broader system design is in [docs/design.md](docs/design.md).
+Tools for syncing stateful folders and safely handling code and credentials between a trusted
+laptop and a potentially compromised server. The full design is in
+[docs/design.md](docs/design.md).
+
+This workspace currently provides:
+
+- `foldersync`: syncs stateful folders over OpenSSH and Unison, validates `.sync.toml` manifests,
+  emits unified Unison ignores and Restic excludes, preserves losing laptop conflict copies in
+  `discarded/`, guards against mass deletions, exports accepted `[[secret]]` rules via
+  `foldersync secrets --json`, and ships hourly systemd user units.
+- `foldersync-tray`: shared StatusNotifierItem indicator for `fetch-guard`, `foldersync`, and
+  lockdown's `status.json` pending rows.
+- `fetch-guard`: fetches project repositories and merges only low-risk or reviewed commits.
 
 ## Develop
 
 Enter the Rust development shell with `nix develop`, then run:
 
 ```sh
+cargo run -p foldersync -- --help
+cargo run -p foldersync-tray -- --help
 cargo run -p fetch-guard -- --help
 cargo test --workspace
 ```
 
-The flake provides `packages.<system>.fetch-guard` and `packages.<system>.fetch-guard-t3`.
-The latter enables the optional `t3` feature; configurations using `t3StateDb` or
-`fetch-guard t3-review` need that build. The default config path is
-`$XDG_CONFIG_HOME/fetch-guard/config.json`, falling back to
-`$HOME/.config/fetch-guard/config.json`. `reviewer.timeoutMinutes` defaults to 30 and accepts values
-from 1 to 1440; keep any timeout passed to the reviewer at or below this limit.
+The flake provides `foldersync`, `foldersync-tray`, `foldersync-tray-kde` (optional KDE Plasma
+integration via `--features kde`), `fetch-guard`, `fetch-guard-t3` (optional `t3` feature for
+`t3StateDb` and `fetch-guard t3-review`), and `fetch-guard-review-git`.
+
+For `fetch-guard`, the default config path is `$XDG_CONFIG_HOME/fetch-guard/config.json`, falling
+back to `$HOME/.config/fetch-guard/config.json`. `reviewer.timeoutMinutes` defaults to 30 and
+accepts values from 1 to 1440; keep any timeout passed to the reviewer at or below this limit.
 
 License: MIT.

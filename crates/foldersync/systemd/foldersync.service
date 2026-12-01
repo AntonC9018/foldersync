@@ -1,0 +1,7 @@
+[Unit]
+Description=Sync enrolled folders with the control center
+
+[Service]
+Type=oneshot
+TimeoutStartSec=45min
+ExecStart=foldersync sync --if-online
