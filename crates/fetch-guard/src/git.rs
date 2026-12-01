@@ -865,6 +865,10 @@ fn format_git_cmd(repo_path: &Path, args: &[&str]) -> String {
 mod tests {
     use super::*;
 
+    /// Far beyond a 200 ms timeout even on a loaded machine, yet well short of the 30 s a
+    /// surviving grandchild holds a pipe (or forever, for a flood that starves the deadline).
+    const KILLED_WITHIN: Duration = Duration::from_secs(15);
+
     #[test]
     fn timeout_kills_process_group_including_grandchild_holding_stdout() {
         let mut cmd = Command::new("sh");
@@ -873,7 +877,7 @@ mod tests {
         let out = run_command_captured(&mut cmd, Some(Duration::from_millis(200))).unwrap();
         assert!(out.timed_out);
         assert!(
-            start.elapsed() < Duration::from_secs(3),
+            start.elapsed() < KILLED_WITHIN,
             "timed out command took too long: {:?}",
             start.elapsed()
         );
@@ -973,7 +977,7 @@ mod tests {
         assert!(out.timed_out, "expected command to time out");
         assert!(out.truncated, "expected stdout to be marked truncated");
         assert!(
-            start.elapsed() < Duration::from_secs(5),
+            start.elapsed() < KILLED_WITHIN,
             "flooded pipe starved timeout check: {:?}",
             start.elapsed()
         );
