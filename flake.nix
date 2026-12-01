@@ -21,7 +21,9 @@
           ./crates/review-view
           ./crates/fetch-guard/Cargo.toml
           ./crates/fetch-guard/src
+          ./crates/fetch-guard/review-git.sh
           ./crates/fetch-guard/tests/scenario.rs
+          ./crates/fetch-guard/tests/review_git.rs
         ];
       };
 
