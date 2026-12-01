@@ -1,18 +1,22 @@
 # Read-only git for the fetch guard's LLM reviewer (docs/fetch-guard.md). Provider allow rules
 # pre-approve this one command, so it runs only while fetch-guard holds a review grant for the
-# current repository, and it refuses flags that write files or run configured commands.
+# current repository, and it refuses flags that write files, run configured commands, or read
+# files outside the repository.
 #
 # Usage: fetch-guard-review-git <subcommand> [args...]
 
 read_only=(status log diff show rev-parse rev-list merge-base ls-tree ls-files cat-file blame
   shortlog describe name-rev show-ref)
-# Long options (and every unambiguous abbreviation git accepts) that write, execute, or (with
-# --no-index) read files outside the repository.
+# Long options (and every unambiguous abbreviation git accepts) that write, execute, or read
+# files outside the repository. `--verbose` is for `status`, whose verbose diff runs textconv.
 refused=(--output --ext-diff --textconv --filters --exec --exec-path --upload-pack
-  --show-signature --no-index)
-# Signature verification runs the configured gpg.program; it is also disabled below.
-no_verify=(-c log.showSignature=false -c gpg.program=false -c gpg.openpgp.program=false
-  -c gpg.ssh.program=false -c gpg.x509.program=false)
+  --show-signature --no-index --submodule --contents --ignore-revs-file --verbose)
+# Short options, alone or bundled, refused per subcommand.
+declare -A refused_short=([blame]=S [status]=v)
+# Signature checks run gpg.program, and submodule diffs ignore --no-ext-diff.
+safe_config=(-c core.fsmonitor=false -c log.showSignature=false -c gpg.program=false
+  -c gpg.openpgp.program=false -c gpg.ssh.program=false -c gpg.x509.program=false
+  -c diff.submodule=short)
 
 die() {
   printf 'fetch-guard-review-git: %s\n' "$1" >&2
@@ -20,13 +24,21 @@ die() {
 }
 
 sub="${1:-}"
-[[ " ${read_only[*]} " == *" $sub "* ]] || die "allowed subcommands: ${read_only[*]}"
+allowed=""
+for name in "${read_only[@]}"; do
+  [[ "$sub" == "$name" ]] && allowed=1
+done
+[[ -n "$allowed" ]] || die "allowed subcommands: ${read_only[*]}"
 shift
 
+short="${refused_short[$sub]:-}"
 for arg in "$@"; do
   [[ "$arg" == -- ]] && break
   # Format placeholders %G? %GS %GK ... request signature verification.
   [[ "$arg" == *%G* ]] && die "signature placeholders are not allowed"
+  if [[ -n "$short" && "$arg" == -[!-]* && "$arg" == *["$short"]* ]]; then
+    die "$arg is not allowed for $sub"
+  fi
   [[ "$arg" == --?* ]] || continue
   name="${arg%%=*}"
   for bad in "${refused[@]}"; do
@@ -37,6 +49,16 @@ done
 export GIT_OPTIONAL_LOCKS=0
 top="$(git -c core.fsmonitor=false rev-parse --show-toplevel)" || die "not inside a git repository"
 top="$(realpath -- "$top")"
+
+# `git diff` compares two files outside the repository (--no-index) whenever a path argument
+# leaves the working tree, so every non-option argument must resolve inside it.
+if [[ "$sub" == diff ]]; then
+  for arg in "$@"; do
+    [[ "$arg" == -* ]] && continue
+    resolved="$(realpath -m -- "$arg")"
+    [[ "$resolved" == "$top" || "$resolved" == "$top"/* ]] || die "$arg is outside the repository"
+  done
+fi
 
 # The same directory as fetch-guard's review_dir().
 if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
@@ -56,7 +78,7 @@ for grant in "$grants"/*; do
 done
 [[ -n "$granted" ]] || die "no fetch-guard review is running for $top"
 
-git=(git --no-pager -c core.fsmonitor=false "${no_verify[@]}")
+git=(git --no-pager "${safe_config[@]}")
 case "$sub" in
   log | diff | show) exec "${git[@]}" "$sub" --no-ext-diff --no-textconv "$@" ;;
   blame) exec "${git[@]}" "$sub" --no-textconv "$@" ;;
