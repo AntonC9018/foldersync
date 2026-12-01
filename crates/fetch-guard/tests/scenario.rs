@@ -1375,6 +1375,12 @@ fn user_colour_and_log_format_do_not_blind_prechecks() {
             text.contains("\nAuthor: "),
             "{file} lost the default log format"
         );
+        assert!(
+            !text
+                .lines()
+                .any(|l| l.starts_with("commit ") && l.contains('(')),
+            "{file} shows ref decorations"
+        );
     }
     e.cli_full(
         &["review-llm", laptop.to_str().unwrap()],
@@ -1384,6 +1390,21 @@ fn user_colour_and_log_format_do_not_blind_prechecks() {
     );
     let llm = e.status_json(&e.project)["llm"].clone();
     assert_eq!(llm["verdict"], "suspicious");
+    let prechecks = llm["prechecks"].as_array().unwrap();
+    assert!(
+        prechecks.iter().any(|f| f["path"] == "package.json"
+            && f["concern"]
+                .as_str()
+                .unwrap()
+                .contains("tells a reader to ignore its instructions")),
+        "colour hid the steering text: {prechecks:?}"
+    );
+    assert!(
+        !prechecks
+            .iter()
+            .any(|f| f["concern"].as_str().unwrap().contains("U+001B")),
+        "colour escapes reached the pre-checks: {prechecks:?}"
+    );
 }
 
 #[test]
