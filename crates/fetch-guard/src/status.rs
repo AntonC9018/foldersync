@@ -519,8 +519,8 @@ fn default_global_attributes_path() -> PathBuf {
 }
 
 /// Fingerprints Git's effective attribute inputs (`info/attributes`, `core.attributesFile` /
-/// global attributes, and worktree `.gitattributes` files) so cached per-commit binary flags
-/// invalidate whenever attributes change.
+/// global attributes, worktree `.gitattributes` files, and each diff driver's `binary` setting)
+/// so cached per-commit binary flags invalidate whenever they change.
 fn attributes_fingerprint(repo: &Repo) -> String {
     let mut hasher = Sha256::new();
     if let Ok(out) = repo.run_raw(
@@ -546,6 +546,17 @@ fn attributes_fingerprint(repo: &Repo) -> String {
             PathBuf::from(o.stdout.trim())
         });
     hash_optional_file(&mut hasher, "global", &global_attr);
+
+    // `diff.<driver>.binary` turns a path's diff driver binary without touching any attributes.
+    hasher.update(b"diff-drivers\0");
+    if let Ok(out) = repo.run_raw(
+        &["config", "-z", "--get-regexp", r"^diff\..*\.binary$"],
+        None,
+        &[],
+    ) {
+        hasher.update(out.stdout.as_bytes());
+    }
+    hasher.update([0]);
 
     if let Ok(out) = repo.run_raw(
         &[

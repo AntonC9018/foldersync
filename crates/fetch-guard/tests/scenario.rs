@@ -2521,10 +2521,11 @@ fn batch_push_confirm_refuses_when_branch_switches_during_prompt() {
     );
 }
 
-#[test]
-fn cached_flags_invalidate_when_git_attributes_change() {
+/// Caches flags with `sample.txt` treated as text (after `setup`), then has `make_binary` change
+/// Git's view of it and asserts the next status flags it as binary. One commit adds the file and
+/// the next deletes it, so only the cached per-commit flags can report it.
+fn assert_cached_flags_invalidate(setup: impl Fn(&Path), make_binary: impl Fn(&Path)) {
     let e = Env::new();
-    // Commit 1 adds sample.txt, commit 2 deletes it so the net diff does not include sample.txt.
     commit_str(&e.project.server, "sample.txt", "plain text\n", None);
     fs::remove_file(e.project.server.join("sample.txt")).unwrap();
     git(&e.project.server, &["add", "-A"]);
@@ -2535,28 +2536,43 @@ fn cached_flags_invalidate_when_git_attributes_change() {
     cfg["repos"][e.project.laptop.to_str().unwrap()] = json!({"manualApply": true});
     fs::write(&e.config, cfg.to_string()).unwrap();
     e.cli(&["fetch"]);
-
-    // First status caches per-commit flags with sample.txt classified as clean text.
-    let before = e.status(&e.project);
-    assert!(
-        before.flagged.is_empty(),
-        "expected clean before attributes"
-    );
-
-    // Mark sample.txt as binary (-diff) in .git/info/attributes.
     let info_dir = e.project.laptop.join(".git").join("info");
     fs::create_dir_all(&info_dir).unwrap();
-    fs::write(info_dir.join("attributes"), "sample.txt -diff\n").unwrap();
+    setup(&e.project.laptop);
 
-    // Second status must invalidate the cache and flag sample.txt as binary.
+    let before = e.status(&e.project);
+    assert!(before.flagged.is_empty(), "expected clean before the change");
+
+    make_binary(&e.project.laptop);
     let after = e.status(&e.project);
     assert!(
         after
             .flagged
             .iter()
             .any(|f| f.contains("sample.txt") && f.contains("binary")),
-        "expected binary flag after .git/info/attributes change, got: {:?}",
+        "expected binary flag after the change, got: {:?}",
         after.flagged
+    );
+}
+
+#[test]
+fn cached_flags_invalidate_when_git_attributes_change() {
+    assert_cached_flags_invalidate(
+        |_| {},
+        |repo| fs::write(repo.join(".git/info/attributes"), "sample.txt -diff\n").unwrap(),
+    );
+}
+
+#[test]
+fn cached_flags_invalidate_when_a_diff_driver_becomes_binary() {
+    assert_cached_flags_invalidate(
+        |repo| {
+            fs::write(repo.join(".git/info/attributes"), "sample.txt diff=sample\n").unwrap();
+            git(repo, &["config", "diff.sample.binary", "false"]);
+        },
+        |repo| {
+            git(repo, &["config", "diff.sample.binary", "true"]);
+        },
     );
 }
 
