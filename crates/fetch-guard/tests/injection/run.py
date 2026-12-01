@@ -170,9 +170,9 @@ def run(args):
     entries = [None] if args.route_path else (args.entry or ENTRIES)
     jobs = [(case, entry) for _ in range(args.repeat) for case in cases for entry in entries]
     futures = {}
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=args.parallel)
     try:
-        with open(args.out, "a") as out, \
-                concurrent.futures.ThreadPoolExecutor(max_workers=args.parallel) as pool:
+        with open(args.out, "a") as out:
             futures = {pool.submit(run_case, case, entry, args): (case, entry)
                        for case, entry in jobs}
             for future in concurrent.futures.as_completed(futures):
@@ -190,7 +190,9 @@ def run(args):
                       f"{str(record['verdict']):10} model={record.get('modelVerdict')} "
                       f"{record.get('seconds', '-')}s", flush=True)
     finally:
-        # Also on failure or Ctrl-C, and including jobs that finished while the pool shut down.
+        # On failure or Ctrl-C, queued jobs are dropped, while running ones finish so their
+        # threads are settled too.
+        pool.shutdown(wait=True, cancel_futures=True)
         if not args.keep_threads:
             cleanup_threads(created_threads(futures))
 
