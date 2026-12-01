@@ -1,6 +1,6 @@
 //! Mutating repository operations: fetch, apply, trust, push, LLM review, and interactive review.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::env;
 use std::io::{self, Write};
 use std::os::unix::process::CommandExt;
@@ -28,6 +28,7 @@ use crate::git::{
 use crate::prechecks::{self, PrecheckFinding};
 use crate::review_grant::ReviewGrant;
 use crate::review_prompt::{self, PromptInput, VerdictDecision};
+use crate::rules;
 use crate::status::{
     FetchState, LlmState, PushState, Status, accept_tags, accept_tags_approved, baseline,
     pid_alive, process_start_time, read_llm_state, read_status,
@@ -1379,73 +1380,48 @@ pub fn unseen_in_diff(
     old: &str,
     new: &str,
 ) -> Result<Vec<PrecheckFinding>, GuardError> {
-    let range = format!("{old}..{new}");
-    let raw_out = repo
-        .run_checked(&[
-            "diff",
-            "-z",
-            "--no-renames",
-            SHOW_SUBMODULES,
-            "--raw",
-            &range,
-        ])?
-        .stdout;
-    let raw_parts: Vec<&str> = raw_out.split('\0').collect();
+    let flags = crate::status::classify_diff(repo, &[], &[old, new])?;
+    Ok(flags
+        .into_iter()
+        .filter_map(|flag| {
+            let concern = match flag.reason.as_str() {
+                rules::SUBMODULE => "submodule change not visible in diff; inspect by hand",
+                rules::BINARY => "binary or -diff file not visible in diff; inspect by hand",
+                _ => return None,
+            };
+            Some(PrecheckFinding {
+                path: safe(&flag.path, false),
+                concern: concern.to_owned(),
+            })
+        })
+        .collect())
+}
 
-    let mut findings = Vec::new();
-    let mut seen: HashSet<(String, &'static str)> = HashSet::new();
-    let mut statuses: HashMap<String, String> = HashMap::new();
-
-    for pair in raw_parts.chunks_exact(2) {
-        let header = pair[0];
-        let path = pair[1];
-        if header.is_empty() {
-            continue;
-        }
-        let fields: Vec<&str> = header.trim_start_matches(':').split(' ').collect();
-        if fields.len() < 5 {
-            continue;
-        }
-        let (old_mode, new_mode, status) = (fields[0], fields[1], fields[4]);
-        statuses.insert(path.to_owned(), status.to_owned());
-        if (old_mode == "160000" || new_mode == "160000")
-            && seen.insert((path.to_owned(), "submodule"))
-        {
-            findings.push(PrecheckFinding {
-                path: safe(path, false),
-                concern: "submodule change not visible in diff; inspect by hand".to_owned(),
-            });
-        }
+/// Runs git for the reviewer prompt through [`Repo::run_patch`]. Output over the capture limit is
+/// kept truncated, with a finding naming `what` so a person inspects it by hand.
+fn prompt_input(
+    repo: &Repo,
+    what: &str,
+    args: &[&str],
+    truncated: &mut Vec<PrecheckFinding>,
+) -> Result<String, GuardError> {
+    let out = repo.run_patch(args)?;
+    if !out.success() {
+        return Err(GuardError::CommandFailed {
+            command: format!("git -C {} {}", repo.path_str(), args.join(" ")),
+            code: out.code,
+            stderr_tail: out.stderr_tail(),
+        });
     }
-
-    let numstat_out = repo
-        .run_checked(&[
-            "diff",
-            "-z",
-            "--no-renames",
-            SHOW_SUBMODULES,
-            "--numstat",
-            &range,
-        ])?
-        .stdout;
-    for entry in numstat_out.split('\0') {
-        let Some((added, rest)) = entry.split_once('\t') else {
-            continue;
-        };
-        let Some((_, path)) = rest.split_once('\t') else {
-            continue;
-        };
-        if added == "-"
-            && statuses.get(path).map(String::as_str) != Some("D")
-            && seen.insert((path.to_owned(), "binary"))
-        {
-            findings.push(PrecheckFinding {
-                path: safe(path, false),
-                concern: "binary or -diff file not visible in diff; inspect by hand".to_owned(),
-            });
-        }
+    if out.truncated {
+        truncated.push(PrecheckFinding {
+            path: format!("({what})"),
+            concern: format!(
+                "{what}: output exceeded capture limit and was truncated; inspect by hand"
+            ),
+        });
     }
-    Ok(findings)
+    Ok(out.stdout)
 }
 
 /// Builds `(minimal prompt, nonce, precheck findings)`.
@@ -1467,145 +1443,70 @@ pub fn llm_prompt(
     let range = format!("{old}..{new}");
 
     let mut truncated_findings = Vec::new();
-    let log_out = repo.run_patch(&[
-        "log",
-        "--no-color",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--reverse",
-        "--date=iso",
-        "--format=%H %an <%ae> %ad%n    %s%n%b",
-        SHOW_SUBMODULES,
-        "--stat",
-        &range,
-    ])?;
-    if !log_out.success() {
-        return Err(GuardError::CommandFailed {
-            command: format!("git -C {} log {range}", repo.path_str()),
-            code: log_out.code,
-            stderr_tail: log_out.stderr_tail(),
-        });
-    }
-    if log_out.truncated {
-        truncated_findings.push(PrecheckFinding {
-            path: "(commit log)".to_owned(),
-            concern: "commit log exceeded capture limit and was truncated; inspect by hand"
-                .to_owned(),
-        });
-    }
-    let log_text = log_out.stdout;
-
-    let diff_out = repo.run_patch(&[
+    let mut capture =
+        |what: &str, args: &[&str]| prompt_input(repo, what, args, &mut truncated_findings);
+    let log_text = capture(
+        "commit log",
+        &[
+            "log",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--reverse",
+            "--date=iso",
+            "--format=%H %an <%ae> %ad%n    %s%n%b",
+            SHOW_SUBMODULES,
+            "--stat",
+            &range,
+        ],
+    )?;
+    let diff_text = capture(
         "diff",
-        "--no-color",
-        "--no-ext-diff",
-        "--no-textconv",
-        SHOW_SUBMODULES,
-        &range,
-    ])?;
-    if !diff_out.success() {
-        return Err(GuardError::CommandFailed {
-            command: format!("git -C {} diff {range}", repo.path_str()),
-            code: diff_out.code,
-            stderr_tail: diff_out.stderr_tail(),
-        });
-    }
-    if diff_out.truncated {
-        truncated_findings.push(PrecheckFinding {
-            path: "(diff)".to_owned(),
-            concern: "diff exceeded capture limit and was truncated; inspect by hand".to_owned(),
-        });
-    }
-    let diff_text = diff_out.stdout;
-
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            SHOW_SUBMODULES,
+            &range,
+        ],
+    )?;
     // Also scan per-commit patches (including side-branch commits of merges) so prompt injections
     // added in an intermediate commit and reverted before HEAD cannot bypass pre-checks while
     // still being visible to `git show`.
-    let per_commit_out = repo.run_patch(&[
-        "log",
-        "--no-color",
-        "--no-ext-diff",
-        "--no-textconv",
-        SHOW_SUBMODULES,
-        "--diff-merges=first-parent",
-        "-p",
-        "--reverse",
-        &range,
-    ])?;
-    if !per_commit_out.success() {
-        return Err(GuardError::CommandFailed {
-            command: format!("git -C {} log -p {range}", repo.path_str()),
-            code: per_commit_out.code,
-            stderr_tail: per_commit_out.stderr_tail(),
-        });
-    }
-    if per_commit_out.truncated {
-        truncated_findings.push(PrecheckFinding {
-            path: "(commit patches)".to_owned(),
-            concern:
-                "per-commit patches exceeded capture limit and were truncated; inspect by hand"
-                    .to_owned(),
-        });
-    }
-    let per_commit_diff = per_commit_out.stdout;
-
-    let paths_out = repo.run_raw(
-        &["diff", "-z", "--name-only", SHOW_SUBMODULES, &range],
-        None,
-        &[],
+    let per_commit_diff = capture(
+        "commit patches",
+        &[
+            "log",
+            "--no-ext-diff",
+            "--no-textconv",
+            SHOW_SUBMODULES,
+            "--diff-merges=first-parent",
+            "-p",
+            "--reverse",
+            &range,
+        ],
     )?;
-    if !paths_out.success() {
-        return Err(GuardError::CommandFailed {
-            command: format!("git -C {} diff -z --name-only {range}", repo.path_str()),
-            code: paths_out.code,
-            stderr_tail: paths_out.stderr_tail(),
-        });
-    }
-    if paths_out.truncated {
-        truncated_findings.push(PrecheckFinding {
-            path: "(changed paths)".to_owned(),
-            concern: "changed path list exceeded capture limit and was truncated; inspect by hand"
-                .to_owned(),
-        });
-    }
-    let mut raw_paths_set: BTreeSet<String> = paths_out
-        .stdout
+    let net_paths = capture(
+        "changed paths",
+        &["diff", "-z", "--name-only", SHOW_SUBMODULES, &range],
+    )?;
+    let commit_paths = capture(
+        "commit paths",
+        &[
+            "log",
+            "--format=",
+            "--name-only",
+            "-z",
+            "--diff-merges=first-parent",
+            SHOW_SUBMODULES,
+            &range,
+        ],
+    )?;
+    let raw_paths_set: BTreeSet<&str> = net_paths
         .split('\0')
+        .chain(commit_paths.split('\0'))
         .filter(|p| !p.is_empty())
-        .map(ToOwned::to_owned)
         .collect();
-    let commit_paths_out = repo.run_patch(&[
-        "log",
-        "--format=",
-        "--name-only",
-        "-z",
-        "--diff-merges=first-parent",
-        SHOW_SUBMODULES,
-        &range,
-    ])?;
-    if !commit_paths_out.success() {
-        return Err(GuardError::CommandFailed {
-            command: format!("git -C {} log --name-only -z {range}", repo.path_str()),
-            code: commit_paths_out.code,
-            stderr_tail: commit_paths_out.stderr_tail(),
-        });
-    }
-    if commit_paths_out.truncated {
-        truncated_findings.push(PrecheckFinding {
-            path: "(commit paths)".to_owned(),
-            concern:
-                "per-commit path list exceeded capture limit and was truncated; inspect by hand"
-                    .to_owned(),
-        });
-    }
-    for p in commit_paths_out
-        .stdout
-        .split('\0')
-        .filter(|p| !p.is_empty())
-    {
-        raw_paths_set.insert(p.to_owned());
-    }
-    let raw_paths: Vec<String> = raw_paths_set.into_iter().collect();
+    let raw_paths: Vec<String> = raw_paths_set.into_iter().map(ToOwned::to_owned).collect();
 
     let mut ref_names = vec![tracking.branch.clone()];
     ref_names.extend(status.tags.iter().map(|t| t.name.clone()));
