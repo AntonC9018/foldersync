@@ -21,7 +21,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::SyncError;
 use crate::ssh::{RemoteTransport, stderr_tail};
 
-const PLAN_READ_TIMEOUT: Duration = Duration::from_secs(600);
+const PLAN_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+const PLAN_OVERALL_TIMEOUT: Duration = Duration::from_secs(40 * 60);
 const MAX_PLAN_BYTES: usize = 64 * 1024 * 1024;
 const PROMPT_IDLE_MS: i64 = 150;
 const UNEXPECTED_PROMPT_IDLE: Duration = Duration::from_secs(3);
@@ -143,8 +144,18 @@ where
         ])
         .arg("-prefer")
         .arg(&remote_root)
-        // Protect `.sync.toml` from unreviewed control-center edits during normal sync.
-        .args(["-ignore", "Name .sync.toml"]);
+        // Interim trust-boundary protections until #9 incoming-review staging lands:
+        // never propagate execute bits or symlinks, and never overwrite `.sync.toml` or `.envrc`.
+        .args([
+            "-perms",
+            "0",
+            "-links",
+            "false",
+            "-ignore",
+            "Name .sync.toml",
+            "-ignore",
+            "Name .envrc",
+        ]);
     for arg in transport.unison_transport_args()? {
         cmd.arg(arg);
     }
@@ -267,8 +278,11 @@ fn read_until_prompt(
     stdout_buf: &mut Vec<u8>,
     stderr_buf: &mut Vec<u8>,
 ) -> Result<PlanReadOutcome, SyncError> {
-    let deadline = Instant::now()
-        .checked_add(PLAN_READ_TIMEOUT)
+    let overall_deadline = Instant::now()
+        .checked_add(PLAN_OVERALL_TIMEOUT)
+        .unwrap_or_else(Instant::now);
+    let mut idle_deadline = Instant::now()
+        .checked_add(PLAN_IDLE_TIMEOUT)
         .unwrap_or_else(Instant::now);
     let mut chunk = [0u8; 8192];
     let mut idle_since: Option<Instant> = None;
@@ -276,6 +290,7 @@ fn read_until_prompt(
 
     loop {
         let now = Instant::now();
+        let deadline = overall_deadline.min(idle_deadline);
         if now >= deadline {
             return Err(SyncError::refused(
                 "timed out waiting for unison reconciliation plan",
@@ -349,6 +364,9 @@ fn read_until_prompt(
                 stdout_buf.extend_from_slice(&chunk[..n]);
             }
             idle_since = None;
+            idle_deadline = Instant::now()
+                .checked_add(PLAN_IDLE_TIMEOUT)
+                .unwrap_or_else(Instant::now);
             continue;
         }
 

@@ -394,7 +394,7 @@ fn dfa_intersection_witness(
 
     let mut visited = HashSet::new();
     let mut queue = VecDeque::new();
-    visited.insert((start_a, start_b, start_d));
+    visited.insert((start_a, start_b, start_d, false));
     queue.push_back(((start_a, start_b, start_d), Vec::<u8>::new()));
 
     while let Some(((sa, sb, sd), word)) = queue.pop_front() {
@@ -432,7 +432,7 @@ fn dfa_intersection_witness(
                 (Some(d), Some(s)) if !d.is_dead_state(s) => Some(d.next_state(s, byte)),
                 (_, other) => other,
             };
-            if visited.insert((na, nb, nd)) {
+            if visited.insert((na, nb, nd, byte == b'/')) {
                 let mut next = word.clone();
                 next.push(byte);
                 queue.push_back(((na, nb, nd), next));
@@ -541,7 +541,8 @@ fn push_rust_escaped(out: &mut String, ch: char) {
 }
 
 fn push_class_char(out: &mut String, ch: char) {
-    if matches!(ch, '\\' | ']' | '-' | '^') {
+    // Rust `regex` treats `&&`, `~~`, `--`, and `[` as character-class set operators inside `[...]`.
+    if matches!(ch, '\\' | ']' | '[' | '-' | '^' | '&' | '~') {
         out.push('\\');
     }
     out.push(ch);
@@ -552,6 +553,21 @@ fn push_class_range(out: &mut String, lo: char, hi: char) {
     if lo != hi {
         out.push('-');
         push_class_char(out, hi);
+    }
+}
+
+fn push_restic_class_char(out: &mut String, ch: char) {
+    if matches!(ch, '\\' | ']' | '-' | '^') {
+        out.push('\\');
+    }
+    out.push(ch);
+}
+
+fn push_restic_class_range(out: &mut String, lo: char, hi: char) {
+    push_restic_class_char(out, lo);
+    if lo != hi {
+        out.push('-');
+        push_restic_class_char(out, hi);
     }
 }
 
@@ -822,7 +838,7 @@ fn render_restic_segments(segments: &[Segment], dir_only: bool) -> String {
                                 out.push('^');
                             }
                             for &(lo, hi) in ranges {
-                                push_class_range(&mut out, lo, hi);
+                                push_restic_class_range(&mut out, lo, hi);
                             }
                             out.push(']');
                         }
@@ -907,5 +923,22 @@ mod tests {
             only_a.check_unresolved_overlap(&any_one, &[&cover]),
             OverlapCheck::Disjoint
         );
+    }
+
+    #[test]
+    fn rust_regex_escapes_set_operators_inside_character_classes() {
+        let amp = GlobPattern::parse("k/[a&&b]").unwrap();
+        assert!(amp.matches("k/a"));
+        assert!(amp.matches("k/b"));
+        assert!(amp.matches("k/&"));
+        assert!(!amp.matches("k/c"));
+
+        let tilde = GlobPattern::parse("k/[a~~b]").unwrap();
+        assert!(tilde.matches("k/a"));
+        assert!(tilde.matches("k/~"));
+        assert!(tilde.matches("k/b"));
+
+        let bracket = GlobPattern::parse("k/[[]").unwrap();
+        assert!(bracket.matches("k/["));
     }
 }

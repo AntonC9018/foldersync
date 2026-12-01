@@ -183,16 +183,23 @@ pub fn confirm_item(
     host: Option<&str>,
     expected: Option<&LockdownExpectation>,
 ) -> Result<LockdownStatus, TrayError> {
+    let configured_dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    ensure_private_dir(configured_dir)?;
+
+    // Derive the sibling `.lock` path from the configured path (not its symlink target) so
+    // `credctl` and `foldersync-tray` always lock the exact same lockfile.
+    let mut lock_os = path.as_os_str().to_os_string();
+    lock_os.push(".lock");
+    let lock_path = PathBuf::from(lock_os);
     let resolved = realpath_lossy(path);
     let dir = resolved
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     ensure_private_dir(dir)?;
-
-    let mut lock_os = resolved.clone().into_os_string();
-    lock_os.push(".lock");
-    let lock_path = PathBuf::from(lock_os);
     let lock_file = OpenOptions::new()
         .create(true)
         .read(true)

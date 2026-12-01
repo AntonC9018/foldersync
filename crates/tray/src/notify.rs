@@ -34,23 +34,41 @@ impl NotifyMessage {
 }
 
 /// Pure state-change tracker enforcing the friction budget ("a notification only once per change
-/// of state, never every hour").
+/// of state, never every hour"), with per-source startup seeding so critical alerts (like active
+/// lockdown rows) are never silently missed at startup and recovering sources do not flood routine
+/// items.
 #[derive(Debug, Default)]
 pub struct NotificationTracker {
-    seeded: bool,
+    seeded_fg: bool,
+    seeded_fs: bool,
+    seeded_lockdown: bool,
     last_states: HashMap<String, String>,
 }
 
 impl NotificationTracker {
     /// Returns notifications ONLY for state keys that newly entered or changed since the last
-    /// poll. When a source poll fails (`None` + error), its previous fingerprints are retained so
-    /// recovery does not re-notify unchanged states.
+    /// poll (plus any critical alerts already active on a source's first successful poll). When a
+    /// source poll fails (`None` + error), its previous fingerprints are retained so recovery does
+    /// not re-notify unchanged states.
     pub fn diff(&mut self, snapshot: &TraySnapshot) -> Vec<NotifyMessage> {
         let current = snapshot_state_map(snapshot);
-        if !self.seeded {
-            self.seeded = true;
-            self.last_states = current.into_iter().map(|(k, (fp, _))| (k, fp)).collect();
-            return Vec::new();
+
+        let fetch_guard_ok = snapshot.fetch_guard.is_some();
+        let foldersync_ok = snapshot.foldersync.is_some();
+        let lockdown_ok = snapshot.lockdown.is_some() || snapshot.lockdown_error.is_none();
+
+        let fetch_guard_first = fetch_guard_ok && !self.seeded_fg;
+        let foldersync_first = foldersync_ok && !self.seeded_fs;
+        let lockdown_first = lockdown_ok && !self.seeded_lockdown;
+
+        if fetch_guard_ok {
+            self.seeded_fg = true;
+        }
+        if foldersync_ok {
+            self.seeded_fs = true;
+        }
+        if lockdown_ok {
+            self.seeded_lockdown = true;
         }
 
         let mut next = HashMap::with_capacity(current.len() + self.last_states.len());
@@ -75,7 +93,17 @@ impl NotificationTracker {
         let mut messages = Vec::new();
         for key in keys {
             let (fp, msg) = &current[key];
-            if self.last_states.get(key) != Some(fp) {
+            let source_just_seeded = (key.starts_with("fg:") && fetch_guard_first)
+                || (key.starts_with("fs:") && foldersync_first)
+                || (key.starts_with("lockdown:") && lockdown_first);
+            let should_notify = if source_just_seeded {
+                // On startup, announce critical items (e.g. active lockdown / rewritten history)
+                // immediately while seeding routine waiting items quietly.
+                msg.level == Urgency::Critical
+            } else {
+                self.last_states.get(key) != Some(fp)
+            };
+            if should_notify {
                 messages.push(msg.clone());
             }
             next.insert(key.clone(), fp.clone());

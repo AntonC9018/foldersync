@@ -58,7 +58,7 @@
           };
         };
 
-      mkSharedTray = pkgs: { withKde ? false }:
+      mkSharedTray = pkgs: { withKde ? false, foldersyncPkg, fetchGuardPkg }:
         pkgs.rustPlatform.buildRustPackage {
           pname = if withKde then "foldersync-tray-kde" else "foldersync-tray";
           version = workspaceVersion;
@@ -67,6 +67,11 @@
           cargoBuildFlags = [ "-p" "foldersync-tray" ];
           cargoTestFlags = [ "-p" "foldersync-tray" ];
           buildFeatures = pkgs.lib.optionals withKde [ "foldersync-tray/kde" ];
+          nativeBuildInputs = [ pkgs.makeWrapper ];
+          postInstall = ''
+            wrapProgram "$out/bin/foldersync-tray" \
+              --suffix PATH : "${pkgs.lib.makeBinPath [ foldersyncPkg fetchGuardPkg pkgs.systemd pkgs.xdg-utils ]}"
+          '';
           meta = {
             description = "Shared StatusNotifierItem tray for fetch-guard, foldersync, and lockdown";
             license = pkgs.lib.licenses.mit;
@@ -103,10 +108,18 @@
       packages = forEachSystem (pkgs:
         let
           foldersync = mkFoldersync pkgs;
-          foldersync-tray = mkSharedTray pkgs { withKde = false; };
-          foldersync-tray-kde = mkSharedTray pkgs { withKde = true; };
           fetch-guard = mkFetchGuard pkgs { withT3 = false; };
           fetch-guard-t3 = mkFetchGuard pkgs { withT3 = true; };
+          foldersync-tray = mkSharedTray pkgs {
+            withKde = false;
+            foldersyncPkg = foldersync;
+            fetchGuardPkg = fetch-guard;
+          };
+          foldersync-tray-kde = mkSharedTray pkgs {
+            withKde = true;
+            foldersyncPkg = foldersync;
+            fetchGuardPkg = fetch-guard;
+          };
           fetch-guard-review-git = mkReviewGit pkgs;
         in
         {
@@ -123,10 +136,18 @@
       checks = forEachSystem (pkgs:
         let
           foldersync = mkFoldersync pkgs;
-          foldersync-tray = mkSharedTray pkgs { withKde = false; };
-          foldersync-tray-kde = mkSharedTray pkgs { withKde = true; };
           fetch-guard = mkFetchGuard pkgs { withT3 = false; };
           fetch-guard-t3 = mkFetchGuard pkgs { withT3 = true; };
+          foldersync-tray = mkSharedTray pkgs {
+            withKde = false;
+            foldersyncPkg = foldersync;
+            fetchGuardPkg = fetch-guard;
+          };
+          foldersync-tray-kde = mkSharedTray pkgs {
+            withKde = true;
+            foldersyncPkg = foldersync;
+            fetchGuardPkg = fetch-guard;
+          };
         in
         {
           inherit

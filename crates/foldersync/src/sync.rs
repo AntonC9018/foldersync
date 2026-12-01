@@ -233,6 +233,12 @@ pub fn enroll_folder(
     let (accepted, was_enrolled) = {
         let _lock = acquire_state_lock(&state_dir)?;
         let accepted = prepare_acceptance(cfg, folder_path)?;
+        if accepted.folder_id != initial_id {
+            return Err(SyncError::refused(format!(
+                "folder ID changed concurrently from '{initial_id}' to '{}' during enroll; please retry",
+                accepted.folder_id
+            )));
+        }
         let existing = FolderState::load(&state_dir, &accepted.folder_id)?;
         let was_enrolled = existing.as_ref().is_some_and(|s| s.enrolled);
 
@@ -248,7 +254,7 @@ pub fn enroll_folder(
     };
 
     let validated = accepted.to_validated()?;
-    ensure_sync_supported(&validated)?;
+    ensure_sync_supported(&accepted.path, &validated)?;
     let transport = RemoteTransport::from_config(cfg)?;
     if !transport.is_online()? {
         record_remote_offline(&state_dir);
@@ -485,25 +491,29 @@ fn sync_one_folder(
         error: initial_state.error,
     };
 
+    let mut effective_accepted = accepted.clone();
     let mut run_conflicts = Vec::new();
     if let Err(err) = sync_one_inner(
         cfg,
         state_dir,
         transport,
-        accepted,
+        &mut effective_accepted,
         &mut update,
         &mut run_conflicts,
         opts,
     ) {
         update.last_sync_at = Some(now_unix());
-        update.outcome = match err {
-            SyncError::MassDeleteBlocked { .. } => SyncOutcome::MassDeleteBlocked,
-            _ => SyncOutcome::Error,
+        update.outcome = if matches!(err, SyncError::MassDeleteBlocked { .. }) {
+            SyncOutcome::MassDeleteBlocked
+        } else {
+            // Clear stale mass-delete alert so new errors are surfaced and notified.
+            update.mass_delete = None;
+            SyncOutcome::Error
         };
         update.error = Some(err.detail());
     }
 
-    if let Err(save_err) = save_sync_state_locked(state_dir, accepted, &update) {
+    if let Err(save_err) = save_sync_state_locked(state_dir, &effective_accepted, &update) {
         update.outcome = SyncOutcome::Error;
         let msg = format!("transfer completed, but failed to save state: {save_err}");
         update.error = Some(match update.error.take() {
@@ -513,7 +523,7 @@ fn sync_one_folder(
     }
 
     FolderSyncReport {
-        folder_id: accepted.folder_id.clone(),
+        folder_id: effective_accepted.folder_id,
         outcome: update.outcome,
         transferred: update.last_transferred,
         skipped: update.last_skipped,
@@ -528,17 +538,32 @@ fn sync_one_inner(
     cfg: &Config,
     state_dir: &Path,
     transport: &RemoteTransport,
-    accepted: &AcceptedManifest,
+    accepted: &mut AcceptedManifest,
     update: &mut SyncStateUpdate,
     run_conflicts: &mut Vec<ConflictRecord>,
     opts: &SyncOptions,
 ) -> Result<(), SyncError> {
     let _ = prune_discarded(state_dir, &accepted.folder_id, cfg.discarded_retention_days)?;
-    // Drop conflict records whose discarded copies were pruned or removed.
-    update.conflicts.retain(|c| c.discarded_path.exists());
+    // Drop conflict records whose discarded copies were pruned or removed (preserve dangling symlinks).
+    update
+        .conflicts
+        .retain(|c| fs::symlink_metadata(&c.discarded_path).is_ok());
 
-    let validated = accepted.to_validated()?;
-    ensure_sync_supported(&validated)?;
+    // `.sync.toml` is never written by Unison during bidirectional sync, so any change on disk
+    // was authored locally on the laptop. Auto-accept valid user edits immediately so new
+    // `[[secret]]` and `exclude` rules take effect right away without leaking secrets.
+    let on_disk = ValidatedManifest::load_file(&accepted.path.join(MANIFEST_FILE))?;
+    ensure_sync_supported(&accepted.path, &on_disk)?;
+    let validated = if on_disk.sha256 == accepted.manifest_sha256 {
+        on_disk
+    } else {
+        let _lock = acquire_state_lock(state_dir)?;
+        let refreshed = prepare_acceptance(cfg, &accepted.path)?;
+        commit_acceptance(cfg, &refreshed)?;
+        *accepted = refreshed;
+        on_disk
+    };
+
     let ignores = validated.unison_ignores_os();
     let now = now_unix();
 
@@ -753,7 +778,7 @@ const fn exceeds_mass_delete(deletes: usize, total: usize, pct: u8, min_files: u
     if deletes == 0 || total == 0 {
         return false;
     }
-    if total >= 3 && deletes >= total {
+    if deletes >= total {
         return true;
     }
     total >= min_files && deletes.saturating_mul(100) >= total.saturating_mul(pct as usize)
@@ -773,10 +798,13 @@ fn save_conflict_copies(
     if losing.is_empty() {
         return Ok(Vec::new());
     }
+    let subsec_nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
     let discarded_root = state_dir
         .join("discarded")
         .join(folder_storage_key(folder_id))
-        .join(timestamp.to_string());
+        .join(format!("{timestamp}-{subsec_nanos:09}"));
     ensure_private_dir(state_dir)?;
     ensure_private_dir(&discarded_root)?;
 
@@ -984,8 +1012,8 @@ pub fn prune_discarded(
         if entry
             .file_name()
             .to_str()
-            .and_then(|s| s.parse::<u64>().ok())
-            .is_some_and(|ts| ts < cutoff)
+            .and_then(parse_discarded_dir_key)
+            .is_some_and(|(ts, _)| ts < cutoff)
         {
             let p = entry.path();
             if p.is_dir() {
@@ -1093,20 +1121,27 @@ pub fn write_discarded_diff(
     )
 }
 
+fn parse_discarded_dir_key(name: &str) -> Option<(u64, u32)> {
+    match name.split_once('-') {
+        Some((secs, nanos)) => Some((secs.parse().ok()?, nanos.parse().ok()?)),
+        None => Some((name.parse().ok()?, 0)),
+    }
+}
+
 fn find_latest_discarded(state_dir: &Path, folder_id: &str, rel: &Path) -> Option<(PathBuf, u64)> {
     let dir = state_dir
         .join("discarded")
         .join(folder_storage_key(folder_id));
-    let mut timestamps: Vec<(u64, PathBuf)> = fs::read_dir(dir)
+    let mut timestamps: Vec<((u64, u32), PathBuf)> = fs::read_dir(dir)
         .ok()?
         .filter_map(Result::ok)
         .filter_map(|e| {
-            let ts = e.file_name().to_str()?.parse::<u64>().ok()?;
-            Some((ts, e.path()))
+            let key = parse_discarded_dir_key(e.file_name().to_str()?)?;
+            Some((key, e.path()))
         })
         .collect();
     timestamps.sort_by_key(|b| std::cmp::Reverse(b.0));
-    for (ts, ts_dir) in timestamps {
+    for ((ts, _), ts_dir) in timestamps {
         let candidate = ts_dir.join(rel);
         if fs::symlink_metadata(&candidate).is_ok() {
             return Some((candidate, ts));
@@ -1403,9 +1438,13 @@ fn resolve_sync_targets(
     Ok((chosen, damaged))
 }
 
-/// Fails closed on manifests requiring locks, app hooks, groups, or `SQLite` checkpointing until
-/// #7 implements them, preventing unsafe copies of live databases.
-fn ensure_sync_supported(manifest: &ValidatedManifest) -> Result<(), SyncError> {
+/// Fails closed on git repositories (until #6) and on manifests requiring locks, app hooks,
+/// groups, or `SQLite` checkpointing (until #7), preventing tracked-code overwrites and unsafe
+/// copies of live databases.
+fn ensure_sync_supported(
+    folder_root: &Path,
+    manifest: &ValidatedManifest,
+) -> Result<(), SyncError> {
     if !manifest.raw.databases.sqlite.is_empty()
         || manifest
             .raw
@@ -1418,7 +1457,40 @@ fn ensure_sync_supported(manifest: &ValidatedManifest) -> Result<(), SyncError> 
             "manifests declaring [databases], [hooks], or [group] cannot be enrolled or synced yet (locks/hooks/SQLite support is tracked in #7)",
         ));
     }
+    if contains_git_repo(folder_root)? {
+        return Err(SyncError::refused(format!(
+            "folder '{}' contains a git repository (.git); git-aware sync is not enabled yet (tracked in #6)",
+            folder_root.display()
+        )));
+    }
     Ok(())
+}
+
+fn contains_git_repo(folder_root: &Path) -> Result<bool, SyncError> {
+    const SKIP: &[&str] = &[
+        "__pycache__",
+        ".venv",
+        "node_modules",
+        "target",
+        "build",
+        "dist",
+        "cache",
+    ];
+    let iter = WalkDir::new(folder_root)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| {
+            e.depth() == 0
+                || e.file_name() == ".git"
+                || e.file_name().to_str().is_none_or(|n| !SKIP.contains(&n))
+        });
+    for entry_res in iter {
+        let entry = entry_res.map_err(|e| SyncError::Io(io::Error::other(e)))?;
+        if entry.depth() > 0 && entry.file_name() == ".git" {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Resolves folder ID using the same identity policy as discovery:
@@ -1481,11 +1553,12 @@ fn resolve_folder_id(
     if !id_taken(&preferred) {
         return Ok(preferred);
     }
-    if !id_taken(rel_home) {
-        return Ok(rel_home.to_owned());
+    let fallback = folder_storage_key(rel_home);
+    if !id_taken(&fallback) {
+        return Ok(fallback);
     }
     Err(SyncError::refused(format!(
-        "duplicate folder ID '{rel_home}' for {} (both preferred ID '{preferred}' and fallback '{rel_home}' are already used by another folder); set a unique `name` in .sync.toml",
+        "duplicate folder ID '{fallback}' for {} (both preferred ID '{preferred}' and fallback '{fallback}' are already used by another folder); set a unique `name` in .sync.toml",
         canon_path.display()
     )))
 }

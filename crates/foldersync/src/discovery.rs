@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use walkdir::WalkDir;
 
-use crate::config::{home_dir, realpath_lossy, relative_to_home};
+use crate::config::{folder_storage_key, home_dir, realpath_lossy, relative_to_home};
 use crate::error::SyncError;
 use crate::manifest::{MANIFEST_FILE, ValidatedManifest};
 
@@ -129,7 +129,7 @@ pub fn discover_folders_with_known<S: std::hash::BuildHasher>(
     }
     for f in &mut folders {
         if counts.get(&f.id).copied().unwrap_or(0) > 1 && !known_ids_by_path.contains_key(&f.path) {
-            f.id.clone_from(&f.rel_home);
+            f.id = folder_storage_key(&f.rel_home);
         }
     }
 
@@ -261,10 +261,8 @@ mod tests {
         // When `known_ids_by_path` forces `gamma` onto the exact same ID as `alpha`'s fallback,
         // discovery must reject the remaining duplicate ID.
         let mut known = HashMap::new();
-        known.insert(
-            realpath_lossy(&c),
-            realpath_lossy(&a).to_string_lossy().into_owned(),
-        );
+        let alpha_fallback = folder_storage_key(&realpath_lossy(&a).to_string_lossy());
+        known.insert(realpath_lossy(&c), alpha_fallback);
         let err = discover_folders_with_known(&[tmp.path().to_path_buf()], &known).unwrap_err();
         assert!(err.to_string().contains("duplicate folder ID"), "{err}");
     }

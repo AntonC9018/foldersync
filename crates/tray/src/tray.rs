@@ -853,7 +853,7 @@ pub fn run(cfg: &SharedTrayConfig) -> Result<(), TrayError> {
                         &unit,
                         SYNC_TIMEOUT,
                         fs_cmd,
-                        &["sync", "--if-online"],
+                        &["sync"],
                         "foldersync sync failed",
                     );
                     let _ = tx_c.send(TrayEvent::ActionFinished {

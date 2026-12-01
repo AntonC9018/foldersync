@@ -355,7 +355,10 @@ pub fn read_status(
         );
         accepted_by_id.insert(acc.folder_id.clone(), acc);
     }
-    if !cfg.roots.is_empty()
+    // Skip walking all configured roots on `--local-only` (used by 60s tray polls); use accepted
+    // snapshots + cached registry instead so periodic polls remain lightweight.
+    if !local_only
+        && !cfg.roots.is_empty()
         && let Ok(discovered) =
             discover_folders_with_known(&cfg.expanded_roots(), &known_ids_by_path)
     {

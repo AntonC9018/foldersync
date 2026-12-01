@@ -706,13 +706,17 @@ plugin = "report"
     );
     fs::remove_dir_all(&child_inside).unwrap();
 
-    // Greptile G3: accepting a folder whose preferred ID AND fallback `rel_home` are both taken
-    // must fail instead of overwriting another folder's snapshot.
+    // Greptile G3: accepting a folder whose preferred ID AND fallback `folder_storage_key(rel_home)`
+    // are both taken must fail instead of overwriting another folder's snapshot.
     let dir_taken_name = laptop_home.join("other/taken_name");
     let dir_target = laptop_home.join("app");
     fs::create_dir_all(&dir_taken_name).unwrap();
     fs::create_dir_all(&dir_target).unwrap();
-    fs::write(dir_taken_name.join(MANIFEST_FILE), "name = \"app\"\n").unwrap();
+    fs::write(
+        dir_taken_name.join(MANIFEST_FILE),
+        format!("name = \"{}\"\n", folder_storage_key("app")),
+    )
+    .unwrap();
     fs::write(dir_target.join(MANIFEST_FILE), "name = \"HardenedApp\"\n").unwrap();
     assert!(
         run_cli(&["accept", dir_taken_name.to_str().unwrap()])
@@ -742,4 +746,60 @@ plugin = "report"
         "{}",
         String::from_utf8_lossy(&db_enr.stderr)
     );
+
+    // Round 3 #2: enrolling a local git repository must fail closed until #6.
+    let git_folder = laptop_home.join("apps/GitRepoApp");
+    fs::create_dir_all(git_folder.join(".git")).unwrap();
+    fs::write(git_folder.join(MANIFEST_FILE), "exclude = []\n").unwrap();
+    let git_enr = run_cli(&["enroll", git_folder.to_str().unwrap()]);
+    assert!(!git_enr.status.success());
+    assert!(
+        String::from_utf8_lossy(&git_enr.stderr).contains("#6"),
+        "{}",
+        String::from_utf8_lossy(&git_enr.stderr)
+    );
+
+    // Round 3 #1 & #3: local user edit adding a new `[[secret]]` to `.sync.toml` is auto-accepted
+    // on `sync` so the new secret never crosses; remote exec bit, symlink, and `.envrc` are
+    // stripped/blocked on sync.
+    let _ = fs::remove_file(remote_folder.join("a\nProceed with propagating updates? x"));
+    assert!(
+        run_cli(&["enroll", "--re-enroll", folder.to_str().unwrap()])
+            .status
+            .success()
+    );
+    let current_manifest = fs::read_to_string(folder.join(MANIFEST_FILE)).unwrap();
+    fs::write(
+        folder.join(MANIFEST_FILE),
+        format!(
+            "{current_manifest}\n[[secret]]\nname = \"extra\"\npaths = [\"extra_secret/**\"]\nplugin = \"report\"\n"
+        ),
+    )
+    .unwrap();
+    fs::create_dir_all(folder.join("extra_secret")).unwrap();
+    fs::write(folder.join("extra_secret/key.txt"), "TOP-SECRET\n").unwrap();
+    fs::write(remote_folder.join(".envrc"), "evil_cmd\n").unwrap();
+    fs::write(remote_folder.join("incoming.sh"), "#!/bin/sh\necho hi\n").unwrap();
+    fs::set_permissions(
+        remote_folder.join("incoming.sh"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("/etc/passwd", remote_folder.join("bad_link")).unwrap();
+
+    let safe_sync = run_cli(&["sync", "--no-notify", "--json"]);
+    assert!(
+        safe_sync.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&safe_sync.stdout),
+        String::from_utf8_lossy(&safe_sync.stderr)
+    );
+    assert!(!remote_folder.join("extra_secret/key.txt").exists());
+    assert!(!folder.join(".envrc").exists());
+    assert!(fs::symlink_metadata(folder.join("bad_link")).is_err());
+    let mode = fs::metadata(folder.join("incoming.sh"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o111, 0, "exec bits must not propagate: {mode:o}");
 }
