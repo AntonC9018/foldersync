@@ -22,9 +22,8 @@ use crate::diff_view::{
 use crate::error::GuardError;
 use crate::git::{
     LEGACY_REVIEWED_REF, MAX_DRAIN_BYTES_PER_TURN, NO_HOOKS, Repo, SHOW_SUBMODULES, Tracking,
-    group_by_common_dir,
-    is_linked_worktree, noninteractive_git_env, run_command_captured, run_parallel_groups,
-    sanitize_remote_url, set_nonblocking,
+    group_by_common_dir, is_linked_worktree, noninteractive_git_env, run_command_captured,
+    run_parallel_groups, sanitize_remote_url, set_nonblocking,
 };
 use crate::prechecks::{self, PrecheckFinding};
 use crate::review_grant::ReviewGrant;
@@ -1369,9 +1368,7 @@ fn run_reviewer_with_timeout(
             return Ok((None, Some(reason)));
         }
     };
-    let errors = stderr_rx
-        .recv_timeout(PIPE_CLOSE_GRACE)
-        .unwrap_or_default();
+    let errors = stderr_rx.recv_timeout(PIPE_CLOSE_GRACE).unwrap_or_default();
     if stop_flag.load(Ordering::Relaxed) {
         return Err(GuardError::Interrupted);
     }
@@ -1417,7 +1414,14 @@ pub fn unseen_in_diff(
 ) -> Result<Vec<PrecheckFinding>, GuardError> {
     let range = format!("{old}..{new}");
     let raw_out = repo
-        .run_checked(&["diff", "-z", "--no-renames", SHOW_SUBMODULES, "--raw", &range])?
+        .run_checked(&[
+            "diff",
+            "-z",
+            "--no-renames",
+            SHOW_SUBMODULES,
+            "--raw",
+            &range,
+        ])?
         .stdout;
     let raw_parts: Vec<&str> = raw_out.split('\0').collect();
 
@@ -1448,7 +1452,14 @@ pub fn unseen_in_diff(
     }
 
     let numstat_out = repo
-        .run_checked(&["diff", "-z", "--no-renames", SHOW_SUBMODULES, "--numstat", &range])?
+        .run_checked(&[
+            "diff",
+            "-z",
+            "--no-renames",
+            SHOW_SUBMODULES,
+            "--numstat",
+            &range,
+        ])?
         .stdout;
     for entry in numstat_out.split('\0') {
         let Some((added, rest)) = entry.split_once('\t') else {
@@ -1490,18 +1501,17 @@ pub fn llm_prompt(
 
     let mut truncated_findings = Vec::new();
     let log_out = repo.run_patch(&[
-            "log",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--reverse",
-            "--date=iso",
-            "--format=%H %an <%ae> %ad%n    %s%n%b",
-            SHOW_SUBMODULES,
-            "--stat",
-            &range,
-        ],
-    )?;
+        "log",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--reverse",
+        "--date=iso",
+        "--format=%H %an <%ae> %ad%n    %s%n%b",
+        SHOW_SUBMODULES,
+        "--stat",
+        &range,
+    ])?;
     if !log_out.success() {
         return Err(GuardError::CommandFailed {
             command: format!("git -C {} log {range}", repo.path_str()),
@@ -1519,14 +1529,13 @@ pub fn llm_prompt(
     let log_text = log_out.stdout;
 
     let diff_out = repo.run_patch(&[
-            "diff",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            SHOW_SUBMODULES,
-            &range,
-        ],
-    )?;
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        SHOW_SUBMODULES,
+        &range,
+    ])?;
     if !diff_out.success() {
         return Err(GuardError::CommandFailed {
             command: format!("git -C {} diff {range}", repo.path_str()),
@@ -1546,17 +1555,16 @@ pub fn llm_prompt(
     // added in an intermediate commit and reverted before HEAD cannot bypass pre-checks while
     // still being visible to `git show`.
     let per_commit_out = repo.run_patch(&[
-            "log",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            SHOW_SUBMODULES,
-            "--diff-merges=first-parent",
-            "-p",
-            "--reverse",
-            &range,
-        ],
-    )?;
+        "log",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        SHOW_SUBMODULES,
+        "--diff-merges=first-parent",
+        "-p",
+        "--reverse",
+        &range,
+    ])?;
     if !per_commit_out.success() {
         return Err(GuardError::CommandFailed {
             command: format!("git -C {} log -p {range}", repo.path_str()),
@@ -1863,16 +1871,9 @@ mod tests {
         };
         let mut record = LlmState::default();
         let start = Instant::now();
-        let outcome = run_reviewer_with_timeout(
-            &repo,
-            &cfg,
-            "prompt",
-            "title",
-            &mut record,
-            false,
-            timeout,
-        )
-        .unwrap();
+        let outcome =
+            run_reviewer_with_timeout(&repo, &cfg, "prompt", "title", &mut record, false, timeout)
+                .unwrap();
         (outcome, start.elapsed())
     }
 

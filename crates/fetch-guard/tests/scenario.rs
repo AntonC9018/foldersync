@@ -2541,7 +2541,10 @@ fn assert_cached_flags_invalidate(setup: impl Fn(&Path), make_binary: impl Fn(&P
     setup(&e.project.laptop);
 
     let before = e.status(&e.project);
-    assert!(before.flagged.is_empty(), "expected clean before the change");
+    assert!(
+        before.flagged.is_empty(),
+        "expected clean before the change"
+    );
 
     make_binary(&e.project.laptop);
     let after = e.status(&e.project);
@@ -2567,7 +2570,11 @@ fn cached_flags_invalidate_when_git_attributes_change() {
 fn cached_flags_invalidate_when_a_diff_driver_becomes_binary() {
     assert_cached_flags_invalidate(
         |repo| {
-            fs::write(repo.join(".git/info/attributes"), "sample.txt diff=sample\n").unwrap();
+            fs::write(
+                repo.join(".git/info/attributes"),
+                "sample.txt diff=sample\n",
+            )
+            .unwrap();
             git(repo, &["config", "diff.sample.binary", "false"]);
         },
         |repo| {

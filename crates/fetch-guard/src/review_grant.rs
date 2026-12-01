@@ -111,7 +111,10 @@ mod tests {
         assert_eq!(review_timeout(None).unwrap(), Duration::from_secs(30 * 60));
         assert_eq!(review_timeout(Some(1)).unwrap(), Duration::from_secs(60));
         for bad in [0, MAX_TIMEOUT_MINUTES + 1, u64::MAX] {
-            assert!(review_timeout(Some(bad)).is_err(), "{bad} should be refused");
+            assert!(
+                review_timeout(Some(bad)).is_err(),
+                "{bad} should be refused"
+            );
         }
     }
 }
