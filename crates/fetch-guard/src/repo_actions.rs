@@ -1,5 +1,5 @@
 //! What a person can do about a repository, shared by the tray menu and the phone panel's
-//! entities (`fetch-guard status --entities`, docs/olivetin.md).
+//! entities (`fetch-guard status --entities`).
 
 use serde::Serialize;
 
