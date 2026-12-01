@@ -1,0 +1,340 @@
+//! End-to-end integration tests for `foldersync` using the real `unison` binary.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+
+use foldersync::config::{Config, DeliveredSecret};
+use foldersync::manifest::MANIFEST_FILE;
+use foldersync::registry::{export_accepted_secrets, now_unix};
+use foldersync::status::{FolderState, HeldItem, SyncOutcome, read_status};
+use foldersync::sync::{
+    SyncOptions, approve_held_item, discover_and_update_registry, enroll_folder, prune_discarded,
+    sync_folders, write_discarded_diff, write_held_diff,
+};
+
+fn unison_available() -> bool {
+    Command::new("unison")
+        .arg("-version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+fn setup_env() -> (tempfile::TempDir, PathBuf, PathBuf, Config) {
+    let tmp = tempfile::tempdir().unwrap();
+    let laptop_home = tmp.path().join("laptop_home");
+    let server_home = tmp.path().join("server_home");
+    let state_dir = tmp.path().join("state");
+    let cache_dir = tmp.path().join("cache");
+    let unison_dir = tmp.path().join("unison_home");
+
+    fs::create_dir_all(&laptop_home).unwrap();
+    fs::create_dir_all(&server_home).unwrap();
+    fs::create_dir_all(&unison_dir).unwrap();
+
+    // Note: integration tests run in separate processes or sequentially via a lock when
+    // modifying HOME/UNISON; we keep all tests inside one sequential scenario or isolate via
+    // binary invocation. Here we test via library with isolated dirs per test binary.
+    let cfg = Config {
+        local_host_name: "laptop".to_owned(),
+        remote_host_name: Some("control-center".to_owned()),
+        local_remote_home: Some(server_home.clone()),
+        roots: vec![laptop_home.join("apps")],
+        state_dir: Some(state_dir),
+        cache_dir: Some(cache_dir),
+        notify: false,
+        mass_delete_threshold_percent: 50,
+        mass_delete_min_files: 4,
+        ..Config::default()
+    };
+
+    (tmp, laptop_home, server_home, cfg)
+}
+
+#[test]
+fn full_lifecycle_enroll_sync_conflicts_mass_delete_reenroll_status_and_secrets() {
+    assert!(
+        unison_available(),
+        "unison must be available in PATH for foldersync integration tests"
+    );
+
+    let (tmp, laptop_home, server_home, mut cfg) = setup_env();
+    // Point HOME and UNISON at our isolated tempdir for this test binary.
+    // SAFETY: integration test runs as a single test in this file.
+    let unison_dir = tmp.path().join("unison_home");
+    let bin = env!("CARGO_BIN_EXE_foldersync");
+
+    // Create an app folder under laptop_home/apps/ScheduleLib.
+    let folder = laptop_home.join("apps/ScheduleLib");
+    fs::create_dir_all(folder.join("auth/microsoft")).unwrap();
+    fs::create_dir_all(folder.join("__pycache__")).unwrap();
+    fs::create_dir_all(folder.join("locks")).unwrap();
+    fs::create_dir_all(folder.join("data")).unwrap();
+
+    fs::write(
+        folder.join(MANIFEST_FILE),
+        r#"
+exclude = ["locks/", "*.lock"]
+
+[[secret]]
+name   = "microsoft"
+paths  = ["auth/microsoft/**"]
+plugin = "microsoft"
+[secret.config]
+tenant = "consumers"
+"#,
+    )
+    .unwrap();
+    fs::write(folder.join("data/shared.txt"), "initial\n").unwrap();
+    fs::write(folder.join("data/conflict.txt"), "base\n").unwrap();
+    fs::write(folder.join("data/f1.txt"), "1\n").unwrap();
+    fs::write(folder.join("data/f2.txt"), "2\n").unwrap();
+    fs::write(folder.join("data/f3.txt"), "3\n").unwrap();
+    fs::write(
+        folder.join("auth/microsoft/token.json"),
+        "LAPTOP-ONLY-SECRET\n",
+    )
+    .unwrap();
+    fs::write(folder.join("__pycache__/mod.pyc"), "bytecode\n").unwrap();
+    fs::write(folder.join("locks/app.lock"), "lock\n").unwrap();
+
+    // Configure a delivered secret on control-center so status reports it missing without plugins.
+    cfg.delivered_secrets.insert(
+        "control-center".to_owned(),
+        vec![DeliveredSecret {
+            id: "github".to_owned(),
+            path: "~/.config/gh/token".to_owned(),
+        }],
+    );
+
+    let cfg_path = tmp.path().join("config.toml");
+    fs::write(&cfg_path, toml::to_string(&cfg).unwrap()).unwrap();
+
+    let run_cli = |args: &[&str]| {
+        Command::new(bin)
+            .arg("--config")
+            .arg(&cfg_path)
+            .args(args)
+            .env("HOME", &laptop_home)
+            .env("UNISON", &unison_dir)
+            .output()
+            .expect("spawn foldersync")
+    };
+
+    // 1. Discover and populate registry.
+    let disc = run_cli(&["discover", "--json"]);
+    assert!(
+        disc.status.success(),
+        "{}",
+        String::from_utf8_lossy(&disc.stderr)
+    );
+    let disc_json: serde_json::Value = serde_json::from_slice(&disc.stdout).unwrap();
+    assert_eq!(disc_json.as_array().unwrap().len(), 1);
+    assert_eq!(disc_json[0]["id"], "ScheduleLib");
+
+    // 2. Enroll from laptop.
+    let enr = run_cli(&["enroll", folder.to_str().unwrap()]);
+    assert!(
+        enr.status.success(),
+        "{}",
+        String::from_utf8_lossy(&enr.stderr)
+    );
+
+    let remote_folder = server_home.join("apps/ScheduleLib");
+    assert_eq!(
+        fs::read_to_string(remote_folder.join("data/shared.txt")).unwrap(),
+        "initial\n"
+    );
+    // Secrets, default caches, and manifest excludes MUST NOT cross to the server.
+    assert!(!remote_folder.join("auth/microsoft/token.json").exists());
+    assert!(!remote_folder.join("__pycache__/mod.pyc").exists());
+    assert!(!remote_folder.join("locks/app.lock").exists());
+
+    // 3. `secrets --json` returns accepted manifest's secret rule with full ID `<folder>/<name>`.
+    let sec = run_cli(&["secrets", "--json"]);
+    assert!(sec.status.success());
+    let sec_json: serde_json::Value = serde_json::from_slice(&sec.stdout).unwrap();
+    assert_eq!(sec_json["secrets"][0]["id"], "ScheduleLib/microsoft");
+    assert_eq!(sec_json["secrets"][0]["plugin"], "microsoft");
+
+    // 4. `status --json` reports missing folder secret on control-center AND missing delivered secret.
+    let st = run_cli(&["status", "--json"]);
+    assert!(
+        st.status.success(),
+        "{}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+    let st_json: serde_json::Value = serde_json::from_slice(&st.stdout).unwrap();
+    assert_eq!(st_json["remote_reachable"], true);
+    assert_eq!(
+        st_json["folders"][0]["missing_secrets"]["control-center"][0]["id"],
+        "ScheduleLib/microsoft"
+    );
+    assert!(st_json["folders"][0]["missing_secrets"]["laptop"].is_null());
+    assert_eq!(
+        st_json["missing_delivered_secrets"]["control-center"][0]["id"],
+        "github"
+    );
+
+    // 5. Bidirectional sync + conflict: control center wins, laptop version saved to discarded/.
+    fs::write(folder.join("data/from_laptop.txt"), "from laptop\n").unwrap();
+    fs::write(remote_folder.join("data/from_server.txt"), "from server\n").unwrap();
+    fs::write(folder.join("data/conflict.txt"), "laptop edit\n").unwrap();
+    fs::write(remote_folder.join("data/conflict.txt"), "server wins\n").unwrap();
+
+    let sync1 = run_cli(&["sync", "--no-notify", "--json"]);
+    assert!(
+        sync1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sync1.stderr)
+    );
+    let sync1_json: serde_json::Value = serde_json::from_slice(&sync1.stdout).unwrap();
+    assert_eq!(sync1_json["folders"][0]["outcome"], "conflicts");
+    assert_eq!(
+        fs::read_to_string(remote_folder.join("data/from_laptop.txt")).unwrap(),
+        "from laptop\n"
+    );
+    assert_eq!(
+        fs::read_to_string(folder.join("data/from_server.txt")).unwrap(),
+        "from server\n"
+    );
+    // Control center won on conflict.txt.
+    assert_eq!(
+        fs::read_to_string(folder.join("data/conflict.txt")).unwrap(),
+        "server wins\n"
+    );
+    // Laptop's losing copy was preserved in discarded/.
+    let discarded_path = PathBuf::from(
+        sync1_json["folders"][0]["conflicts"][0]["discarded_path"]
+            .as_str()
+            .unwrap(),
+    );
+    assert_eq!(
+        fs::read_to_string(&discarded_path).unwrap(),
+        "laptop edit\n"
+    );
+
+    // Conflict diff generation produces a readable .diff file.
+    let diff_out = run_cli(&[
+        "diff-discarded",
+        "ScheduleLib",
+        "data/conflict.txt",
+        "--print-files",
+    ]);
+    assert!(
+        diff_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&diff_out.stderr)
+    );
+    let diff_files: Vec<String> = serde_json::from_slice(&diff_out.stdout).unwrap();
+    let diff_text = fs::read_to_string(&diff_files[0]).unwrap();
+    assert!(diff_text.contains("-laptop edit") && diff_text.contains("+server wins"));
+
+    // 6. Prune discarded directories older than 30 days.
+    let old_ts = now_unix().saturating_sub(35 * 86_400);
+    let old_dir = cfg
+        .resolved_state_dir()
+        .join("discarded/ScheduleLib")
+        .join(old_ts.to_string());
+    fs::create_dir_all(&old_dir).unwrap();
+    fs::write(old_dir.join("stale.txt"), "old").unwrap();
+    let pruned = prune_discarded(&cfg.resolved_state_dir(), "ScheduleLib", 30).unwrap();
+    assert_eq!(pruned, 1);
+    assert!(!old_dir.exists());
+    assert!(discarded_path.exists());
+
+    // 7. Mass deletion guard stops sync BEFORE deleting files on laptop.
+    for name in [
+        "data/shared.txt",
+        "data/conflict.txt",
+        "data/f1.txt",
+        "data/f2.txt",
+        "data/f3.txt",
+        "data/from_laptop.txt",
+        "data/from_server.txt",
+    ] {
+        fs::remove_file(remote_folder.join(name)).unwrap();
+    }
+    let blocked = run_cli(&["sync", "--no-notify", "--json"]);
+    assert!(
+        !blocked.status.success(),
+        "mass deletion should exit non-zero"
+    );
+    let blocked_json: serde_json::Value = serde_json::from_slice(&blocked.stdout).unwrap();
+    assert_eq!(blocked_json["folders"][0]["outcome"], "mass_delete_blocked");
+    // Laptop files MUST still be intact!
+    assert!(folder.join("data/shared.txt").exists());
+    assert!(folder.join("data/f1.txt").exists());
+
+    // 8. Re-enroll from laptop makes the laptop's copy the new truth on the server.
+    fs::write(folder.join("data/shared.txt"), "re-enrolled truth\n").unwrap();
+    let reenr = run_cli(&["enroll", "--re-enroll", folder.to_str().unwrap()]);
+    assert!(
+        reenr.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reenr.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(remote_folder.join("data/shared.txt")).unwrap(),
+        "re-enrolled truth\n"
+    );
+
+    // 9. Held-item review + one-click approve flow (ready for #9 and shared tray).
+    let staged = tmp.path().join("staged_envrc");
+    fs::write(&staged, "use flake\n").unwrap();
+    let mut fstate = FolderState::load(&cfg.resolved_state_dir(), "ScheduleLib")
+        .unwrap()
+        .unwrap();
+    fstate.held_items.push(HeldItem {
+        id: "held-1".to_owned(),
+        path: ".envrc".to_owned(),
+        reason: "direnv".to_owned(),
+        staged_path: Some(staged.clone()),
+        detected_at: now_unix(),
+    });
+    fstate.save(&cfg.resolved_state_dir()).unwrap();
+
+    let rev = run_cli(&["review", "ScheduleLib", "held-1", "--print-files"]);
+    assert!(
+        rev.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rev.stderr)
+    );
+    let rev_files: Vec<String> = serde_json::from_slice(&rev.stdout).unwrap();
+    assert!(
+        fs::read_to_string(&rev_files[0])
+            .unwrap()
+            .contains("+use flake")
+    );
+
+    let app = run_cli(&["approve", "ScheduleLib", "held-1"]);
+    assert!(
+        app.status.success(),
+        "{}",
+        String::from_utf8_lossy(&app.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(folder.join(".envrc")).unwrap(),
+        "use flake\n"
+    );
+    let after_state = FolderState::load(&cfg.resolved_state_dir(), "ScheduleLib")
+        .unwrap()
+        .unwrap();
+    assert!(after_state.held_items.is_empty());
+
+    // Keep unused imports exercised via library API sanity check.
+    let _ = (
+        BTreeMap::<String, String>::new(),
+        SyncOutcome::Ok,
+        SyncOptions::default(),
+        export_accepted_secrets,
+        discover_and_update_registry,
+        enroll_folder,
+        sync_folders,
+        read_status,
+        write_discarded_diff,
+        write_held_diff,
+        approve_held_item,
+    );
+}

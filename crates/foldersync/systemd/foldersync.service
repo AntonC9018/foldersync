@@ -1,0 +1,7 @@
+[Unit]
+Description=Sync enrolled folders with the control center
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=foldersync sync --if-online

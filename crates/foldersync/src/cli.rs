@@ -1,0 +1,345 @@
+//! Command-line interface for `foldersync`.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand, ValueEnum};
+use review_view::{BOLD, RED, open_in_editor, page_text, paint, sanitize_line};
+
+use crate::config::{load_config, realpath_lossy};
+use crate::error::SyncError;
+use crate::manifest::{MANIFEST_FILE, ValidatedManifest};
+use crate::registry::export_accepted_secrets;
+use crate::status::{SyncOutcome, format_status_lines, read_status};
+use crate::sync::{
+    SyncOptions, accept_manifest, approve_held_item, discover_and_update_registry, enroll_folder,
+    sync_folders, write_discarded_diff, write_held_diff,
+};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "foldersync",
+    about = "Sync stateful folders between a trusted laptop and an untrusted control center"
+)]
+pub struct Cli {
+    /// Configuration file (TOML or JSON; defaults to `$XDG_CONFIG_HOME/foldersync/config.toml`)
+    #[arg(long, global = true, overrides_with = "config")]
+    pub config: Option<PathBuf>,
+
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum ExcludeFormat {
+    Restic,
+    Unison,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Scan configured roots for .sync.toml manifests and update the local registry
+    Discover {
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Validate a folder's .sync.toml manifest
+    Validate {
+        /// Folder containing .sync.toml (defaults to current directory)
+        #[arg(default_value = ".")]
+        folder: PathBuf,
+    },
+
+    /// Emit unified exclude patterns for Restic or Unison from a folder's .sync.toml
+    Excludes {
+        /// Folder containing .sync.toml
+        folder: PathBuf,
+        #[arg(long, value_enum, default_value_t = ExcludeFormat::Restic)]
+        format: ExcludeFormat,
+        /// Optional folder path prefix for Restic excludes
+        #[arg(long)]
+        prefix: Option<String>,
+    },
+
+    /// List [[secret]] rules from manifests accepted by the laptop (for credctl)
+    Secrets {
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Record a folder's current .sync.toml manifest as accepted on the laptop
+    Accept { folder: PathBuf },
+
+    /// Enroll (or re-enroll) a folder from the laptop, pushing the laptop's copy once
+    Enroll {
+        folder: PathBuf,
+        /// Replace an existing enrollment, making the laptop's copy the new truth
+        #[arg(long)]
+        re_enroll: bool,
+    },
+
+    /// Synchronize enrolled folders with the control center over OpenSSH
+    Sync {
+        /// Specific folder IDs or paths to sync (defaults to all enrolled folders)
+        folder: Vec<String>,
+        /// Exit 0 quietly when the control center is offline (for the hourly timer)
+        #[arg(long)]
+        if_online: bool,
+        /// Override the mass-deletion safety guard for this run
+        #[arg(long)]
+        allow_mass_delete: bool,
+        /// Suppress desktop summary notifications
+        #[arg(long)]
+        no_notify: bool,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Show per-folder and per-host status, including missing secrets
+    Status {
+        folder: Vec<String>,
+        #[arg(long)]
+        json: bool,
+        /// Skip remote SSH checks
+        #[arg(long)]
+        local_only: bool,
+    },
+
+    /// Show the diff for a held incoming item (or print its .diff path for the tray)
+    Review {
+        folder: String,
+        item: String,
+        #[arg(long)]
+        editor: Option<String>,
+        #[arg(long, hide = true)]
+        print_files: bool,
+    },
+
+    /// Approve a held incoming item
+    Approve { folder: String, item: String },
+
+    /// Show the diff for a discarded laptop conflict copy (or print its .diff path for the tray)
+    #[command(name = "diff-discarded")]
+    DiffDiscarded {
+        folder: String,
+        path: String,
+        #[arg(long)]
+        editor: Option<String>,
+        #[arg(long, hide = true)]
+        print_files: bool,
+    },
+}
+
+#[must_use]
+pub fn run() -> ExitCode {
+    let cli = Cli::parse();
+    let code = match dispatch(cli) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!(
+                "{}",
+                paint(&sanitize_line(&err.to_string(), false), &[RED, BOLD])
+            );
+            1
+        }
+    };
+    ExitCode::from(u8::try_from(code).unwrap_or(1))
+}
+
+fn dispatch(cli: Cli) -> Result<i32, SyncError> {
+    let cfg = load_config(cli.config.as_deref())?;
+    match cli.command {
+        Command::Discover { json } => {
+            let folders = discover_and_update_registry(&cfg)?;
+            if json {
+                let entries: Vec<_> = folders
+                    .iter()
+                    .map(|f| {
+                        serde_json::json!({
+                            "id": f.id,
+                            "path": f.path,
+                            "rel_home": f.rel_home,
+                        })
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&entries)?);
+            } else {
+                for f in folders {
+                    println!("{}  {}", f.id, f.path.display());
+                }
+            }
+            Ok(0)
+        }
+        Command::Validate { folder } => {
+            let canon = realpath_lossy(&folder);
+            let manifest_path = if canon.is_file() {
+                canon
+            } else {
+                canon.join(MANIFEST_FILE)
+            };
+            let validated = ValidatedManifest::load_file(&manifest_path)?;
+            println!(
+                "Valid manifest: {} ({} exclude(s), {} secret rule(s))",
+                manifest_path.display(),
+                validated.raw.exclude.len(),
+                validated.secrets.len()
+            );
+            Ok(0)
+        }
+        Command::Excludes {
+            folder,
+            format,
+            prefix,
+        } => {
+            let canon = realpath_lossy(&folder);
+            let manifest_path = if canon.is_file() {
+                canon
+            } else {
+                canon.join(MANIFEST_FILE)
+            };
+            let validated = ValidatedManifest::load_file(&manifest_path)?;
+            let lines = match format {
+                ExcludeFormat::Restic => validated.restic_excludes(prefix.as_deref()),
+                ExcludeFormat::Unison => validated.unison_ignores(),
+            };
+            for line in lines {
+                println!("{line}");
+            }
+            Ok(0)
+        }
+        Command::Secrets { json } => {
+            let report = export_accepted_secrets(&cfg.resolved_state_dir())?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                for sec in report.secrets {
+                    println!(
+                        "{}  plugin={}  paths={}",
+                        sec.id,
+                        sec.plugin,
+                        sec.paths.join(",")
+                    );
+                }
+            }
+            Ok(0)
+        }
+        Command::Accept { folder } => {
+            let accepted = accept_manifest(&cfg, &folder)?;
+            println!(
+                "Accepted manifest for {} ({})",
+                accepted.folder_id,
+                accepted.path.display()
+            );
+            Ok(0)
+        }
+        Command::Enroll { folder, re_enroll } => {
+            let (accepted, summary) = enroll_folder(&cfg, &folder, re_enroll)?;
+            println!(
+                "Enrolled {} ({} transferred, {} skipped, {} failed)",
+                accepted.folder_id, summary.transferred, summary.skipped, summary.failed
+            );
+            Ok(i32::from(summary.failed > 0))
+        }
+        Command::Sync {
+            folder,
+            if_online,
+            allow_mass_delete,
+            no_notify,
+            json,
+        } => {
+            let opts = SyncOptions {
+                if_online,
+                allow_mass_delete,
+                no_notify,
+            };
+            let report = sync_folders(&cfg, &folder, &opts)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else if !report.remote_online {
+                println!("Control center offline; skipped.");
+            } else {
+                for f in &report.folders {
+                    println!(
+                        "{}: {:?} ({} transferred, {} skipped, {} failed, {} conflict(s))",
+                        f.folder_id,
+                        f.outcome,
+                        f.transferred,
+                        f.skipped,
+                        f.failed,
+                        f.conflicts.len()
+                    );
+                    if let Some(err) = &f.error {
+                        eprintln!("  {}: {err}", f.folder_id);
+                    }
+                }
+            }
+            let any_problem = report.folders.iter().any(|f| {
+                matches!(
+                    f.outcome,
+                    SyncOutcome::Error | SyncOutcome::MassDeleteBlocked
+                )
+            });
+            Ok(i32::from(any_problem))
+        }
+        Command::Status {
+            folder,
+            json,
+            local_only,
+        } => {
+            let report = read_status(&cfg, &folder, local_only)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                for line in format_status_lines(&report) {
+                    println!("{line}");
+                }
+            }
+            Ok(0)
+        }
+        Command::Review {
+            folder,
+            item,
+            editor,
+            print_files,
+        } => {
+            let diff_path = write_held_diff(&cfg, &folder, &item)?;
+            show_diff_file(&diff_path, editor.as_deref(), print_files)?;
+            Ok(0)
+        }
+        Command::Approve { folder, item } => {
+            approve_held_item(&cfg, &folder, &item)?;
+            println!("Approved {item} in {folder}");
+            Ok(0)
+        }
+        Command::DiffDiscarded {
+            folder,
+            path,
+            editor,
+            print_files,
+        } => {
+            let diff_path = write_discarded_diff(&cfg, &folder, &path)?;
+            show_diff_file(&diff_path, editor.as_deref(), print_files)?;
+            Ok(0)
+        }
+    }
+}
+
+fn show_diff_file(
+    diff_path: &std::path::Path,
+    editor: Option<&str>,
+    print_files: bool,
+) -> Result<(), SyncError> {
+    if print_files {
+        let paths = vec![diff_path.to_string_lossy().into_owned()];
+        println!("{}", serde_json::to_string(&paths)?);
+        return Ok(());
+    }
+    if let Some(cmd) = editor {
+        open_in_editor(cmd, &[diff_path.to_path_buf()])?;
+    } else {
+        let text = std::fs::read_to_string(diff_path)?;
+        page_text(&text);
+    }
+    Ok(())
+}

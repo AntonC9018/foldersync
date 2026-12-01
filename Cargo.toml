@@ -3,7 +3,9 @@ resolver = "3"
 members = [
     "crates/review-rules",
     "crates/review-view",
+    "crates/foldersync",
     "crates/fetch-guard",
+    "crates/tray",
 ]
 
 [workspace.package]
@@ -15,6 +17,10 @@ repository = "https://github.com/AntonC9018/foldersync"
 
 [workspace.dependencies]
 clap = { version = "4", features = ["derive"] }
+figment = { version = "0.10", features = ["toml", "json", "env"] }
+foldersync = { path = "crates/foldersync" }
+foldersync-tray = { path = "crates/tray" }
+fetch-guard = { path = "crates/fetch-guard" }
 getrandom = "0.3"
 ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
 regex = "1"
@@ -30,6 +36,7 @@ signal-hook = "0.3"
 tempfile = "3"
 thiserror = "2"
 tiny-skia = "0.11"
+toml = "0.8"
 unicode-general-category = "1"
 unicode-normalization = "0.1"
 unicode-script = "0.5"

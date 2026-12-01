@@ -1,0 +1,36 @@
+[package]
+name = "foldersync"
+description = "Sync stateful folders between a trusted laptop and an untrusted control center"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "foldersync"
+path = "src/lib.rs"
+
+[[bin]]
+name = "foldersync"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+figment.workspace = true
+regex.workspace = true
+review-rules.workspace = true
+review-view.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+shlex.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+zbus.workspace = true
+
+[lints]
+workspace = true
