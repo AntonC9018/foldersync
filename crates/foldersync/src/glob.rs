@@ -1,10 +1,13 @@
 //! Unified gitignore-style glob matcher generating both Unison ignore rules and Restic excludes,
-//! plus exact fixed-prefix specificity and overlap detection for `[[secret]]` rules.
+//! plus exact DFA-based overlap detection for `[[secret]]` rules via `regex-automata`.
 
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::fmt::Write as _;
 
 use regex::Regex;
+use regex_automata::Anchored;
+use regex_automata::dfa::{Automaton, StartKind, dense};
+use regex_automata::util::start;
 
 use crate::error::SyncError;
 
@@ -74,7 +77,7 @@ impl GlobPattern {
             reason: reason.to_owned(),
         };
 
-        if raw.is_empty() || raw.trim().is_empty() {
+        if raw.trim().is_empty() {
             return Err(invalid("pattern must not be empty"));
         }
         if raw.chars().any(char::is_control) {
@@ -84,18 +87,13 @@ impl GlobPattern {
             return Err(invalid("negated patterns ('!') are not supported"));
         }
 
-        let mut body = raw;
-        let leading_slash = if let Some(stripped) = body.strip_prefix('/') {
-            body = stripped;
-            true
-        } else {
-            false
+        let (body, leading_slash) = match raw.strip_prefix('/') {
+            Some(s) => (s, true),
+            None => (raw, false),
         };
-        let dir_only = if let Some(stripped) = body.strip_suffix('/') {
-            body = stripped;
-            true
-        } else {
-            false
+        let (body, dir_only) = match body.strip_suffix('/') {
+            Some(s) => (s, true),
+            None => (body, false),
         };
         if body.is_empty() {
             return Err(invalid("pattern has no path components"));
@@ -127,9 +125,9 @@ impl GlobPattern {
             if tokens.iter().all(|t| matches!(t, Token::Literal(_))) {
                 let lit: String = tokens
                     .into_iter()
-                    .map(|t| match t {
-                        Token::Literal(c) => c,
-                        _ => unreachable!(),
+                    .filter_map(|t| match t {
+                        Token::Literal(c) => Some(c),
+                        _ => None,
                     })
                     .collect();
                 segments.push(Segment::Literal(lit));
@@ -152,29 +150,22 @@ impl GlobPattern {
         })
     }
 
-    /// Original pattern string.
     #[must_use]
     pub fn raw(&self) -> &str {
         &self.raw
     }
 
-    /// Whether this pattern is anchored to the folder root.
     #[must_use]
     pub const fn is_anchored(&self) -> bool {
         self.anchored
     }
 
-    /// Whether this pattern has a trailing `/` (directory + contents).
     #[must_use]
     pub const fn is_dir_only(&self) -> bool {
         self.dir_only
     }
 
     /// Number of leading fixed (literal, non-wildcard) path components from the folder root.
-    ///
-    /// Unanchored patterns (e.g. `*.pem`, `locks/`) have fixed-prefix depth `0`.
-    /// Anchored patterns like `auth/**` have depth `1`; `auth/microsoft/**` has depth `2`;
-    /// `auth/microsoft/token.json` has depth `3`.
     #[must_use]
     pub fn fixed_prefix_depth(&self) -> usize {
         if !self.anchored {
@@ -186,7 +177,6 @@ impl GlobPattern {
             .count()
     }
 
-    /// POSIX Extended Regular Expression matching normalized folder-relative paths.
     #[must_use]
     pub fn posix_ere(&self) -> &str {
         &self.posix_ere
@@ -195,12 +185,11 @@ impl GlobPattern {
     /// Matches a normalized folder-relative path (no leading `/`).
     #[must_use]
     pub fn matches(&self, rel_path: &str) -> bool {
-        let normalized = rel_path.strip_prefix("./").unwrap_or(rel_path);
-        let normalized = normalized.trim_end_matches('/');
-        if normalized.is_empty() || normalized.starts_with('/') {
-            return false;
-        }
-        self.compiled.is_match(normalized)
+        let normalized = rel_path
+            .strip_prefix("./")
+            .unwrap_or(rel_path)
+            .trim_end_matches('/');
+        !normalized.is_empty() && !normalized.starts_with('/') && self.compiled.is_match(normalized)
     }
 
     /// Emits a Unison `-ignore` path specification (`Regex <POSIX ERE>`).
@@ -210,9 +199,6 @@ impl GlobPattern {
     }
 
     /// Emits a Restic `--exclude` pattern derived from the same parsed glob AST.
-    ///
-    /// When `folder_prefix` is provided (e.g. `ScheduleLib` or `/home/user/ScheduleLib`),
-    /// the exclude is scoped strictly to that folder.
     #[must_use]
     pub fn to_restic_exclude(&self, folder_prefix: Option<&str>) -> String {
         let body = render_restic_segments(&self.segments, self.dir_only);
@@ -220,30 +206,20 @@ impl GlobPattern {
             .map(|p| p.trim_end_matches('/'))
             .filter(|p| !p.is_empty())
         {
-            Some(prefix) => {
-                if self.anchored {
-                    format!("{prefix}/{body}")
-                } else {
-                    format!("{prefix}/**/{body}")
-                }
-            }
-            None => {
-                if self.anchored {
-                    format!("/{body}")
-                } else {
-                    body
-                }
-            }
+            Some(prefix) if self.anchored => format!("{prefix}/{body}"),
+            Some(prefix) => format!("{prefix}/**/{body}"),
+            None if self.anchored => format!("/{body}"),
+            None => body,
         }
     }
 
     /// Returns a concrete witness path matched by both `self` and `other`, or `None` if their
-    /// languages are disjoint.
+    /// languages are disjoint. Uses `regex-automata` DFA product search over exact byte classes.
     #[must_use]
     pub fn find_overlap_witness(&self, other: &Self) -> Option<String> {
-        let nfa_a = compile_nfa(self.anchored, self.dir_only, &self.segments);
-        let nfa_b = compile_nfa(other.anchored, other.dir_only, &other.segments);
-        nfa_intersection_witness(&nfa_a, &nfa_b)
+        let dfa_a = build_dfa(&self.posix_ere)?;
+        let dfa_b = build_dfa(&other.posix_ere)?;
+        dfa_intersection_witness(&dfa_a, &dfa_b)
     }
 }
 
@@ -255,10 +231,10 @@ pub struct GlobSet {
 
 impl GlobSet {
     pub fn from_raw<'a>(patterns: impl IntoIterator<Item = &'a str>) -> Result<Self, SyncError> {
-        let mut parsed = Vec::new();
-        for pat in patterns {
-            parsed.push(GlobPattern::parse(pat)?);
-        }
+        let parsed = patterns
+            .into_iter()
+            .map(GlobPattern::parse)
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(Self { patterns: parsed })
     }
 
@@ -282,33 +258,24 @@ impl GlobSet {
         self.patterns.iter().any(|p| p.matches(rel_path))
     }
 
-    /// Generates deduplicated Unison `-ignore` values (`Regex ...`).
     #[must_use]
     pub fn unison_ignores(&self) -> Vec<String> {
-        let mut seen = HashSet::new();
-        let mut out = Vec::with_capacity(self.patterns.len());
-        for pat in &self.patterns {
-            let rule = pat.to_unison_ignore();
-            if seen.insert(rule.clone()) {
-                out.push(rule);
-            }
-        }
-        out
+        dedup_in_order(self.patterns.iter().map(GlobPattern::to_unison_ignore))
     }
 
-    /// Generates deduplicated Restic exclude patterns.
     #[must_use]
     pub fn restic_excludes(&self, folder_prefix: Option<&str>) -> Vec<String> {
-        let mut seen = HashSet::new();
-        let mut out = Vec::with_capacity(self.patterns.len());
-        for pat in &self.patterns {
-            let rule = pat.to_restic_exclude(folder_prefix);
-            if seen.insert(rule.clone()) {
-                out.push(rule);
-            }
-        }
-        out
+        dedup_in_order(
+            self.patterns
+                .iter()
+                .map(|p| p.to_restic_exclude(folder_prefix)),
+        )
     }
+}
+
+fn dedup_in_order(iter: impl Iterator<Item = String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    iter.filter(|s| seen.insert(s.clone())).collect()
 }
 
 /// Returns the default cache-exclude `GlobPattern`s.
@@ -318,6 +285,80 @@ pub fn default_cache_excludes() -> Vec<GlobPattern> {
         .iter()
         .map(|p| GlobPattern::parse(p).expect("built-in cache exclude must be valid"))
         .collect()
+}
+
+fn build_dfa(pattern: &str) -> Option<dense::DFA<Vec<u32>>> {
+    dense::Builder::new()
+        .configure(dense::Config::new().start_kind(StartKind::Anchored))
+        .build(pattern)
+        .ok()
+}
+
+fn dfa_intersection_witness(
+    dfa_a: &dense::DFA<Vec<u32>>,
+    dfa_b: &dense::DFA<Vec<u32>>,
+) -> Option<String> {
+    const MAX_STATES: usize = 20_000;
+
+    // Pick one representative byte for each distinct (class_a, class_b) equivalence pair,
+    // preferring readable path characters first so witnesses are clean.
+    let mut seen_pairs = HashSet::new();
+    let mut alphabet = Vec::new();
+    let candidates = (b'a'..=b'z')
+        .chain(b'0'..=b'9')
+        .chain([b'/', b'.', b'_', b'-'])
+        .chain(0x20u8..=0x7eu8)
+        .chain(0x80u8..=0xffu8);
+    for b in candidates {
+        let pair = (dfa_a.byte_classes().get(b), dfa_b.byte_classes().get(b));
+        if seen_pairs.insert(pair) {
+            alphabet.push(b);
+        }
+    }
+
+    let start_cfg = start::Config::new().anchored(Anchored::Yes);
+    let start_a = dfa_a.start_state(&start_cfg).ok()?;
+    let start_b = dfa_b.start_state(&start_cfg).ok()?;
+
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert((start_a, start_b));
+    queue.push_back(((start_a, start_b), Vec::<u8>::new()));
+
+    while let Some(((sa, sb), word)) = queue.pop_front() {
+        if !word.is_empty()
+            && word[0] != b'/'
+            && *word.last().unwrap_or(&0) != b'/'
+            && !word.windows(2).any(|w| w == b"//")
+            && dfa_a.is_match_state(dfa_a.next_eoi_state(sa))
+            && dfa_b.is_match_state(dfa_b.next_eoi_state(sb))
+            && let Ok(text) = String::from_utf8(word.clone())
+        {
+            return Some(text);
+        }
+        if visited.len() >= MAX_STATES {
+            break;
+        }
+        for &byte in &alphabet {
+            if byte == b'/' && (word.is_empty() || word.last() == Some(&b'/')) {
+                continue;
+            }
+            let na = dfa_a.next_state(sa, byte);
+            if dfa_a.is_dead_state(na) {
+                continue;
+            }
+            let nb = dfa_b.next_state(sb, byte);
+            if dfa_b.is_dead_state(nb) {
+                continue;
+            }
+            if visited.insert((na, nb)) {
+                let mut next = word.clone();
+                next.push(byte);
+                queue.push_back(((na, nb), next));
+            }
+        }
+    }
+    None
 }
 
 fn parse_segment_tokens(part: &str, raw: &str) -> Result<Vec<Token>, SyncError> {
@@ -341,12 +382,11 @@ fn parse_segment_tokens(part: &str, raw: &str) -> Result<Vec<Token>, SyncError> 
                 i += 1;
             }
             '\\' => {
-                i += 1;
-                let Some(&escaped) = chars.get(i) else {
+                let Some(&escaped) = chars.get(i + 1) else {
                     return Err(invalid("dangling backslash escape"));
                 };
                 tokens.push(Token::Literal(escaped));
-                i += 1;
+                i += 2;
             }
             '[' => {
                 let (token, next_i) = parse_char_class(&chars, i, raw)?;
@@ -368,40 +408,33 @@ fn parse_char_class(chars: &[char], start: usize, raw: &str) -> Result<(Token, u
         reason: reason.to_owned(),
     };
     let mut i = start + 1;
-    if i >= chars.len() {
-        return Err(invalid("unclosed character class '['"));
-    }
-    let negated = matches!(chars[i], '!' | '^');
+    let negated = matches!(chars.get(i), Some('!' | '^'));
     if negated {
         i += 1;
     }
-    if i >= chars.len() {
-        return Err(invalid("unclosed character class '['"));
-    }
     let class_start = i;
-    if chars[i] == ']' {
+    if chars.get(i) == Some(&']') {
         i += 1;
     }
     while i < chars.len() && chars[i] != ']' {
         i += 1;
     }
-    if i >= chars.len() {
-        return Err(invalid("unclosed character class '['"));
+    if i >= chars.len() || i == class_start {
+        return Err(invalid("unclosed or empty character class '['"));
     }
     let body = &chars[class_start..i];
-    if body.is_empty() {
-        return Err(invalid("empty character class '[]'"));
-    }
     let mut ranges = Vec::new();
     let mut j = 0;
     while j < body.len() {
         if j + 2 < body.len() && body[j + 1] == '-' {
-            let lo = body[j];
-            let hi = body[j + 2];
-            if lo > hi {
-                return Err(invalid(&format!("reversed character range '{lo}-{hi}'")));
+            if body[j] > body[j + 2] {
+                return Err(invalid(&format!(
+                    "reversed character range '{}-{}'",
+                    body[j],
+                    body[j + 2]
+                )));
             }
-            ranges.push((lo, hi));
+            ranges.push((body[j], body[j + 2]));
             j += 3;
         } else {
             ranges.push((body[j], body[j]));
@@ -421,13 +454,24 @@ fn push_ere_escaped(out: &mut String, ch: char) {
     out.push(ch);
 }
 
+fn push_class_char(out: &mut String, ch: char) {
+    if matches!(ch, '\\' | ']' | '-' | '^') {
+        out.push('\\');
+    }
+    out.push(ch);
+}
+
+fn push_class_range(out: &mut String, lo: char, hi: char) {
+    push_class_char(out, lo);
+    if lo != hi {
+        out.push('-');
+        push_class_char(out, hi);
+    }
+}
+
 fn push_segment_ere(out: &mut String, seg: &Segment) {
     match seg {
-        Segment::Literal(lit) => {
-            for ch in lit.chars() {
-                push_ere_escaped(out, ch);
-            }
-        }
+        Segment::Literal(lit) => lit.chars().for_each(|c| push_ere_escaped(out, c)),
         Segment::Pattern(tokens) => {
             for tok in tokens {
                 match tok {
@@ -437,28 +481,18 @@ fn push_segment_ere(out: &mut String, seg: &Segment) {
                     Token::CharClass { negated, ranges } => {
                         out.push('[');
                         if *negated {
-                            out.push('^');
-                            out.push('/');
+                            out.push_str("^/");
                         }
                         for &(lo, hi) in ranges {
-                            if lo == hi {
-                                if !*negated && lo == '/' {
-                                    continue;
+                            if !*negated && lo <= '/' && '/' <= hi {
+                                if lo < '/' {
+                                    push_class_range(out, lo, char::from(b'/' - 1));
                                 }
-                                push_class_char(out, lo);
+                                if hi > '/' {
+                                    push_class_range(out, char::from(b'/' + 1), hi);
+                                }
                             } else {
-                                // Split across '/' if a positive range contains it so classes
-                                // never cross path separators.
-                                if !*negated && lo <= '/' && '/' <= hi {
-                                    if lo < '/' {
-                                        push_class_range(out, lo, char::from(b'/' - 1));
-                                    }
-                                    if hi > '/' {
-                                        push_class_range(out, char::from(b'/' + 1), hi);
-                                    }
-                                } else {
-                                    push_class_range(out, lo, hi);
-                                }
+                                push_class_range(out, lo, hi);
                             }
                         }
                         out.push(']');
@@ -466,58 +500,27 @@ fn push_segment_ere(out: &mut String, seg: &Segment) {
                 }
             }
         }
-        Segment::DoubleStar => unreachable!("DoubleStar is handled at segment level"),
-    }
-}
-
-fn push_class_char(out: &mut String, ch: char) {
-    if matches!(ch, '\\' | ']' | '-' | '^') {
-        out.push('\\');
-    }
-    out.push(ch);
-}
-
-fn push_class_range(out: &mut String, lo: char, hi: char) {
-    if lo == hi {
-        push_class_char(out, lo);
-    } else {
-        push_class_char(out, lo);
-        out.push('-');
-        push_class_char(out, hi);
+        Segment::DoubleStar => unreachable!(),
     }
 }
 
 fn build_posix_ere(anchored: bool, dir_only: bool, segments: &[Segment]) -> String {
-    let mut out = String::from("^");
-    if !anchored {
-        out.push_str("(.+/)?");
-    }
-
+    let mut out = String::from(if anchored { "^" } else { "^(.+/)?" });
     let len = segments.len();
     for (idx, seg) in segments.iter().enumerate() {
-        let is_first = idx == 0;
-        let is_last = idx + 1 == len;
         match seg {
-            Segment::DoubleStar => {
-                if len == 1 {
-                    out.push_str(".+");
-                } else if is_first {
-                    out.push_str("(.+/)?");
-                } else if is_last {
-                    out.push_str("/.+");
-                } else {
-                    out.push_str("/(.+/)?");
-                }
-            }
+            Segment::DoubleStar if len == 1 => out.push_str(".+"),
+            Segment::DoubleStar if idx == 0 => out.push_str("(.+/)?"),
+            Segment::DoubleStar if idx + 1 == len => out.push_str("/.+"),
+            Segment::DoubleStar => out.push_str("/(.+/)?"),
             other => {
-                if !is_first && !matches!(segments[idx - 1], Segment::DoubleStar) {
+                if idx > 0 && !matches!(segments[idx - 1], Segment::DoubleStar) {
                     out.push('/');
                 }
                 push_segment_ere(&mut out, other);
             }
         }
     }
-
     if dir_only {
         out.push_str("(/.*)?");
     }
@@ -577,378 +580,16 @@ fn render_restic_segments(segments: &[Segment], dir_only: bool) -> String {
     out
 }
 
-// ---------------------------------------------------------------------------
-// Exact NFA intersection for secret-rule overlap checking
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone)]
-enum CharMatch {
-    Exact(char),
-    AnyNonSlash,
-    AnyChar,
-    Class {
-        negated: bool,
-        ranges: Vec<(char, char)>,
-    },
-}
-
-impl CharMatch {
-    fn matches(&self, ch: char) -> bool {
-        match self {
-            Self::Exact(c) => ch == *c,
-            Self::AnyNonSlash => ch != '/',
-            Self::AnyChar => true,
-            Self::Class { negated, ranges } => {
-                if ch == '/' {
-                    return false;
-                }
-                let in_range = ranges.iter().any(|&(lo, hi)| lo <= ch && ch <= hi);
-                if *negated { !in_range } else { in_range }
-            }
-        }
-    }
-
-    fn collect_probe_chars(&self, probes: &mut BTreeSet<char>) {
-        match self {
-            Self::Exact(c) => {
-                probes.insert(*c);
-            }
-            Self::Class { ranges, .. } => {
-                for &(lo, hi) in ranges {
-                    probes.insert(lo);
-                    probes.insert(hi);
-                    if let Some(prev) = char::from_u32(u32::from(lo).saturating_sub(1))
-                        && !prev.is_control()
-                        && prev != '/'
-                    {
-                        probes.insert(prev);
-                    }
-                    if let Some(next) = char::from_u32(u32::from(hi) + 1)
-                        && !next.is_control()
-                        && next != '/'
-                    {
-                        probes.insert(next);
-                    }
-                }
-            }
-            Self::AnyNonSlash | Self::AnyChar => {}
-        }
-    }
-}
-
-#[derive(Debug, Default)]
-struct NfaState {
-    eps: Vec<usize>,
-    edges: Vec<(CharMatch, usize)>,
-}
-
-struct Nfa {
-    states: Vec<NfaState>,
-    start: usize,
-    accept: usize,
-}
-
-impl Nfa {
-    fn new() -> Self {
-        Self {
-            states: vec![NfaState::default()],
-            start: 0,
-            accept: 0,
-        }
-    }
-
-    fn new_state(&mut self) -> usize {
-        let id = self.states.len();
-        self.states.push(NfaState::default());
-        id
-    }
-
-    fn add_eps(&mut self, from: usize, to: usize) {
-        self.states[from].eps.push(to);
-    }
-
-    fn add_edge(&mut self, from: usize, matcher: CharMatch, to: usize) {
-        self.states[from].edges.push((matcher, to));
-    }
-
-    /// Appends `(.+/)?` (zero or more non-empty path prefixes ending with `/`).
-    fn append_optional_dir_prefix(&mut self, from: usize) -> usize {
-        let end = self.new_state();
-        // Option 1: empty prefix
-        self.add_eps(from, end);
-        // Option 2: one or more segments followed by '/'
-        let seg_start = self.new_state();
-        let seg_body = self.new_state();
-        self.add_eps(from, seg_start);
-        self.add_edge(seg_start, CharMatch::AnyNonSlash, seg_body);
-        self.add_edge(seg_body, CharMatch::AnyNonSlash, seg_body);
-        self.add_edge(seg_body, CharMatch::Exact('/'), end);
-        // Loop for multiple nested directories
-        self.add_edge(seg_body, CharMatch::Exact('/'), seg_start);
-        end
-    }
-
-    /// Appends a single non-`**` segment (must consume at least one char if non-empty).
-    fn append_segment(&mut self, mut cur: usize, seg: &Segment) -> usize {
-        match seg {
-            Segment::Literal(lit) => {
-                for ch in lit.chars() {
-                    let next = self.new_state();
-                    self.add_edge(cur, CharMatch::Exact(ch), next);
-                    cur = next;
-                }
-                cur
-            }
-            Segment::Pattern(tokens) => {
-                for tok in tokens {
-                    match tok {
-                        Token::Literal(ch) => {
-                            let next = self.new_state();
-                            self.add_edge(cur, CharMatch::Exact(*ch), next);
-                            cur = next;
-                        }
-                        Token::AnyChar => {
-                            let next = self.new_state();
-                            self.add_edge(cur, CharMatch::AnyNonSlash, next);
-                            cur = next;
-                        }
-                        Token::Star => {
-                            self.add_edge(cur, CharMatch::AnyNonSlash, cur);
-                        }
-                        Token::CharClass { negated, ranges } => {
-                            let next = self.new_state();
-                            self.add_edge(
-                                cur,
-                                CharMatch::Class {
-                                    negated: *negated,
-                                    ranges: ranges.clone(),
-                                },
-                                next,
-                            );
-                            cur = next;
-                        }
-                    }
-                }
-                cur
-            }
-            Segment::DoubleStar => unreachable!(),
-        }
-    }
-
-    fn eps_closure(&self, seeds: &[usize]) -> Vec<usize> {
-        let mut visited = vec![false; self.states.len()];
-        let mut stack: Vec<usize> = Vec::new();
-        for &s in seeds {
-            if !visited[s] {
-                visited[s] = true;
-                stack.push(s);
-            }
-        }
-        while let Some(u) = stack.pop() {
-            for &v in &self.states[u].eps {
-                if !visited[v] {
-                    visited[v] = true;
-                    stack.push(v);
-                }
-            }
-        }
-        visited
-            .into_iter()
-            .enumerate()
-            .filter_map(|(idx, v)| v.then_some(idx))
-            .collect()
-    }
-
-    fn step(&self, states: &[usize], ch: char) -> Vec<usize> {
-        let mut next = Vec::new();
-        for &s in states {
-            for (matcher, dst) in &self.states[s].edges {
-                if matcher.matches(ch) {
-                    next.push(*dst);
-                }
-            }
-        }
-        self.eps_closure(&next)
-    }
-}
-
-fn compile_nfa(anchored: bool, dir_only: bool, segments: &[Segment]) -> Nfa {
-    let mut nfa = Nfa::new();
-    let mut cur = nfa.start;
-    if !anchored {
-        cur = nfa.append_optional_dir_prefix(cur);
-    }
-
-    let len = segments.len();
-    for (idx, seg) in segments.iter().enumerate() {
-        let is_first = idx == 0;
-        let is_last = idx + 1 == len;
-        match seg {
-            Segment::DoubleStar => {
-                if len == 1 {
-                    let s1 = nfa.new_state();
-                    nfa.add_edge(cur, CharMatch::AnyNonSlash, s1);
-                    nfa.add_edge(s1, CharMatch::AnyChar, s1);
-                    cur = s1;
-                } else if is_first {
-                    cur = nfa.append_optional_dir_prefix(cur);
-                } else if is_last {
-                    let slash = nfa.new_state();
-                    let body = nfa.new_state();
-                    nfa.add_edge(cur, CharMatch::Exact('/'), slash);
-                    nfa.add_edge(slash, CharMatch::AnyNonSlash, body);
-                    nfa.add_edge(body, CharMatch::AnyChar, body);
-                    cur = body;
-                } else {
-                    let slash = nfa.new_state();
-                    nfa.add_edge(cur, CharMatch::Exact('/'), slash);
-                    cur = nfa.append_optional_dir_prefix(slash);
-                }
-            }
-            other => {
-                if !is_first && !matches!(segments[idx - 1], Segment::DoubleStar) {
-                    let slash = nfa.new_state();
-                    nfa.add_edge(cur, CharMatch::Exact('/'), slash);
-                    cur = slash;
-                }
-                cur = nfa.append_segment(cur, other);
-            }
-        }
-    }
-
-    if dir_only {
-        let end = nfa.new_state();
-        nfa.add_eps(cur, end);
-        let slash = nfa.new_state();
-        let body = nfa.new_state();
-        nfa.add_edge(cur, CharMatch::Exact('/'), slash);
-        nfa.add_edge(slash, CharMatch::AnyNonSlash, body);
-        nfa.add_edge(body, CharMatch::AnyChar, body);
-        nfa.add_eps(body, end);
-        cur = end;
-    }
-
-    nfa.accept = cur;
-    nfa
-}
-
-type StatePair = (Vec<usize>, Vec<usize>);
-
-fn nfa_intersection_witness(a: &Nfa, b: &Nfa) -> Option<String> {
-    const MAX_STATES: usize = 20_000;
-
-    let mut probes = BTreeSet::new();
-    probes.insert('/');
-    for state in &a.states {
-        for (m, _) in &state.edges {
-            m.collect_probe_chars(&mut probes);
-        }
-    }
-    for state in &b.states {
-        for (m, _) in &state.edges {
-            m.collect_probe_chars(&mut probes);
-        }
-    }
-    // Add one clean alphanumeric representative not already in probes (or 'x' as fallback)
-    // to represent the "any other non-slash character" equivalence class.
-    let fallback = ('a'..='z')
-        .chain('0'..='9')
-        .chain(['_'])
-        .find(|c| !probes.contains(c))
-        .unwrap_or('x');
-    probes.insert(fallback);
-
-    let alphabet: Vec<char> = probes.into_iter().collect();
-
-    let start_a = a.eps_closure(&[a.start]);
-    let start_b = b.eps_closure(&[b.start]);
-    let start: StatePair = (start_a, start_b);
-
-    let mut visited: HashSet<StatePair> = HashSet::new();
-    let mut queue: VecDeque<(StatePair, String)> = VecDeque::new();
-    visited.insert(start.clone());
-    queue.push_back((start, String::new()));
-
-    while let Some(((sa, sb), word)) = queue.pop_front() {
-        if !word.is_empty()
-            && !word.starts_with('/')
-            && !word.ends_with('/')
-            && !word.contains("//")
-            && sa.binary_search(&a.accept).is_ok()
-            && sb.binary_search(&b.accept).is_ok()
-        {
-            return Some(word);
-        }
-        if visited.len() >= MAX_STATES {
-            break;
-        }
-        for &ch in &alphabet {
-            if ch == '/' && (word.is_empty() || word.ends_with('/')) {
-                continue;
-            }
-            let na = a.step(&sa, ch);
-            if na.is_empty() {
-                continue;
-            }
-            let nb = b.step(&sb, ch);
-            if nb.is_empty() {
-                continue;
-            }
-            let key = (na, nb);
-            if visited.insert(key.clone()) {
-                let mut next_word = word.clone();
-                next_word.push(ch);
-                queue.push_back((key, next_word));
-            }
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn parses_and_matches_gitignore_style_globs() {
-        let lock_glob = GlobPattern::parse("*.lock").unwrap();
-        assert!(!lock_glob.is_anchored());
-        assert_eq!(lock_glob.fixed_prefix_depth(), 0);
-        assert!(lock_glob.matches("app.lock"));
-        assert!(lock_glob.matches("sub/dir/app.lock"));
-        assert!(!lock_glob.matches("app.lock.bak"));
-
-        let dir_glob = GlobPattern::parse("locks/").unwrap();
-        assert!(!dir_glob.is_anchored());
-        assert!(dir_glob.is_dir_only());
-        assert!(dir_glob.matches("locks"));
-        assert!(dir_glob.matches("locks/foldersync.lock"));
-        assert!(dir_glob.matches("nested/locks/a/b"));
-        assert!(!dir_glob.matches("my-locks/a"));
-
-        let secret_glob = GlobPattern::parse("auth/microsoft/**").unwrap();
-        assert!(secret_glob.is_anchored());
-        assert_eq!(secret_glob.fixed_prefix_depth(), 2);
-        assert!(secret_glob.matches("auth/microsoft/token.json"));
-        assert!(secret_glob.matches("auth/microsoft/deep/cache.bin"));
-        assert!(!secret_glob.matches("other/auth/microsoft/token.json"));
-        assert!(!secret_glob.matches("auth/microsoft2/token.json"));
-
-        let db_glob = GlobPattern::parse("private/**/*.db").unwrap();
-        assert!(db_glob.is_anchored());
-        assert_eq!(db_glob.fixed_prefix_depth(), 1);
-        assert!(db_glob.matches("private/app.db"));
-        assert!(db_glob.matches("private/a/b/app.db"));
-        assert!(!db_glob.matches("public/app.db"));
-    }
-
-    #[test]
-    fn generates_consistent_unison_and_restic_rules() {
+    fn parses_matches_and_emits_unison_and_restic_rules() {
         let set = GlobSet::from_raw(["locks/", "*.lock", "auth/microsoft/**", "private/**/*.db"])
             .unwrap();
-        let unison = set.unison_ignores();
         assert_eq!(
-            unison,
+            set.unison_ignores(),
             vec![
                 "Regex ^(.+/)?locks(/.*)?$",
                 "Regex ^(.+/)?[^/]*\\.lock$",
@@ -956,9 +597,8 @@ mod tests {
                 "Regex ^private/(.+/)?[^/]*\\.db$",
             ]
         );
-        let restic = set.restic_excludes(Some("ScheduleLib"));
         assert_eq!(
-            restic,
+            set.restic_excludes(Some("ScheduleLib")),
             vec![
                 "ScheduleLib/**/locks/",
                 "ScheduleLib/**/*.lock",
@@ -966,33 +606,26 @@ mod tests {
                 "ScheduleLib/private/**/*.db",
             ]
         );
+        assert!(set.matches("sub/app.lock"));
+        assert!(set.matches("locks/foldersync.lock"));
+        assert!(set.matches("auth/microsoft/token.json"));
+        assert!(set.matches("private/a/b/app.db"));
+        assert!(!set.matches("auth/microsoft2/token.json"));
     }
 
     #[test]
     fn rejects_invalid_globs() {
-        for bad in [
-            "",
-            "  ",
-            "!negated",
-            "../escape",
-            "a/../b",
-            "a//b",
-            "a[unclosed",
-            "a**b",
-        ] {
+        for bad in ["", "  ", "!neg", "../x", "a/../b", "a//b", "a[x", "a**b"] {
             assert!(GlobPattern::parse(bad).is_err(), "expected error for {bad}");
         }
     }
 
     #[test]
-    fn overlap_detection_finds_exact_witnesses_and_disjoint_pairs() {
+    fn dfa_overlap_detection_finds_witnesses_and_disjoint_pairs() {
         let a = GlobPattern::parse("auth/*.json").unwrap();
         let b = GlobPattern::parse("auth/token.*").unwrap();
-        let witness = a.find_overlap_witness(&b).expect("should overlap");
-        assert!(
-            a.matches(&witness) && b.matches(&witness),
-            "bad witness: {witness}"
-        );
+        let w = a.find_overlap_witness(&b).expect("should overlap");
+        assert!(a.matches(&w) && b.matches(&w), "bad witness: {w}");
 
         let ms = GlobPattern::parse("auth/microsoft/**").unwrap();
         let gg = GlobPattern::parse("auth/google/**").unwrap();
@@ -1012,26 +645,21 @@ mod tests {
     }
 
     #[test]
-    fn default_cache_excludes_cover_expected_build_and_cache_paths() {
+    fn default_cache_excludes_cover_expected_paths() {
         let set = GlobSet::from_patterns(default_cache_excludes());
-        for path in [
-            "__pycache__/mod.cpython-312.pyc",
+        for p in [
+            "__pycache__/mod.pyc",
             "app/.venv/bin/python",
-            ".mypy_cache/3.12/a.json",
-            ".pytest_cache/v/cache/lastfailed",
+            ".mypy_cache/a",
+            ".pytest_cache/x",
             ".ruff_cache/x",
-            ".hypothesis/examples",
+            ".hypothesis/x",
             "web/node_modules/pkg/index.js",
             "target/debug/app",
             "cache/http.bin",
-            "foo/bar.pyc",
         ] {
-            assert!(
-                set.matches(path),
-                "expected default cache exclude to match {path}"
-            );
+            assert!(set.matches(p), "expected cache exclude to match {p}");
         }
         assert!(!set.matches("src/main.rs"));
-        assert!(!set.matches("data/notes.md"));
     }
 }

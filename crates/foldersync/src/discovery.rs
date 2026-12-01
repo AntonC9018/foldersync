@@ -1,15 +1,15 @@
-//! Discovery of `.sync.toml` folders across configured roots, stopping at the first manifest
-//! and treating any nested manifest as an error.
+//! Discovery of `.sync.toml` folders across configured roots using `walkdir`, stopping at the
+//! first manifest and treating any nested manifest as an error.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+
+use walkdir::WalkDir;
 
 use crate::config::{home_dir, realpath_lossy, relative_to_home};
 use crate::error::SyncError;
 use crate::manifest::{MANIFEST_FILE, ValidatedManifest};
 
-/// Directories skipped while descending roots looking for manifests.
 const SKIP_DIRS: &[&str] = &[
     ".git",
     "__pycache__",
@@ -32,25 +32,54 @@ pub struct DiscoveredFolder {
     pub manifest: ValidatedManifest,
 }
 
-/// Scans `roots` for `.sync.toml` manifests.
-///
-/// Discovery stops registering subtrees at the first manifest found, and fails with
-/// `SyncError::NestedManifest` if any manifest exists beneath another manifest (within a root
-/// or across overlapping roots).
+/// Scans `roots` for `.sync.toml` manifests. Stops registering subtrees at the first manifest
+/// found, and returns `SyncError::NestedManifest` if any manifest exists beneath another.
 pub fn discover_folders(roots: &[PathBuf]) -> Result<Vec<DiscoveredFolder>, SyncError> {
-    let mut found_by_path: BTreeMap<PathBuf, ValidatedManifest> = BTreeMap::new();
-    let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut found: BTreeMap<PathBuf, ValidatedManifest> = BTreeMap::new();
 
     for root in roots {
-        let canon = realpath_lossy(root);
-        if !canon.is_dir() {
+        let canon_root = realpath_lossy(root);
+        if !canon_root.is_dir() {
             continue;
         }
-        walk_root(&canon, &mut visited_dirs, &mut found_by_path)?;
+        let mut iter = WalkDir::new(&canon_root)
+            .follow_links(false)
+            .sort_by_file_name()
+            .into_iter();
+        while let Some(entry) = iter.next() {
+            let Ok(entry) = entry else { continue };
+            if !entry.file_type().is_dir() || entry.file_type().is_symlink() {
+                continue;
+            }
+            if entry.depth() > 0
+                && entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| SKIP_DIRS.contains(&n))
+            {
+                iter.skip_current_dir();
+                continue;
+            }
+            let dir = realpath_lossy(entry.path());
+            let manifest_path = dir.join(MANIFEST_FILE);
+            if manifest_path.is_file() {
+                if let std::collections::btree_map::Entry::Vacant(slot) = found.entry(dir) {
+                    let manifest = ValidatedManifest::load_file(&manifest_path)?;
+                    if let Some(nested) = find_nested_manifest(slot.key())? {
+                        return Err(SyncError::NestedManifest {
+                            outer: slot.key().clone(),
+                            inner: nested,
+                        });
+                    }
+                    slot.insert(manifest);
+                }
+                iter.skip_current_dir();
+            }
+        }
     }
 
     // Check across overlapping roots: no discovered folder may be an ancestor of another.
-    let paths: Vec<PathBuf> = found_by_path.keys().cloned().collect();
+    let paths: Vec<PathBuf> = found.keys().cloned().collect();
     for i in 0..paths.len() {
         for j in (i + 1)..paths.len() {
             if paths[j].starts_with(&paths[i]) {
@@ -62,41 +91,42 @@ pub fn discover_folders(roots: &[PathBuf]) -> Result<Vec<DiscoveredFolder>, Sync
         }
     }
 
-    let mut folders = Vec::with_capacity(found_by_path.len());
     let home = realpath_lossy(&home_dir());
-    for (path, manifest) in found_by_path {
-        let rel_home = relative_to_home(&path).unwrap_or_else(|_| {
-            path.strip_prefix(&home).map_or_else(
-                |_| path.to_string_lossy().into_owned(),
-                |p| p.to_string_lossy().into_owned(),
-            )
-        });
-        let preferred_id = manifest
-            .raw
-            .name
-            .clone()
-            .or_else(|| manifest.raw.group.as_ref().map(|g| g.name.clone()))
-            .or_else(|| {
-                path.file_name()
-                    .and_then(|n| n.to_str())
-                    .map(ToOwned::to_owned)
-            })
-            .unwrap_or_else(|| rel_home.clone());
-        folders.push(DiscoveredFolder {
-            id: preferred_id,
-            path,
-            rel_home,
-            manifest,
-        });
-    }
+    let mut folders: Vec<DiscoveredFolder> = found
+        .into_iter()
+        .map(|(path, manifest)| {
+            let rel_home = relative_to_home(&path).unwrap_or_else(|_| {
+                path.strip_prefix(&home).map_or_else(
+                    |_| path.to_string_lossy().into_owned(),
+                    |p| p.to_string_lossy().into_owned(),
+                )
+            });
+            let id = manifest
+                .raw
+                .name
+                .clone()
+                .or_else(|| manifest.raw.group.as_ref().map(|g| g.name.clone()))
+                .or_else(|| {
+                    path.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(ToOwned::to_owned)
+                })
+                .unwrap_or_else(|| rel_home.clone());
+            DiscoveredFolder {
+                id,
+                path,
+                rel_home,
+                manifest,
+            }
+        })
+        .collect();
 
-    // Disambiguate colliding folder IDs with their relative-to-home path.
-    let mut id_counts: HashMap<String, usize> = HashMap::new();
+    let mut counts: HashMap<String, usize> = HashMap::new();
     for f in &folders {
-        *id_counts.entry(f.id.clone()).or_insert(0) += 1;
+        *counts.entry(f.id.clone()).or_insert(0) += 1;
     }
     for f in &mut folders {
-        if id_counts.get(&f.id).copied().unwrap_or(0) > 1 {
+        if counts.get(&f.id).copied().unwrap_or(0) > 1 {
             f.id.clone_from(&f.rel_home);
         }
     }
@@ -104,87 +134,21 @@ pub fn discover_folders(roots: &[PathBuf]) -> Result<Vec<DiscoveredFolder>, Sync
     Ok(folders)
 }
 
-fn walk_root(
-    dir: &Path,
-    visited: &mut HashSet<PathBuf>,
-    found: &mut BTreeMap<PathBuf, ValidatedManifest>,
-) -> Result<(), SyncError> {
-    let canon = realpath_lossy(dir);
-    if !visited.insert(canon.clone()) {
-        return Ok(());
-    }
-
-    let manifest_path = canon.join(MANIFEST_FILE);
-    if manifest_path.is_file() {
-        let manifest = ValidatedManifest::load_file(&manifest_path)?;
-        // Stop registering deeper folders, but verify no nested manifest exists beneath this one.
-        if let Some(nested) = find_nested_manifest(&canon)? {
-            return Err(SyncError::NestedManifest {
-                outer: canon,
-                inner: nested,
-            });
-        }
-        found.insert(canon, manifest);
-        return Ok(());
-    }
-
-    let entries = match fs::read_dir(&canon) {
-        Ok(rd) => rd,
-        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return Ok(()),
-        Err(err) => return Err(SyncError::Io(err)),
-    };
-
-    let mut subdirs = Vec::new();
-    for entry in entries {
-        let entry = entry?;
-        let file_type = entry.file_type()?;
-        // Never follow directory symlinks during discovery.
-        if !file_type.is_dir() || file_type.is_symlink() {
-            continue;
-        }
-        let name = entry.file_name();
-        if let Some(name_str) = name.to_str()
-            && SKIP_DIRS.contains(&name_str)
-        {
-            continue;
-        }
-        subdirs.push(entry.path());
-    }
-    subdirs.sort();
-    for sub in subdirs {
-        walk_root(&sub, visited, found)?;
-    }
-    Ok(())
-}
-
-/// Checks whether any subdirectory strictly inside `current` contains a nested `.sync.toml`.
-pub fn find_nested_manifest(current: &Path) -> Result<Option<PathBuf>, SyncError> {
-    let entries = match fs::read_dir(current) {
-        Ok(rd) => rd,
-        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return Ok(None),
-        Err(err) => return Err(SyncError::Io(err)),
-    };
-    let mut subdirs = Vec::new();
-    for entry in entries {
-        let entry = entry?;
-        let ft = entry.file_type()?;
-        if !ft.is_dir() || ft.is_symlink() {
-            continue;
-        }
-        let name = entry.file_name();
-        if name == ".git" {
-            continue;
-        }
-        subdirs.push(entry.path());
-    }
-    subdirs.sort();
-    for sub in subdirs {
-        let candidate = sub.join(MANIFEST_FILE);
-        if candidate.is_file() {
-            return Ok(Some(candidate));
-        }
-        if let Some(found) = find_nested_manifest(&sub)? {
-            return Ok(Some(found));
+/// Checks whether any subdirectory strictly inside `dir` contains a nested `.sync.toml`.
+pub fn find_nested_manifest(dir: &Path) -> Result<Option<PathBuf>, SyncError> {
+    let iter = WalkDir::new(dir)
+        .min_depth(1)
+        .follow_links(false)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|e| e.file_name() != ".git");
+    for entry in iter {
+        let Ok(entry) = entry else { continue };
+        if entry.file_type().is_dir() && !entry.file_type().is_symlink() {
+            let candidate = entry.path().join(MANIFEST_FILE);
+            if candidate.is_file() {
+                return Ok(Some(candidate));
+            }
         }
     }
     Ok(None)
@@ -192,6 +156,8 @@ pub fn find_nested_manifest(current: &Path) -> Result<Option<PathBuf>, SyncError
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     #[test]
@@ -209,7 +175,6 @@ mod tests {
         assert_eq!(found[0].id, "alpha");
         assert_eq!(found[1].id, "beta");
 
-        // Adding a nested manifest inside alpha must fail discovery.
         let nested = app_a.join("child");
         fs::create_dir_all(&nested).unwrap();
         fs::write(nested.join(MANIFEST_FILE), "exclude = []\n").unwrap();

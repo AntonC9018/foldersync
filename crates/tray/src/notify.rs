@@ -4,30 +4,33 @@
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Sender};
 use std::thread;
-use std::time::Duration;
 
 use fetch_guard::tray::format::escape_notification_body;
+use foldersync::notify::{Urgency, send_on_connection};
 use review_view::sanitize_line;
 
 use crate::launch::kde_integration_enabled;
 use crate::sources::TraySnapshot;
 
-const NOTIFY_TIMEOUT: Duration = Duration::from_secs(5);
 const APP_TITLE: &str = "Foldersync";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NotifyLevel {
-    Info,
-    Warning,
-    Critical,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotifyMessage {
     pub title: String,
     pub body: String,
-    pub level: NotifyLevel,
+    pub level: Urgency,
     pub sticky: bool,
+}
+
+impl NotifyMessage {
+    fn new(section: &str, body: String, level: Urgency, sticky: bool) -> Self {
+        Self {
+            title: format!("{APP_TITLE} — {section}"),
+            body,
+            level,
+            sticky,
+        }
+    }
 }
 
 /// Pure state-change tracker enforcing the friction budget ("a notification only once per change
@@ -39,10 +42,8 @@ pub struct NotificationTracker {
 }
 
 impl NotificationTracker {
-    /// Compares `snapshot` against the previously observed state map and returns notifications
-    /// ONLY for keys whose state newly entered or changed since the previous poll.
-    ///
-    /// The very first call seeds the baseline silently (quiet badge on startup, no startup spam).
+    /// Returns notifications ONLY for state keys that newly entered or changed since the last
+    /// poll. The first call seeds the baseline silently (quiet badge on startup).
     pub fn diff(&mut self, snapshot: &TraySnapshot) -> Vec<NotifyMessage> {
         let current = snapshot_state_map(snapshot);
         if !self.seeded {
@@ -50,169 +51,153 @@ impl NotificationTracker {
             self.last_states = current.into_iter().map(|(k, (fp, _))| (k, fp)).collect();
             return Vec::new();
         }
-
+        let mut keys: Vec<&String> = current.keys().collect();
+        keys.sort();
         let mut messages = Vec::new();
-        let mut next_states = HashMap::with_capacity(current.len());
-        let mut ordered_keys: Vec<&String> = current.keys().collect();
-        ordered_keys.sort();
-
-        for key in ordered_keys {
+        let mut next = HashMap::with_capacity(current.len());
+        for key in keys {
             let (fp, msg) = &current[key];
             if self.last_states.get(key) != Some(fp) {
                 messages.push(msg.clone());
             }
-            next_states.insert(key.clone(), fp.clone());
+            next.insert(key.clone(), fp.clone());
         }
-        self.last_states = next_states;
+        self.last_states = next;
         messages
     }
 }
 
-/// Maps every active noteworthy state across all three sources to `(fingerprint, NotifyMessage)`.
 fn snapshot_state_map(snapshot: &TraySnapshot) -> HashMap<String, (String, NotifyMessage)> {
     let mut map = HashMap::new();
 
-    // 1. Lockdown pending rows.
     if let Some(lockdown) = &snapshot.lockdown {
         for item in lockdown.pending_items() {
-            let key = format!("lockdown:{}", item.id);
             let detail = item
                 .steps
                 .as_deref()
                 .or(item.reason.as_deref())
                 .unwrap_or("requires confirmation");
-            let fp = format!("{}:{detail}", item.kind_label());
             map.insert(
-                key,
+                format!("lockdown:{}", item.id),
                 (
-                    fp,
-                    NotifyMessage {
-                        title: format!("{APP_TITLE} — Lockdown"),
-                        body: format!("{} ({}): {detail}", item.id, item.kind_label()),
-                        level: NotifyLevel::Critical,
-                        sticky: true,
-                    },
+                    format!("{}:{detail}", item.kind_label()),
+                    NotifyMessage::new(
+                        "Lockdown",
+                        format!("{} ({}): {detail}", item.id, item.kind_label()),
+                        Urgency::Critical,
+                        true,
+                    ),
                 ),
             );
         }
     }
 
-    // 2. fetch-guard repositories.
     if let Some(repos) = &snapshot.fetch_guard {
         for repo in repos {
             let s = &repo.status;
-            let name = &s.name;
             if s.rewritten {
-                let key = format!("fg:rewritten:{}", s.path);
-                let fp = s.remote.clone().unwrap_or_default();
                 map.insert(
-                    key,
+                    format!("fg:rewritten:{}", s.path),
                     (
-                        fp,
-                        NotifyMessage {
-                            title: format!("{APP_TITLE} — Git"),
-                            body: format!(
-                                "{name}: history was rewritten on the remote. Merging is refused until you inspect it."
-                            ),
-                            level: NotifyLevel::Critical,
-                            sticky: true,
-                        },
+                        s.remote.clone().unwrap_or_default(),
+                        NotifyMessage::new(
+                            "Git",
+                            format!("{}: history was rewritten on the remote.", s.name),
+                            Urgency::Critical,
+                            true,
+                        ),
                     ),
                 );
             } else if !repo.flagged.is_empty() {
-                let key = format!("fg:flagged:{}", s.path);
-                let fp = format!(
-                    "{}:{}",
-                    s.remote.as_deref().unwrap_or(""),
-                    repo.flagged.len()
-                );
                 map.insert(
-                    key,
+                    format!("fg:flagged:{}", s.path),
                     (
-                        fp,
-                        NotifyMessage {
-                            title: format!("{APP_TITLE} — Git"),
-                            body: format!(
-                                "{name}: {} incoming commit(s) with {} flag(s) to review",
+                        format!(
+                            "{}:{}",
+                            s.remote.as_deref().unwrap_or(""),
+                            repo.flagged.len()
+                        ),
+                        NotifyMessage::new(
+                            "Git",
+                            format!(
+                                "{}: {} incoming commit(s) with {} flag(s) to review",
+                                s.name,
                                 s.incoming.len(),
                                 repo.flagged.len()
                             ),
-                            level: NotifyLevel::Info,
-                            sticky: false,
-                        },
+                            Urgency::Info,
+                            false,
+                        ),
                     ),
                 );
             }
             if let Some(finished) = s.llm.finished {
-                let key = format!("fg:llm:{}", s.path);
                 let verdict = s.llm.verdict.as_deref().unwrap_or("unknown");
-                let fp = format!("{finished}:{verdict}");
                 let level = if verdict == "clean" {
-                    NotifyLevel::Info
+                    Urgency::Info
                 } else {
-                    NotifyLevel::Warning
+                    Urgency::Warning
                 };
                 map.insert(
-                    key,
+                    format!("fg:llm:{}", s.path),
                     (
-                        fp,
-                        NotifyMessage {
-                            title: format!("{APP_TITLE} — Git"),
-                            body: format!("{name}: LLM review {verdict}"),
+                        format!("{finished}:{verdict}"),
+                        NotifyMessage::new(
+                            "Git",
+                            format!("{}: LLM review {verdict}", s.name),
                             level,
-                            sticky: false,
-                        },
+                            false,
+                        ),
                     ),
                 );
             }
         }
     }
 
-    // 3. foldersync folders & missing delivered secrets.
-    if let Some(fs_report) = &snapshot.foldersync {
-        for folder in &fs_report.folders {
+    if let Some(fs) = &snapshot.foldersync {
+        for folder in &fs.folders {
             if let Some(md) = &folder.mass_delete {
-                let key = format!("fs:mass_delete:{}", folder.id);
-                let fp = format!("{}:{}:{}", md.side, md.delete_count, md.total_count);
                 map.insert(
-                    key,
+                    format!("fs:mass_delete:{}", folder.id),
                     (
-                        fp,
-                        NotifyMessage {
-                            title: format!("{APP_TITLE} — Sync"),
-                            body: format!(
+                        format!("{}:{}:{}", md.side, md.delete_count, md.total_count),
+                        NotifyMessage::new(
+                            "Sync",
+                            format!(
                                 "{}: sync stopped (would delete {}/{} files on {})",
                                 folder.id, md.delete_count, md.total_count, md.side
                             ),
-                            level: NotifyLevel::Critical,
-                            sticky: true,
-                        },
+                            Urgency::Critical,
+                            true,
+                        ),
                     ),
                 );
             }
             if !folder.held_items.is_empty() {
-                let key = format!("fs:held:{}", folder.id);
-                let ids: Vec<&str> = folder.held_items.iter().map(|h| h.id.as_str()).collect();
-                let fp = ids.join(",");
+                let fp = folder
+                    .held_items
+                    .iter()
+                    .map(|h| h.id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",");
                 map.insert(
-                    key,
+                    format!("fs:held:{}", folder.id),
                     (
                         fp,
-                        NotifyMessage {
-                            title: format!("{APP_TITLE} — Sync"),
-                            body: format!(
+                        NotifyMessage::new(
+                            "Sync",
+                            format!(
                                 "{}: {} incoming file(s) held for review",
                                 folder.id,
                                 folder.held_items.len()
                             ),
-                            level: NotifyLevel::Info,
-                            sticky: false,
-                        },
+                            Urgency::Info,
+                            false,
+                        ),
                     ),
                 );
             }
             if !folder.conflicts.is_empty() {
-                let key = format!("fs:conflicts:{}", folder.id);
                 let fp = folder
                     .conflicts
                     .iter()
@@ -220,84 +205,79 @@ fn snapshot_state_map(snapshot: &TraySnapshot) -> HashMap<String, (String, Notif
                     .collect::<Vec<_>>()
                     .join(",");
                 map.insert(
-                    key,
+                    format!("fs:conflicts:{}", folder.id),
                     (
                         fp,
-                        NotifyMessage {
-                            title: format!("{APP_TITLE} — Sync"),
-                            body: format!(
+                        NotifyMessage::new(
+                            "Sync",
+                            format!(
                                 "{}: {} conflict(s) (laptop version saved in discarded/)",
                                 folder.id,
                                 folder.conflicts.len()
                             ),
-                            level: NotifyLevel::Warning,
-                            sticky: false,
-                        },
+                            Urgency::Warning,
+                            false,
+                        ),
                     ),
                 );
             }
             if folder.consecutive_lock_skips >= 6 {
-                let key = format!("fs:lock_skip:{}", folder.id);
-                // Bucket by threshold crossing ("6+") so hour 7, 8, ... do not re-notify hourly!
-                let fp = "skipped-6plus".to_owned();
                 map.insert(
-                    key,
+                    format!("fs:lock_skip:{}", folder.id),
                     (
-                        fp,
-                        NotifyMessage {
-                            title: format!("{APP_TITLE} — Sync"),
-                            body: format!(
+                        "skipped-6plus".to_owned(),
+                        NotifyMessage::new(
+                            "Sync",
+                            format!(
                                 "{}: skipped {} hours in a row (lock busy)",
                                 folder.id, folder.consecutive_lock_skips
                             ),
-                            level: NotifyLevel::Warning,
-                            sticky: false,
-                        },
+                            Urgency::Warning,
+                            false,
+                        ),
                     ),
                 );
             }
-            let missing_ids: Vec<String> = folder
+            let missing: Vec<String> = folder
                 .missing_secrets
                 .iter()
                 .flat_map(|(host, list)| list.iter().map(move |s| format!("{host}:{}", s.id)))
                 .collect();
-            if !missing_ids.is_empty() {
-                let key = format!("fs:missing_secrets:{}", folder.id);
-                let fp = missing_ids.join(",");
+            if !missing.is_empty() {
                 map.insert(
-                    key,
+                    format!("fs:missing_secrets:{}", folder.id),
                     (
-                        fp,
-                        NotifyMessage {
-                            title: format!("{APP_TITLE} — Secrets"),
-                            body: format!("{}: missing {} secret(s)", folder.id, missing_ids.len()),
-                            level: NotifyLevel::Warning,
-                            sticky: false,
-                        },
+                        missing.join(","),
+                        NotifyMessage::new(
+                            "Secrets",
+                            format!("{}: missing {} secret(s)", folder.id, missing.len()),
+                            Urgency::Warning,
+                            false,
+                        ),
                     ),
                 );
             }
         }
 
-        let delivered_missing: Vec<String> = fs_report
+        let delivered: Vec<String> = fs
             .missing_delivered_secrets
             .iter()
             .flat_map(|(host, list)| list.iter().map(move |s| format!("{host}:{}", s.id)))
             .collect();
-        if !delivered_missing.is_empty() {
+        if !delivered.is_empty() {
             map.insert(
                 "fs:delivered_secrets".to_owned(),
                 (
-                    delivered_missing.join(","),
-                    NotifyMessage {
-                        title: format!("{APP_TITLE} — Secrets"),
-                        body: format!(
+                    delivered.join(","),
+                    NotifyMessage::new(
+                        "Secrets",
+                        format!(
                             "{} delivered credential(s) missing on host(s)",
-                            delivered_missing.len()
+                            delivered.len()
                         ),
-                        level: NotifyLevel::Warning,
-                        sticky: false,
-                    },
+                        Urgency::Warning,
+                        false,
+                    ),
                 ),
             );
         }
@@ -306,8 +286,6 @@ fn snapshot_state_map(snapshot: &TraySnapshot) -> HashMap<String, (String, Notif
     map
 }
 
-/// Formats a notification body safely: HTML-escaped when KDE rich-markup integration is enabled,
-/// plain sanitized text otherwise.
 #[must_use]
 pub fn format_notification_body(body: &str) -> String {
     if kde_integration_enabled() {
@@ -317,52 +295,15 @@ pub fn format_notification_body(body: &str) -> String {
     }
 }
 
-/// Dedicated background worker reusing a single session D-Bus connection so notifications never
-/// block the tray event loop.
 #[must_use]
 pub fn start_notifier() -> Sender<NotifyMessage> {
     let (tx, rx) = mpsc::channel::<NotifyMessage>();
     thread::spawn(move || {
-        let mut conn: Option<zbus::blocking::Connection> = None;
+        let mut conn = None;
         while let Ok(msg) = rx.recv() {
             let body = format_notification_body(&msg.body);
             let title = sanitize_line(&msg.title, false);
-            let (urgency, icon): (u8, &str) = match msg.level {
-                NotifyLevel::Info => (1, "dialog-information"),
-                NotifyLevel::Warning => (1, "dialog-warning"),
-                NotifyLevel::Critical => (2, "dialog-error"),
-            };
-            let mut hints: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::new();
-            hints.insert("urgency", zbus::zvariant::Value::U8(urgency));
-            let timeout_ms: i32 = if msg.sticky { 0 } else { -1 };
-            let empty_actions: Vec<&str> = Vec::new();
-
-            if conn.is_none() {
-                conn = zbus::blocking::connection::Builder::session()
-                    .and_then(|b| b.method_timeout(NOTIFY_TIMEOUT).build())
-                    .ok();
-            }
-            if let Some(c) = &conn
-                && c.call_method(
-                    Some("org.freedesktop.Notifications"),
-                    "/org/freedesktop/Notifications",
-                    Some("org.freedesktop.Notifications"),
-                    "Notify",
-                    &(
-                        APP_TITLE,
-                        0u32,
-                        icon,
-                        title.as_str(),
-                        body.as_str(),
-                        empty_actions,
-                        hints,
-                        timeout_ms,
-                    ),
-                )
-                .is_err()
-            {
-                conn = None;
-            }
+            send_on_connection(&mut conn, APP_TITLE, &title, &body, msg.level, msg.sticky);
         }
     });
     tx
@@ -380,11 +321,11 @@ mod tests {
     use super::*;
     use crate::lockdown::{LockdownItem, LockdownItemStatus, LockdownStatus};
 
-    fn sample_folder(id: &str) -> FolderStatus {
-        FolderStatus {
-            id: id.to_owned(),
-            path: PathBuf::from(format!("/home/u/{id}")),
-            rel_home: id.to_owned(),
+    fn folder_with(mut f: impl FnMut(&mut FolderStatus)) -> TraySnapshot {
+        let mut status = FolderStatus {
+            id: "ScheduleLib".to_owned(),
+            path: PathBuf::from("/home/u/ScheduleLib"),
+            rel_home: "ScheduleLib".to_owned(),
             enrolled: true,
             accepted: true,
             manifest_changed: false,
@@ -393,107 +334,88 @@ mod tests {
             last_transferred: 0,
             last_skipped: 0,
             last_failed: 0,
-            conflicts: Vec::new(),
+            conflicts: vec![],
             mass_delete: None,
-            unpushed_work: Vec::new(),
+            unpushed_work: vec![],
             consecutive_lock_skips: 0,
-            held_items: Vec::new(),
+            held_items: vec![],
             missing_secrets: BTreeMap::new(),
             error: None,
+        };
+        f(&mut status);
+        TraySnapshot {
+            foldersync: Some(FoldersyncStatusReport {
+                local_host: "laptop".to_owned(),
+                remote_host: "cc".to_owned(),
+                remote_reachable: true,
+                folders: vec![status],
+                missing_delivered_secrets: BTreeMap::new(),
+            }),
+            ..TraySnapshot::default()
         }
     }
 
     #[test]
     fn friction_budget_notifies_only_once_per_state_change() {
         let mut tracker = NotificationTracker::default();
-
-        // Initial snapshot with an existing conflict seeds silently (quiet badge, no startup popup).
-        let mut f1 = sample_folder("ScheduleLib");
-        f1.conflicts.push(ConflictRecord {
-            path: "notes.txt".to_owned(),
-            discarded_path: PathBuf::from("/tmp/d/notes.txt"),
-            at: 100,
+        let snap1 = folder_with(|s| {
+            s.conflicts.push(ConflictRecord {
+                path: "notes.txt".to_owned(),
+                discarded_path: PathBuf::from("/tmp/d/notes.txt"),
+                at: 100,
+            });
         });
-        let snap1 = TraySnapshot {
-            foldersync: Some(FoldersyncStatusReport {
-                local_host: "laptop".to_owned(),
-                remote_host: "cc".to_owned(),
-                remote_reachable: true,
-                folders: vec![f1.clone()],
-                missing_delivered_secrets: BTreeMap::new(),
-            }),
-            ..TraySnapshot::default()
-        };
+        assert!(tracker.diff(&snap1).is_empty());
         assert!(tracker.diff(&snap1).is_empty());
 
-        // Repeated identical poll emits zero notifications.
-        assert!(tracker.diff(&snap1).is_empty());
-
-        // Lock skips crossing 6 hours emits exactly ONE notification, and hour 7 does NOT repeat it.
-        let mut f2 = f1.clone();
-        f2.consecutive_lock_skips = 6;
-        let snap2 = TraySnapshot {
-            foldersync: Some(FoldersyncStatusReport {
-                local_host: "laptop".to_owned(),
-                remote_host: "cc".to_owned(),
-                remote_reachable: true,
-                folders: vec![f2.clone()],
-                missing_delivered_secrets: BTreeMap::new(),
-            }),
-            ..TraySnapshot::default()
-        };
+        let snap2 = folder_with(|s| {
+            s.conflicts.push(ConflictRecord {
+                path: "notes.txt".to_owned(),
+                discarded_path: PathBuf::from("/tmp/d/notes.txt"),
+                at: 100,
+            });
+            s.consecutive_lock_skips = 6;
+        });
         assert_eq!(tracker.diff(&snap2).len(), 1);
 
-        f2.consecutive_lock_skips = 7;
-        let snap3 = TraySnapshot {
-            foldersync: Some(FoldersyncStatusReport {
-                local_host: "laptop".to_owned(),
-                remote_host: "cc".to_owned(),
-                remote_reachable: true,
-                folders: vec![f2.clone()],
-                missing_delivered_secrets: BTreeMap::new(),
-            }),
-            ..TraySnapshot::default()
-        };
+        let snap3 = folder_with(|s| {
+            s.conflicts.push(ConflictRecord {
+                path: "notes.txt".to_owned(),
+                discarded_path: PathBuf::from("/tmp/d/notes.txt"),
+                at: 100,
+            });
+            s.consecutive_lock_skips = 7;
+        });
         assert!(tracker.diff(&snap3).is_empty());
 
-        // New held item and new lockdown row each fire once.
-        f2.held_items.push(HeldItem {
-            id: "h1".to_owned(),
-            path: ".envrc".to_owned(),
-            reason: "direnv".to_owned(),
-            staged_path: None,
-            detected_at: 200,
-        });
-        let snap4 = TraySnapshot {
-            foldersync: Some(FoldersyncStatusReport {
-                local_host: "laptop".to_owned(),
-                remote_host: "cc".to_owned(),
-                remote_reachable: true,
-                folders: vec![f2],
-                missing_delivered_secrets: BTreeMap::new(),
-            }),
-            lockdown: Some(LockdownStatus {
+        let mut snap4 = snap3;
+        snap4.foldersync.as_mut().unwrap().folders[0]
+            .held_items
+            .push(HeldItem {
+                id: "h1".to_owned(),
+                path: ".envrc".to_owned(),
+                reason: "direnv".to_owned(),
+                staged_path: None,
+                detected_at: 200,
+            });
+        snap4.lockdown = Some(LockdownStatus {
+            host: Some("cc".to_owned()),
+            started_at: Some(200),
+            items: vec![LockdownItem {
+                id: "ms/account".to_owned(),
+                plugin: "microsoft".to_owned(),
                 host: Some("cc".to_owned()),
-                started_at: Some(200),
-                items: vec![LockdownItem {
-                    id: "microsoft/account".to_owned(),
-                    plugin: "microsoft".to_owned(),
-                    host: Some("cc".to_owned()),
-                    status: LockdownItemStatus::Manual,
-                    reason: None,
-                    steps: Some("Sign out everywhere".to_owned()),
-                    url: Some("https://mysignins.microsoft.com".to_owned()),
-                    confirmed: false,
-                    confirmed_at: None,
-                    extra: BTreeMap::new(),
-                }],
+                status: LockdownItemStatus::Manual,
+                reason: None,
+                steps: Some("Sign out".to_owned()),
+                url: None,
+                confirmed: false,
+                confirmed_at: None,
                 extra: BTreeMap::new(),
-            }),
-            ..TraySnapshot::default()
-        };
+            }],
+            extra: BTreeMap::new(),
+        });
         assert_eq!(tracker.diff(&snap4).len(), 2);
-        // Repeating snap4 emits zero notifications.
         assert!(tracker.diff(&snap4).is_empty());
     }
 }

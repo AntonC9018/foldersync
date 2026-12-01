@@ -18,19 +18,23 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
+dirs.workspace = true
 figment.workspace = true
 regex.workspace = true
-review-rules.workspace = true
+regex-automata.workspace = true
 review-view.workspace = true
-rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 shlex.workspace = true
-tempfile.workspace = true
+similar.workspace = true
 thiserror.workspace = true
 toml.workspace = true
+walkdir.workspace = true
 zbus.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

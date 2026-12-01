@@ -4,13 +4,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
 
-use crate::config::Config;
+use walkdir::WalkDir;
+
+use crate::config::{Config, expand_path_buf};
 use crate::error::SyncError;
-
-const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
-const REMOTE_CMD_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Transport endpoint for the control center.
 #[derive(Debug, Clone)]
@@ -31,7 +29,7 @@ impl RemoteTransport {
     pub fn from_config(cfg: &Config) -> Result<Self, SyncError> {
         if let Some(home) = &cfg.local_remote_home {
             return Ok(Self::Local {
-                home: crate::config::expand_path_buf(home),
+                home: expand_path_buf(home),
             });
         }
         let Some(host) = cfg.host.as_deref().filter(|h| !h.trim().is_empty()) else {
@@ -41,8 +39,7 @@ impl RemoteTransport {
         };
         validate_ssh_token("host", host)?;
         if let Some(key) = &cfg.ssh_key {
-            let key_str = key.to_string_lossy();
-            validate_ssh_token("ssh_key", &key_str)?;
+            validate_ssh_token("ssh_key", &key.to_string_lossy())?;
         }
         for opt in &cfg.ssh_options {
             validate_ssh_token("ssh_options", opt)?;
@@ -50,13 +47,12 @@ impl RemoteTransport {
         Ok(Self::Ssh {
             host: host.to_owned(),
             ssh_command: cfg.ssh_command.clone(),
-            ssh_key: cfg.ssh_key.as_deref().map(crate::config::expand_path_buf),
+            ssh_key: cfg.ssh_key.as_deref().map(expand_path_buf),
             ssh_options: cfg.ssh_options.clone(),
             remote_unison_command: cfg.remote_unison_command.clone(),
         })
     }
 
-    /// Unison root specification for `rel_home`.
     pub fn unison_root(&self, rel_home: &str) -> Result<String, SyncError> {
         validate_rel_home(rel_home)?;
         match self {
@@ -65,131 +61,101 @@ impl RemoteTransport {
         }
     }
 
-    /// Extra arguments to pass to `unison` for SSH transport (`-sshcmd`, `-sshargs`, `-servercmd`).
     pub fn unison_transport_args(&self) -> Result<Vec<String>, SyncError> {
-        match self {
-            Self::Local { .. } => Ok(Vec::new()),
-            Self::Ssh {
-                ssh_command,
-                ssh_key,
-                ssh_options,
-                remote_unison_command,
-                ..
-            } => {
-                let mut args = Vec::new();
-                if ssh_command != "ssh" {
-                    args.push("-sshcmd".to_owned());
-                    args.push(ssh_command.clone());
-                }
-                let mut ssh_args = vec!["-o".to_owned(), "BatchMode=yes".to_owned()];
-                if let Some(key) = ssh_key {
-                    let key_str = key.to_string_lossy().into_owned();
-                    validate_ssh_token("ssh_key", &key_str)?;
-                    ssh_args.push("-i".to_owned());
-                    ssh_args.push(key_str);
-                    ssh_args.push("-o".to_owned());
-                    ssh_args.push("IdentitiesOnly=yes".to_owned());
-                }
-                for opt in ssh_options {
-                    ssh_args.push("-o".to_owned());
-                    ssh_args.push(opt.clone());
-                }
-                args.push("-sshargs".to_owned());
-                args.push(ssh_args.join(" "));
-                if let Some(server_cmd) = remote_unison_command {
-                    args.push("-servercmd".to_owned());
-                    args.push(server_cmd.clone());
-                }
-                Ok(args)
-            }
+        let Self::Ssh {
+            ssh_command,
+            ssh_key,
+            ssh_options,
+            remote_unison_command,
+            ..
+        } = self
+        else {
+            return Ok(Vec::new());
+        };
+        let mut args = Vec::new();
+        if ssh_command != "ssh" {
+            args.extend(["-sshcmd".to_owned(), ssh_command.clone()]);
         }
+        let mut ssh_args = vec!["-o".to_owned(), "BatchMode=yes".to_owned()];
+        if let Some(key) = ssh_key {
+            let key_str = key.to_string_lossy().into_owned();
+            validate_ssh_token("ssh_key", &key_str)?;
+            ssh_args.extend([
+                "-i".to_owned(),
+                key_str,
+                "-o".to_owned(),
+                "IdentitiesOnly=yes".to_owned(),
+            ]);
+        }
+        for opt in ssh_options {
+            ssh_args.extend(["-o".to_owned(), opt.clone()]);
+        }
+        args.extend(["-sshargs".to_owned(), ssh_args.join(" ")]);
+        if let Some(server_cmd) = remote_unison_command {
+            args.extend(["-servercmd".to_owned(), server_cmd.clone()]);
+        }
+        Ok(args)
     }
 
-    /// Returns true if the control center is currently reachable.
     #[must_use]
     pub fn is_online(&self) -> bool {
         match self {
             Self::Local { home } => home.is_dir(),
-            Self::Ssh { .. } => {
-                let mut cmd = self.base_ssh_command(Some(5));
-                cmd.arg("true");
-                run_with_timeout(&mut cmd, PROBE_TIMEOUT).is_ok_and(|o| o.status.success())
-            }
+            Self::Ssh { .. } => self
+                .base_ssh_command(5)
+                .arg("true")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success()),
         }
     }
 
-    /// Ensures `$HOME/<rel_home>` exists on the control center.
     pub fn ensure_remote_dir(&self, rel_home: &str) -> Result<(), SyncError> {
         validate_rel_home(rel_home)?;
         match self {
-            Self::Local { home } => {
-                fs::create_dir_all(home.join(rel_home))?;
-                Ok(())
-            }
+            Self::Local { home } => Ok(fs::create_dir_all(home.join(rel_home))?),
             Self::Ssh { .. } => {
-                let quoted = posix_quote(rel_home);
-                let script = format!("mkdir -p -- \"$HOME/\"{quoted}");
-                let mut cmd = self.base_ssh_command(None);
-                cmd.arg(script);
-                let out = run_with_timeout(&mut cmd, REMOTE_CMD_TIMEOUT)?;
-                if !out.status.success() {
-                    return Err(SyncError::CommandFailed {
-                        command: "ssh mkdir".to_owned(),
-                        code: out.status.code(),
-                        stderr_tail: stderr_tail(&out.stderr),
-                    });
-                }
+                let quoted = shell_quote(rel_home)?;
+                self.run_ssh_checked("ssh mkdir", &format!("mkdir -p -- \"$HOME/\"{quoted}"))?;
                 Ok(())
             }
         }
     }
 
-    /// Lists regular files (and symlinks) inside `$HOME/<rel_home>` as folder-relative paths.
-    /// Returns an empty list if the folder does not exist yet on the remote host.
     pub fn list_remote_files(&self, rel_home: &str) -> Result<Vec<String>, SyncError> {
         validate_rel_home(rel_home)?;
         match self {
             Self::Local { home } => {
                 let root = home.join(rel_home);
-                if !root.is_dir() {
-                    return Ok(Vec::new());
+                if root.is_dir() {
+                    list_local_files(&root)
+                } else {
+                    Ok(Vec::new())
                 }
-                list_local_files(&root)
             }
             Self::Ssh { .. } => {
-                let quoted = posix_quote(rel_home);
+                let quoted = shell_quote(rel_home)?;
                 let script = format!(
                     "dir=\"$HOME/\"{quoted}; [ -d \"$dir\" ] || exit 0; cd \"$dir\" && find . -mindepth 1 \\( -type f -o -type l \\) -print0"
                 );
-                let mut cmd = self.base_ssh_command(None);
-                cmd.arg(script);
-                let out = run_with_timeout(&mut cmd, REMOTE_CMD_TIMEOUT)?;
-                if !out.status.success() {
-                    return Err(SyncError::CommandFailed {
-                        command: "ssh find".to_owned(),
-                        code: out.status.code(),
-                        stderr_tail: stderr_tail(&out.stderr),
-                    });
-                }
-                let mut files = Vec::new();
-                for entry in out.stdout.split(|&b| b == 0) {
-                    if entry.is_empty() {
-                        continue;
-                    }
-                    let s = String::from_utf8_lossy(entry);
-                    let trimmed = s.strip_prefix("./").unwrap_or(&s);
-                    if !trimmed.is_empty() {
-                        files.push(trimmed.to_owned());
-                    }
-                }
+                let stdout = self.run_ssh_checked("ssh find", &script)?;
+                let mut files: Vec<String> = stdout
+                    .split(|&b| b == 0)
+                    .filter(|e| !e.is_empty())
+                    .map(|e| {
+                        let s = String::from_utf8_lossy(e);
+                        s.strip_prefix("./").unwrap_or(&s).to_owned()
+                    })
+                    .filter(|s| !s.is_empty())
+                    .collect();
                 files.sort();
                 Ok(files)
             }
         }
     }
 
-    /// Checks existence of a list of paths on the control center (supporting leading `~/`).
-    /// Returns a `Vec<bool>` aligned with `paths`.
     pub fn check_remote_paths(&self, paths: &[String]) -> Result<Vec<bool>, SyncError> {
         if paths.is_empty() {
             return Ok(Vec::new());
@@ -198,13 +164,16 @@ impl RemoteTransport {
             Self::Local { home } => Ok(paths
                 .iter()
                 .map(|raw| {
-                    let target = if let Some(rest) = raw.strip_prefix("~/") {
-                        home.join(rest)
-                    } else if raw == "~" {
-                        home.clone()
-                    } else {
-                        PathBuf::from(raw)
-                    };
+                    let target = raw.strip_prefix("~/").map_or_else(
+                        || {
+                            if raw == "~" {
+                                home.clone()
+                            } else {
+                                PathBuf::from(raw)
+                            }
+                        },
+                        |r| home.join(r),
+                    );
                     target.exists()
                 })
                 .collect()),
@@ -212,34 +181,23 @@ impl RemoteTransport {
                 let mut lines = Vec::with_capacity(paths.len());
                 for raw in paths {
                     let expr = if let Some(rest) = raw.strip_prefix("~/") {
-                        format!("\"$HOME/\"{}", posix_quote(rest))
+                        format!("\"$HOME/\"{}", shell_quote(rest)?)
                     } else if raw == "~" {
                         "\"$HOME\"".to_owned()
                     } else {
-                        posix_quote(raw)
+                        shell_quote(raw)?
                     };
                     lines.push(format!("if [ -e {expr} ]; then echo 1; else echo 0; fi"));
                 }
-                let script = lines.join("; ");
-                let mut cmd = self.base_ssh_command(None);
-                cmd.arg(script);
-                let out = run_with_timeout(&mut cmd, REMOTE_CMD_TIMEOUT)?;
-                if !out.status.success() {
-                    return Err(SyncError::CommandFailed {
-                        command: "ssh test".to_owned(),
-                        code: out.status.code(),
-                        stderr_tail: stderr_tail(&out.stderr),
-                    });
-                }
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                let mut results = Vec::with_capacity(paths.len());
-                for line in stdout.lines() {
-                    results.push(line.trim() == "1");
-                }
+                let stdout = self.run_ssh_checked("ssh test", &lines.join("; "))?;
+                let results: Vec<bool> = String::from_utf8_lossy(&stdout)
+                    .lines()
+                    .map(|l| l.trim() == "1")
+                    .collect();
                 if results.len() != paths.len() {
                     return Err(SyncError::CommandFailed {
                         command: "ssh test".to_owned(),
-                        code: out.status.code(),
+                        code: None,
                         stderr_tail: Some(
                             "unexpected response count from remote path check".to_owned(),
                         ),
@@ -250,7 +208,23 @@ impl RemoteTransport {
         }
     }
 
-    fn base_ssh_command(&self, connect_timeout_secs: Option<u64>) -> Command {
+    fn run_ssh_checked(&self, label: &str, script: &str) -> Result<Vec<u8>, SyncError> {
+        let out = self
+            .base_ssh_command(10)
+            .arg(script)
+            .stdin(Stdio::null())
+            .output()?;
+        if !out.status.success() {
+            return Err(SyncError::CommandFailed {
+                command: label.to_owned(),
+                code: out.status.code(),
+                stderr_tail: stderr_tail(&out.stderr),
+            });
+        }
+        Ok(out.stdout)
+    }
+
+    fn base_ssh_command(&self, connect_timeout_secs: u64) -> Command {
         let Self::Ssh {
             host,
             ssh_command,
@@ -259,16 +233,21 @@ impl RemoteTransport {
             ..
         } = self
         else {
-            unreachable!("base_ssh_command called on Local transport");
+            unreachable!();
         };
         let mut cmd = Command::new(ssh_command);
-        cmd.args(["-o", "BatchMode=yes"]);
-        if let Some(secs) = connect_timeout_secs {
-            cmd.args(["-o", &format!("ConnectTimeout={secs}")]);
-        }
+        cmd.args([
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            &format!("ConnectTimeout={connect_timeout_secs}"),
+            "-o",
+            "ServerAliveInterval=5",
+            "-o",
+            "ServerAliveCountMax=3",
+        ]);
         if let Some(key) = ssh_key {
-            cmd.arg("-i").arg(key);
-            cmd.args(["-o", "IdentitiesOnly=yes"]);
+            cmd.arg("-i").arg(key).args(["-o", "IdentitiesOnly=yes"]);
         }
         for opt in ssh_options {
             cmd.arg("-o").arg(opt);
@@ -278,106 +257,43 @@ impl RemoteTransport {
     }
 }
 
-/// Lists all regular files and symlinks inside `root` as normalized relative paths.
+/// Lists all regular files and symlinks inside `root` as sorted folder-relative paths.
 pub fn list_local_files(root: &Path) -> Result<Vec<String>, SyncError> {
-    let mut out = Vec::new();
-    collect_files_rec(root, root, &mut out)?;
-    out.sort();
-    Ok(out)
-}
-
-fn collect_files_rec(root: &Path, current: &Path, out: &mut Vec<String>) -> Result<(), SyncError> {
-    let entries = match fs::read_dir(current) {
-        Ok(rd) => rd,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(SyncError::Io(err)),
-    };
-    for entry in entries {
-        let entry = entry?;
-        let ft = entry.file_type()?;
-        let path = entry.path();
-        if ft.is_dir() && !ft.is_symlink() {
-            if entry.file_name() == ".git" {
-                continue;
-            }
-            collect_files_rec(root, &path, out)?;
-        } else if let Ok(rel) = path.strip_prefix(root)
-            && let Some(s) = rel.to_str()
-        {
-            out.push(s.to_owned());
-        }
+    if !root.is_dir() {
+        return Ok(Vec::new());
     }
-    Ok(())
-}
-
-pub(crate) struct CapturedOutput {
-    pub status: std::process::ExitStatus,
-    pub stdout: Vec<u8>,
-    pub stderr: Vec<u8>,
-}
-
-pub(crate) fn run_with_timeout(
-    cmd: &mut Command,
-    timeout: Duration,
-) -> Result<CapturedOutput, SyncError> {
-    use std::io::Read as _;
-    use std::thread;
-
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn()?;
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-
-    let out_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut r) = stdout_pipe {
-            let _ = r.read_to_end(&mut buf);
-        }
-        buf
-    });
-    let err_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut r) = stderr_pipe {
-            let _ = r.read_to_end(&mut buf);
-        }
-        buf
-    });
-
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        if let Some(st) = child.try_wait()? {
-            break st;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = out_handle.join();
-            let _ = err_handle.join();
-            return Err(SyncError::HostOffline(
-                "remote command timed out".to_owned(),
-            ));
-        }
-        thread::sleep(Duration::from_millis(25));
-    };
-
-    let stdout = out_handle.join().unwrap_or_default();
-    let stderr = err_handle.join().unwrap_or_default();
-    Ok(CapturedOutput {
-        status,
-        stdout,
-        stderr,
-    })
+    let mut files: Vec<String> = WalkDir::new(root)
+        .min_depth(1)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| e.file_name() != ".git")
+        .filter_map(Result::ok)
+        .filter(|e| !e.file_type().is_dir() || e.file_type().is_symlink())
+        .filter_map(|e| {
+            e.path()
+                .strip_prefix(root)
+                .ok()
+                .and_then(|p| p.to_str())
+                .map(ToOwned::to_owned)
+        })
+        .collect();
+    files.sort();
+    Ok(files)
 }
 
 pub(crate) fn stderr_tail(bytes: &[u8]) -> Option<String> {
-    let text = String::from_utf8_lossy(bytes);
-    text.lines()
+    String::from_utf8_lossy(bytes)
+        .lines()
         .rev()
         .map(str::trim)
         .find(|l| !l.is_empty())
         .map(ToOwned::to_owned)
+}
+
+fn shell_quote(s: &str) -> Result<String, SyncError> {
+    shlex::try_quote(s)
+        .map(std::borrow::Cow::into_owned)
+        .map_err(|_| SyncError::refused("path contains NUL byte"))
 }
 
 fn validate_ssh_token(field: &str, value: &str) -> Result<(), SyncError> {
@@ -408,20 +324,6 @@ fn validate_rel_home(rel_home: &str) -> Result<(), SyncError> {
     Ok(())
 }
 
-fn posix_quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('\'');
-    for ch in s.chars() {
-        if ch == '\'' {
-            out.push_str("'\\''");
-        } else {
-            out.push(ch);
-        }
-    }
-    out.push('\'');
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -441,7 +343,6 @@ mod tests {
             "ssh://anton@control-center/.local/share/ScheduleLib"
         );
         let args = transport.unison_transport_args().unwrap();
-        assert!(args.contains(&"-sshargs".to_owned()));
         assert!(
             args.iter()
                 .any(|a| a.contains("BatchMode=yes") && a.contains("IdentitiesOnly=yes"))

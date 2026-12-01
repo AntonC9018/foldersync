@@ -24,15 +24,15 @@ pub fn default_status_path() -> PathBuf {
     if let Some(env_path) = env::var_os("FOLDERSYNC_LOCKDOWN_STATUS").filter(|v| !v.is_empty()) {
         return PathBuf::from(env_path);
     }
-    if let Some(base) = env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
-        PathBuf::from(base).join("credctl").join("status.json")
-    } else {
-        let home = env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from);
-        home.join(".local")
-            .join("state")
-            .join("credctl")
-            .join("status.json")
-    }
+    dirs::state_dir()
+        .unwrap_or_else(|| {
+            dirs::home_dir()
+                .unwrap_or_else(|| PathBuf::from("/"))
+                .join(".local")
+                .join("state")
+        })
+        .join("credctl")
+        .join("status.json")
 }
 
 /// Status of one lockdown revocation row.

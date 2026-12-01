@@ -22,6 +22,7 @@ kde = []
 
 [dependencies]
 clap.workspace = true
+dirs.workspace = true
 fetch-guard.workspace = true
 foldersync.workspace = true
 ksni.workspace = true
@@ -29,14 +30,14 @@ review-view.workspace = true
 rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
 shlex.workspace = true
 signal-hook.workspace = true
-tempfile.workspace = true
 thiserror.workspace = true
-tiny-skia.workspace = true
 url.workspace = true
 zbus.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

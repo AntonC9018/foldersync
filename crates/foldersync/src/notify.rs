@@ -1,5 +1,5 @@
-//! Desktop notification sender for `foldersync` sync summaries, respecting the friction budget:
-//! at most one summary notification per sync, deduplicated per state fingerprint.
+//! Desktop notification helper over `org.freedesktop.Notifications` with state-fingerprint
+//! deduplication so repeated hourly syncs never spam the user.
 
 use std::collections::HashMap;
 use std::fs;
@@ -12,11 +12,11 @@ use serde::{Deserialize, Serialize};
 use crate::manifest::sha256_hex;
 
 const NOTIFY_TIMEOUT: Duration = Duration::from_secs(5);
-const APP_TITLE: &str = "foldersync";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Urgency {
-    Normal,
+    Info,
+    Warning,
     Critical,
 }
 
@@ -25,9 +25,45 @@ struct NotificationState {
     fingerprint: String,
 }
 
-/// Sends one desktop notification only if `fingerprint` differs from the last sent fingerprint
-/// recorded under `state_dir`. Passing `None` as `summary` clears the remembered fingerprint so
-/// a future issue notifies again.
+/// Sends a freedesktop notification over an existing or fresh session D-Bus connection.
+pub fn send_on_connection(
+    conn: &mut Option<zbus::blocking::Connection>,
+    app: &str,
+    title: &str,
+    body: &str,
+    urgency: Urgency,
+    sticky: bool,
+) {
+    let (urgency_u8, icon) = match urgency {
+        Urgency::Info => (1u8, "dialog-information"),
+        Urgency::Warning => (1u8, "dialog-warning"),
+        Urgency::Critical => (2u8, "dialog-error"),
+    };
+    let mut hints: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::new();
+    hints.insert("urgency", zbus::zvariant::Value::U8(urgency_u8));
+    let actions: Vec<&str> = Vec::new();
+    let timeout_ms: i32 = if sticky { 0 } else { -1 };
+
+    if conn.is_none() {
+        *conn = zbus::blocking::connection::Builder::session()
+            .and_then(|b| b.method_timeout(NOTIFY_TIMEOUT).build())
+            .ok();
+    }
+    if let Some(c) = conn.as_ref()
+        && c.call_method(
+            Some("org.freedesktop.Notifications"),
+            "/org/freedesktop/Notifications",
+            Some("org.freedesktop.Notifications"),
+            "Notify",
+            &(app, 0u32, icon, title, body, actions, hints, timeout_ms),
+        )
+        .is_err()
+    {
+        *conn = None;
+    }
+}
+
+/// Sends one `foldersync` notification only if `fingerprint` differs from the last sent one.
 #[must_use]
 pub fn notify_once_per_state(
     state_dir: &Path,
@@ -45,13 +81,7 @@ pub fn notify_once_per_state(
     let Some(body) = summary.filter(|s| !s.trim().is_empty()) else {
         if !previous.is_empty() {
             let _ = ensure_private_dir(state_dir);
-            let _ = write_private_file(
-                &record_path,
-                &serde_json::to_string(&NotificationState {
-                    fingerprint: String::new(),
-                })
-                .unwrap_or_default(),
-            );
+            let _ = write_private_file(&record_path, r#"{"fingerprint":""}"#);
         }
         return false;
     };
@@ -68,40 +98,17 @@ pub fn notify_once_per_state(
         let _ = write_private_file(&record_path, &json);
     }
 
-    send_dbus_notification(body, urgency);
-    true
-}
-
-fn send_dbus_notification(body: &str, urgency: Urgency) {
+    let mut conn = None;
     let clean = sanitize_line(body, false);
-    let (urgency_u8, icon) = match urgency {
-        Urgency::Normal => (1u8, "dialog-information"),
-        Urgency::Critical => (2u8, "dialog-warning"),
-    };
-    let mut hints: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::new();
-    hints.insert("urgency", zbus::zvariant::Value::U8(urgency_u8));
-    let actions: Vec<&str> = Vec::new();
-
-    if let Ok(conn) = zbus::blocking::connection::Builder::session()
-        .and_then(|b| b.method_timeout(NOTIFY_TIMEOUT).build())
-    {
-        let _ = conn.call_method(
-            Some("org.freedesktop.Notifications"),
-            "/org/freedesktop/Notifications",
-            Some("org.freedesktop.Notifications"),
-            "Notify",
-            &(
-                APP_TITLE,
-                0u32,
-                icon,
-                APP_TITLE,
-                clean.as_str(),
-                actions,
-                hints,
-                -1i32,
-            ),
-        );
-    }
+    send_on_connection(
+        &mut conn,
+        "foldersync",
+        "foldersync",
+        &clean,
+        urgency,
+        false,
+    );
+    true
 }
 
 #[cfg(test)]
@@ -111,39 +118,30 @@ mod tests {
     #[test]
     fn deduplicates_identical_fingerprints_and_resets_when_cleared() {
         let tmp = tempfile::tempdir().unwrap();
-        // First time fires (even without D-Bus in test env, returns true & records state).
         assert!(notify_once_per_state(
             tmp.path(),
             Some("1 conflict"),
             "fp-1",
-            Urgency::Normal
+            Urgency::Warning
         ));
-        // Repeated identical state does NOT fire.
         assert!(!notify_once_per_state(
             tmp.path(),
             Some("1 conflict"),
             "fp-1",
-            Urgency::Normal
-        ));
-        // New state fires once.
-        assert!(notify_once_per_state(
-            tmp.path(),
-            Some("2 conflicts"),
-            "fp-2",
-            Urgency::Normal
-        ));
-        // Clearing resets so fp-2 will fire again if it recurs later.
-        assert!(!notify_once_per_state(
-            tmp.path(),
-            None,
-            "",
-            Urgency::Normal
+            Urgency::Warning
         ));
         assert!(notify_once_per_state(
             tmp.path(),
             Some("2 conflicts"),
             "fp-2",
-            Urgency::Normal
+            Urgency::Warning
+        ));
+        assert!(!notify_once_per_state(tmp.path(), None, "", Urgency::Info));
+        assert!(notify_once_per_state(
+            tmp.path(),
+            Some("2 conflicts"),
+            "fp-2",
+            Urgency::Warning
         ));
     }
 }
