@@ -83,15 +83,18 @@ grants="$state/review-grants"
 ours() { [[ -O "$1" && ! -L "$1" ]]; }
 now="$(date +%s)"
 granted=""
-for grant in "$grants"/*; do
-  ours "$state" && ours "$grants" || break
-  [[ -f "$grant" ]] && ours "$grant" || continue
-  path="" expiry=""
-  { IFS= read -r path && IFS= read -r expiry; } < "$grant" || true
-  if [[ "$path" == "$top" && "$expiry" =~ ^[0-9]+$ ]] && (( expiry > now )); then
-    granted=1
-  fi
-done
+if ours "$state" && ours "$grants"; then
+  for grant in "$grants"/*; do
+    if [[ ! -f "$grant" ]] || ! ours "$grant"; then
+      continue
+    fi
+    path="" expiry=""
+    { IFS= read -r path && IFS= read -r expiry; } < "$grant" || true
+    if [[ "$path" == "$top" && "$expiry" =~ ^[0-9]+$ ]] && (( expiry > now )); then
+      granted=1
+    fi
+  done
+fi
 [[ -n "$granted" ]] || die "no fetch-guard review is running for $top"
 
 git=(git --no-pager "${safe_config[@]}")
