@@ -1344,6 +1344,49 @@ fn flagged_mode_reviews_each_new_range_once() {
 }
 
 #[test]
+fn submodule_bump_hidden_by_gitmodules_ignore_is_still_held() {
+    let e = Env::new();
+    let gitlink = |target: &str, message: &str| {
+        git(
+            &e.project.server,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{target},sub"),
+            ],
+        );
+        git(&e.project.server, &["commit", "-q", "-m", message]);
+        git(&e.project.server, &["push", "-q", "origin", "HEAD:main"]);
+        git(&e.project.server, &["rev-parse", "HEAD"])
+    };
+    // A submodule whose fetched .gitmodules tells porcelain diffs to ignore it.
+    let first = e.project.push_str(&[(
+        ".gitmodules",
+        "[submodule \"sub\"]\n\tpath = sub\n\turl = ./sub\n\tignore = all\n",
+    )]);
+    let added = gitlink(&first, "add submodule");
+    e.fetch();
+    e.cli(&["apply", e.project.laptop.to_str().unwrap(), &added]);
+
+    let before = e.project.head();
+    gitlink(&added, "bump submodule");
+    e.fetch();
+    assert_eq!(e.project.head(), before, "the submodule bump was merged");
+    let status = e.status(&e.project);
+    assert!(
+        status
+            .status
+            .incoming
+            .iter()
+            .flat_map(|c| c.flags.iter())
+            .any(|f| f.path == "sub" && f.reason == "submodule change"),
+        "{:?}",
+        status.status.incoming
+    );
+}
+
+#[test]
 fn binary_gitattributes_and_submodule_force_suspicious_over_clean() {
     let e = Env::new();
     // 1) Real binary file.

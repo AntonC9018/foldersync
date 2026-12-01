@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 
 use crate::config::home_dir;
 use crate::error::GuardError;
-use crate::git::{LEGACY_REVIEWED_REF, Repo, Tracking, is_linked_worktree};
+use crate::git::{LEGACY_REVIEWED_REF, Repo, SHOW_SUBMODULES, Tracking, is_linked_worktree};
 use crate::prechecks::PrecheckFinding;
 use crate::review_prompt::LlmFinding;
 use crate::rules::{self, Rule};
@@ -643,7 +643,14 @@ pub fn classify_diff(
     rule_set: &[Rule],
     diff_tree_args: &[&str],
 ) -> Result<Vec<Flag>, GuardError> {
-    let mut raw_args = vec!["diff-tree", "-r", "-z", "--no-commit-id", "--no-renames"];
+    let mut raw_args = vec![
+        "diff-tree",
+        "-r",
+        "-z",
+        "--no-commit-id",
+        "--no-renames",
+        SHOW_SUBMODULES,
+    ];
     raw_args.extend_from_slice(diff_tree_args);
     raw_args.push("--raw");
     let raw_out = repo.run_checked(&raw_args)?.stdout;
@@ -685,7 +692,14 @@ pub fn classify_diff(
         }
     }
 
-    let mut numstat_args = vec!["diff-tree", "-r", "-z", "--no-commit-id", "--no-renames"];
+    let mut numstat_args = vec![
+        "diff-tree",
+        "-r",
+        "-z",
+        "--no-commit-id",
+        "--no-renames",
+        SHOW_SUBMODULES,
+    ];
     numstat_args.extend_from_slice(diff_tree_args);
     numstat_args.push("--numstat");
     let numstat_out = repo.run_checked(&numstat_args)?.stdout;
