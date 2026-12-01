@@ -2,10 +2,11 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::process::Command;
 
-use foldersync::config::{Config, DeliveredSecret};
+use foldersync::config::{Config, DeliveredSecret, folder_storage_key};
 use foldersync::manifest::MANIFEST_FILE;
 use foldersync::registry::{export_accepted_secrets, now_unix};
 use foldersync::status::{FolderState, HeldItem, SyncOutcome, read_status};
@@ -75,7 +76,7 @@ fn full_lifecycle_enroll_sync_conflicts_mass_delete_reenroll_status_and_secrets(
     fs::write(
         folder.join(MANIFEST_FILE),
         r#"
-exclude = ["locks/", "*.lock", "notes].txt", "private/?.txt"]
+exclude = ["locks/", "*.lock", "notes].txt", "private/?.txt", "x[-a]y.txt", "x[]a]y.txt", "x[a^]y.txt"]
 
 [[secret]]
 name   = "microsoft"
@@ -95,6 +96,11 @@ tenant = "consumers"
     fs::write(folder.join("notes].txt"), "ignored bracket\n").unwrap();
     fs::write(folder.join("private/é.txt"), "ignored single utf8 char\n").unwrap();
     fs::write(folder.join("private/ab.txt"), "synced two chars\n").unwrap();
+    fs::write(folder.join("x-y.txt"), "ignored dash class\n").unwrap();
+    fs::write(folder.join("x]y.txt"), "ignored rbracket class\n").unwrap();
+    fs::write(folder.join("xay.txt"), "ignored a in class\n").unwrap();
+    fs::write(folder.join("x^y.txt"), "ignored caret class\n").unwrap();
+    fs::write(folder.join("xby.txt"), "synced non-matching class\n").unwrap();
     fs::write(
         folder.join("auth/microsoft/token.json"),
         "LAPTOP-ONLY-SECRET\n",
@@ -155,15 +161,24 @@ tenant = "consumers"
         fs::read_to_string(remote_folder.join("data/shared.txt")).unwrap(),
         "initial\n"
     );
-    // Secrets, default caches, and manifest excludes (including `]` and UTF-8 `?`) MUST NOT cross.
+    // Secrets, default caches, and manifest excludes (including POSIX char classes & UTF-8 `?`)
+    // MUST NOT cross to the server.
     assert!(!remote_folder.join("auth/microsoft/token.json").exists());
     assert!(!remote_folder.join("__pycache__/mod.pyc").exists());
     assert!(!remote_folder.join("locks/app.lock").exists());
     assert!(!remote_folder.join("notes].txt").exists());
     assert!(!remote_folder.join("private/é.txt").exists());
+    assert!(!remote_folder.join("x-y.txt").exists());
+    assert!(!remote_folder.join("x]y.txt").exists());
+    assert!(!remote_folder.join("xay.txt").exists());
+    assert!(!remote_folder.join("x^y.txt").exists());
     assert_eq!(
         fs::read_to_string(remote_folder.join("private/ab.txt")).unwrap(),
         "synced two chars\n"
+    );
+    assert_eq!(
+        fs::read_to_string(remote_folder.join("xby.txt")).unwrap(),
+        "synced non-matching class\n"
     );
 
     // 3. `secrets --json` returns accepted manifest's secret rule with full ID `<folder>/<name>`.
@@ -251,7 +266,8 @@ tenant = "consumers"
     let old_ts = now_unix().saturating_sub(35 * 86_400);
     let old_dir = cfg
         .resolved_state_dir()
-        .join("discarded/ScheduleLib")
+        .join("discarded")
+        .join(folder_storage_key("ScheduleLib"))
         .join(old_ts.to_string());
     fs::create_dir_all(&old_dir).unwrap();
     fs::write(old_dir.join("stale.txt"), "old").unwrap();
@@ -500,6 +516,25 @@ plugin = "report"
         assert!(folder.join(format!("data/f{i}.txt")).exists());
     }
 
+    // C1b: Replacing a directory with a regular file (`rm -rf data && touch data` on server) MUST
+    // ALSO trigger the mass-deletion guard as 8 affected files!
+    fs::write(remote_folder.join("data"), "replaced dir with file\n").unwrap();
+    let dir_replace = run_cli(&["sync", "--no-notify", "--json"]);
+    assert!(!dir_replace.status.success());
+    let dir_replace_json: serde_json::Value = serde_json::from_slice(&dir_replace.stdout).unwrap();
+    assert_eq!(
+        dir_replace_json["folders"][0]["outcome"],
+        "mass_delete_blocked"
+    );
+    assert_eq!(
+        dir_replace_json["folders"][0]["mass_delete"]["delete_count"],
+        8
+    );
+    for i in 0..8 {
+        assert!(folder.join(format!("data/f{i}.txt")).exists());
+    }
+    fs::remove_file(remote_folder.join("data")).unwrap();
+
     // C2: Completely emptied remote replica MUST block cleanly and NOT hang.
     fs::remove_file(remote_folder.join("keep.txt")).unwrap();
     let _ = fs::remove_file(remote_folder.join(MANIFEST_FILE));
@@ -579,4 +614,79 @@ plugin = "report"
     let mut_res = run_cli(&["approve", "HardenedApp", "held-mut"]);
     assert!(!mut_res.status.success());
     assert!(!folder.join("script.sh").exists());
+
+    // Round 2 #4: held symlink must not leak target content into diff, `.sync.toml` symlink must
+    // be refused, and chmod +x after review must invalidate the reviewed SHA-256.
+    let secret_file = tmp.path().join("private_key.pem");
+    fs::write(&secret_file, "SUPER-SECRET-PRIVATE-KEY\n").unwrap();
+    let staged_sym = tmp.path().join("staged_sym");
+    std::os::unix::fs::symlink(&secret_file, &staged_sym).unwrap();
+    let staged_manifest_sym = tmp.path().join("staged_manifest_sym");
+    std::os::unix::fs::symlink(folder.join(MANIFEST_FILE), &staged_manifest_sym).unwrap();
+    let staged_chmod = tmp.path().join("staged_chmod");
+    fs::write(&staged_chmod, "echo hi\n").unwrap();
+
+    let mut fstate2 = FolderState::load(&cfg.resolved_state_dir(), "HardenedApp")
+        .unwrap()
+        .unwrap();
+    fstate2.held_items.push(HeldItem {
+        id: "held-sym".to_owned(),
+        path: "link.pem".to_owned(),
+        reason: "external symlink".to_owned(),
+        staged_path: Some(staged_sym),
+        staged_sha256: None,
+        detected_at: now_unix(),
+    });
+    fstate2.held_items.push(HeldItem {
+        id: "held-manifest-sym".to_owned(),
+        path: MANIFEST_FILE.to_owned(),
+        reason: "manifest".to_owned(),
+        staged_path: Some(staged_manifest_sym),
+        staged_sha256: None,
+        detected_at: now_unix(),
+    });
+    fstate2.held_items.push(HeldItem {
+        id: "held-chmod".to_owned(),
+        path: "tool.sh".to_owned(),
+        reason: "executable".to_owned(),
+        staged_path: Some(staged_chmod.clone()),
+        staged_sha256: None,
+        detected_at: now_unix(),
+    });
+    fstate2.save(&cfg.resolved_state_dir()).unwrap();
+
+    let sym_rev = run_cli(&["review", "HardenedApp", "held-sym", "--print-files"]);
+    assert!(sym_rev.status.success());
+    let sym_files: Vec<String> = serde_json::from_slice(&sym_rev.stdout).unwrap();
+    let sym_diff = fs::read_to_string(&sym_files[0]).unwrap();
+    assert!(sym_diff.contains("symlink ->"), "{sym_diff}");
+    assert!(!sym_diff.contains("SUPER-SECRET-PRIVATE-KEY"), "{sym_diff}");
+
+    assert!(
+        run_cli(&[
+            "review",
+            "HardenedApp",
+            "held-manifest-sym",
+            "--print-files"
+        ])
+        .status
+        .success()
+    );
+    assert!(
+        !run_cli(&["approve", "HardenedApp", "held-manifest-sym"])
+            .status
+            .success()
+    );
+
+    assert!(
+        run_cli(&["review", "HardenedApp", "held-chmod", "--print-files"])
+            .status
+            .success()
+    );
+    fs::set_permissions(&staged_chmod, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        !run_cli(&["approve", "HardenedApp", "held-chmod"])
+            .status
+            .success()
+    );
 }

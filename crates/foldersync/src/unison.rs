@@ -51,9 +51,23 @@ impl PlannedAction {
         self.direction == SyncDirection::ServerToLaptop && self.right_status.contains("deleted")
     }
 
+    /// True if an incoming non-directory update could replace an existing local directory tree.
+    #[must_use]
+    pub fn replaces_dir_on_laptop(&self) -> bool {
+        self.direction == SyncDirection::ServerToLaptop
+            && !matches!(self.right_status.as_str(), "new dir" | "chgd dir" | "props")
+    }
+
     #[must_use]
     pub fn deletes_on_server(&self) -> bool {
         self.direction == SyncDirection::LaptopToServer && self.left_status.contains("deleted")
+    }
+
+    /// True if an outgoing non-directory update could replace an existing remote directory tree.
+    #[must_use]
+    pub fn replaces_dir_on_server(&self) -> bool {
+        self.direction == SyncDirection::LaptopToServer
+            && !matches!(self.left_status.as_str(), "new dir" | "chgd dir" | "props")
     }
 
     #[must_use]
@@ -188,10 +202,7 @@ where
                     inconsistent_single_side: false,
                 });
             }
-            if status.success()
-                || stdout_text.contains("Nothing to do:")
-                || stderr_text.contains("Nothing to do:")
-            {
+            if status.success() {
                 return Ok(GuardedSyncResult::UpToDate);
             }
             return Err(SyncError::CommandFailed {
@@ -708,7 +719,10 @@ pub fn parse_apply_output(stdout: &str, stderr: &str, exit_code: i32) -> ApplySu
         ..ApplySummary::default()
     };
 
+    // Prefer `stderr` (where Unison emits completion lines) and only fall back to `stdout` if
+    // `stderr` carried no summary line, preventing filenames on `stdout` from overriding counts.
     for text in [stderr, stdout] {
+        let mut found = false;
         for line in text.lines() {
             let trimmed = line.trim();
             if trimmed.starts_with("Synchronization complete")
@@ -721,7 +735,11 @@ pub fn parse_apply_output(stdout: &str, stderr: &str, exit_code: i32) -> ApplySu
                     summary.skipped = s;
                     summary.failed = f;
                 }
+                found = true;
             }
+        }
+        if found {
+            break;
         }
     }
     summary

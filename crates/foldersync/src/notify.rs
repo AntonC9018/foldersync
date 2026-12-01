@@ -6,7 +6,8 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
-use review_view::{ensure_private_dir, sanitize_line, write_private_file};
+pub use review_view::escape_notification_body;
+use review_view::{ensure_private_dir, write_private_file};
 use serde::{Deserialize, Serialize};
 
 use crate::manifest::sha256_hex;
@@ -82,22 +83,6 @@ pub fn notify_once_per_state(
         let mut conn = None;
         send_on_connection(&mut conn, "foldersync", "foldersync", clean, u, false)
     })
-}
-
-/// Escapes XML markup (`&`, `<`, `>`) and control characters for desktop notification bodies.
-#[must_use]
-pub fn escape_notification_body(body: &str) -> String {
-    let clean = sanitize_line(body, false);
-    let mut out = String::with_capacity(clean.len());
-    for ch in clean.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            _ => out.push(ch),
-        }
-    }
-    out
 }
 
 fn notify_once_with(

@@ -38,6 +38,7 @@ enum BusyKind {
     None,
     Push,
     Sync,
+    Fetch,
 }
 
 #[derive(Clone)]
@@ -97,6 +98,7 @@ struct SharedTray {
     snapshot: TraySnapshot,
     busy_push: bool,
     busy_sync: bool,
+    busy_fetch: bool,
     badge_color: BadgeColor,
     badge_text: String,
     tooltip_lines: Vec<String>,
@@ -149,6 +151,7 @@ impl SharedTray {
             snapshot: TraySnapshot::default(),
             busy_push: false,
             busy_sync: false,
+            busy_fetch: false,
             badge_color: initial.color,
             badge_text: initial.badge_text.clone(),
             tooltip_lines: initial.tooltip_lines,
@@ -199,9 +202,11 @@ impl SharedTray {
                     .or_else(|| default_host.map(ToOwned::to_owned)),
                 expected: LockdownExpectation {
                     started_at,
+                    plugin: item.plugin.clone(),
                     status: item.status.clone(),
                     steps: item.steps.clone(),
                     reason: item.reason.clone(),
+                    url: item.url.clone(),
                 },
             },
         ));
@@ -465,6 +470,32 @@ impl ksni::Tray for SharedTray {
             items.push(sub_menu(&title, self.build_repo_submenu(repo)));
         }
 
+        // Always show source-level errors even when other items are waiting.
+        let mut source_errors: Vec<String> = Vec::new();
+        if let Some(err) = &self.snapshot.lockdown_error {
+            source_errors.push(format!("Lockdown error: {err}"));
+        }
+        if let Some(err) = &self.snapshot.foldersync_error {
+            source_errors.push(format!("foldersync error: {err}"));
+        }
+        if let Some(err) = &self.snapshot.fetch_guard_error {
+            source_errors.push(format!("fetch-guard error: {err}"));
+        }
+        if let Some(fs) = &self.snapshot.foldersync {
+            for err in &fs.snapshot_errors {
+                source_errors.push(format!("Snapshot error: {err}"));
+            }
+            for (host, err) in &fs.delivered_check_errors {
+                source_errors.push(format!("Credential check error ({host}): {err}"));
+            }
+        }
+        if !source_errors.is_empty() {
+            any_waiting = true;
+            for line in source_errors.into_iter().take(4) {
+                items.push(label_item(&clip(&line, MAX_LINE_WIDTH)));
+            }
+        }
+
         if !any_waiting {
             let first = self
                 .tooltip_lines
@@ -477,16 +508,15 @@ impl ksni::Tray for SharedTray {
         if let Some(fs) = &self.snapshot.foldersync
             && !fs.folders.is_empty()
         {
+            let reach = if !fs.remote_checked {
+                "not checked yet"
+            } else if fs.remote_reachable {
+                "online"
+            } else {
+                "offline"
+            };
             let mut sub = vec![
-                label_item(&format!(
-                    "{}: {}",
-                    fs.remote_host,
-                    if fs.remote_reachable {
-                        "online"
-                    } else {
-                        "offline"
-                    }
-                )),
+                label_item(&format!("{}: {reach}", fs.remote_host)),
                 MenuItem::Separator,
             ];
             for folder in &fs.folders {
@@ -560,8 +590,12 @@ impl ksni::Tray for SharedTray {
         }
         if self.cfg.fetch_guard_cli.is_some() {
             items.push(action_item(
-                "Fetch repos now",
-                true,
+                if self.busy_fetch {
+                    "Fetching repos…"
+                } else {
+                    "Fetch repos now"
+                },
+                !self.busy_fetch,
                 &self.tx,
                 TrayEvent::FgFetch,
             ));
@@ -606,6 +640,7 @@ pub fn run(cfg: &SharedTrayConfig) -> Result<(), TrayError> {
     let mut poll_queued = false;
     let mut busy_push = false;
     let mut busy_sync = false;
+    let mut busy_fetch = false;
     let trigger_poll = |polling: &mut bool, poll_queued: &mut bool| {
         if *polling {
             *poll_queued = true;
@@ -661,7 +696,7 @@ pub fn run(cfg: &SharedTrayConfig) -> Result<(), TrayError> {
                 spawn_diff(
                     &tx,
                     cfg.fetch_guard_command(),
-                    vec!["review".into(), path, "--print-files".into()],
+                    vec!["review".into(), "--print-files".into(), "--".into(), path],
                     &cfg.editor,
                     &name,
                     false,
@@ -672,7 +707,7 @@ pub fn run(cfg: &SharedTrayConfig) -> Result<(), TrayError> {
                     &tx,
                     BusyKind::None,
                     cfg.fetch_guard_command(),
-                    vec!["apply".into(), path, remote],
+                    vec!["apply".into(), "--".into(), path, remote],
                     ACTION_TIMEOUT,
                     format!("{name}: apply failed"),
                 );
@@ -682,7 +717,7 @@ pub fn run(cfg: &SharedTrayConfig) -> Result<(), TrayError> {
                     &tx,
                     BusyKind::None,
                     cfg.fetch_guard_command(),
-                    vec!["trust".into(), path, remote],
+                    vec!["trust".into(), "--".into(), path, remote],
                     ACTION_TIMEOUT,
                     format!("{name}: trust failed"),
                 );
@@ -695,7 +730,10 @@ pub fn run(cfg: &SharedTrayConfig) -> Result<(), TrayError> {
                 handle.update(|t| t.busy_push = true);
                 let mut args = vec!["push".to_owned()];
                 match paths {
-                    Some(list) => args.extend(list),
+                    Some(list) => {
+                        args.push("--".to_owned());
+                        args.extend(list);
+                    }
                     None => args.push("--all".to_owned()),
                 }
                 spawn_cli(
@@ -708,7 +746,7 @@ pub fn run(cfg: &SharedTrayConfig) -> Result<(), TrayError> {
                 );
             }
             Ok(TrayEvent::FgReviewLlm { path }) => {
-                if let Some(argv) = cfg.fetch_guard_argv(&["review-llm", &path, "--open"])
+                if let Some(argv) = cfg.fetch_guard_argv(&["review-llm", "--open", "--", &path])
                     && let Some((prog, args)) = argv.split_first()
                 {
                     let _ = spawn_reaped(prog, args);
@@ -716,33 +754,28 @@ pub fn run(cfg: &SharedTrayConfig) -> Result<(), TrayError> {
                 schedule_poll(&tx, Duration::from_secs(5));
             }
             Ok(TrayEvent::FgFetch) => {
-                let (tx_c, unit, fg_cmd) = (
+                if busy_fetch {
+                    continue;
+                }
+                busy_fetch = true;
+                handle.update(|t| t.busy_fetch = true);
+                let (tx_c, use_unit, unit, fg_cmd) = (
                     tx.clone(),
+                    !cfg.fetch_guard_explicit,
                     cfg.fetch_unit.clone(),
                     cfg.fetch_guard_command(),
                 );
                 thread::spawn(move || {
-                    let mut sys = Command::new("systemctl");
-                    sys.args(["--user", "start", &unit]);
-                    let unit_ok = run_command_captured(&mut sys, Some(Duration::from_secs(15)))
-                        .is_ok_and(|o| o.success());
-                    let error = if unit_ok {
-                        None
-                    } else if let Some(mut cmd) = fg_cmd {
-                        cmd.arg("fetch");
-                        match run_command_captured(&mut cmd, Some(ACTION_TIMEOUT)) {
-                            Ok(o) if o.success() => None,
-                            Ok(o) if o.timed_out => Some("Fetch failed: timed out".to_owned()),
-                            Ok(o) => {
-                                Some(o.stderr_tail().unwrap_or_else(|| "Fetch failed".to_owned()))
-                            }
-                            Err(e) => Some(format!("Fetch failed: {e}")),
-                        }
-                    } else {
-                        Some(format!("Failed to start {unit}"))
-                    };
+                    let error = run_unit_or_cli(
+                        use_unit,
+                        &unit,
+                        ACTION_TIMEOUT,
+                        fg_cmd,
+                        &["fetch"],
+                        "Fetch failed",
+                    );
                     let _ = tx_c.send(TrayEvent::ActionFinished {
-                        busy: BusyKind::None,
+                        busy: BusyKind::Fetch,
                         error,
                         refresh: true,
                     });
@@ -754,9 +787,10 @@ pub fn run(cfg: &SharedTrayConfig) -> Result<(), TrayError> {
                     cfg.foldersync_command(),
                     vec![
                         "review".into(),
+                        "--print-files".into(),
+                        "--".into(),
                         folder.clone(),
                         item,
-                        "--print-files".into(),
                     ],
                     &cfg.editor,
                     &folder,
@@ -768,11 +802,14 @@ pub fn run(cfg: &SharedTrayConfig) -> Result<(), TrayError> {
                 item,
                 expected_sha256,
             }) => {
-                let mut args = vec!["approve".into(), folder.clone(), item];
+                let mut args = vec!["approve".into()];
                 if let Some(sha) = expected_sha256 {
                     args.push("--expected-sha256".into());
                     args.push(sha);
                 }
+                args.push("--".into());
+                args.push(folder.clone());
+                args.push(item);
                 spawn_cli(
                     &tx,
                     BusyKind::None,
@@ -788,9 +825,10 @@ pub fn run(cfg: &SharedTrayConfig) -> Result<(), TrayError> {
                     cfg.foldersync_command(),
                     vec![
                         "diff-discarded".into(),
+                        "--print-files".into(),
+                        "--".into(),
                         folder.clone(),
                         path,
-                        "--print-files".into(),
                     ],
                     &cfg.editor,
                     &folder,
@@ -803,31 +841,21 @@ pub fn run(cfg: &SharedTrayConfig) -> Result<(), TrayError> {
                 }
                 busy_sync = true;
                 handle.update(|t| t.busy_sync = true);
-                let (tx_c, unit, fs_cmd) =
-                    (tx.clone(), cfg.sync_unit.clone(), cfg.foldersync_command());
+                let (tx_c, use_unit, unit, fs_cmd) = (
+                    tx.clone(),
+                    !cfg.foldersync_explicit,
+                    cfg.sync_unit.clone(),
+                    cfg.foldersync_command(),
+                );
                 thread::spawn(move || {
-                    let mut sys = Command::new("systemctl");
-                    sys.args(["--user", "start", &unit]);
-                    let unit_ok = run_command_captured(&mut sys, Some(SYNC_TIMEOUT))
-                        .is_ok_and(|o| o.success());
-                    let error = if unit_ok {
-                        None
-                    } else if let Some(mut cmd) = fs_cmd {
-                        cmd.args(["sync", "--if-online"]);
-                        match run_command_captured(&mut cmd, Some(SYNC_TIMEOUT)) {
-                            Ok(o) if o.success() => None,
-                            Ok(o) if o.timed_out => {
-                                Some("foldersync sync failed: timed out".to_owned())
-                            }
-                            Ok(o) => Some(
-                                o.stderr_tail()
-                                    .unwrap_or_else(|| "foldersync sync failed".to_owned()),
-                            ),
-                            Err(e) => Some(format!("foldersync sync failed: {e}")),
-                        }
-                    } else {
-                        Some(format!("Failed to start {unit}"))
-                    };
+                    let error = run_unit_or_cli(
+                        use_unit,
+                        &unit,
+                        SYNC_TIMEOUT,
+                        fs_cmd,
+                        &["sync", "--if-online"],
+                        "foldersync sync failed",
+                    );
                     let _ = tx_c.send(TrayEvent::ActionFinished {
                         busy: BusyKind::Sync,
                         error,
@@ -883,6 +911,10 @@ pub fn run(cfg: &SharedTrayConfig) -> Result<(), TrayError> {
                     BusyKind::Sync => {
                         busy_sync = false;
                         handle.update(|t| t.busy_sync = false);
+                    }
+                    BusyKind::Fetch => {
+                        busy_fetch = false;
+                        handle.update(|t| t.busy_fetch = false);
                     }
                 }
                 if let Some(body) = error {
@@ -975,6 +1007,48 @@ fn spawn_cli(
             refresh: true,
         });
     });
+}
+
+/// Runs a user systemd unit ONLY when explicitly enabled (`use_unit`) and the unit is loaded
+/// (`LoadState=loaded`); never double-runs the CLI after a real unit failure or timeout.
+fn run_unit_or_cli(
+    use_unit: bool,
+    unit: &str,
+    timeout: Duration,
+    cli_cmd: Option<Command>,
+    cli_args: &[&str],
+    fallback_label: &str,
+) -> Option<String> {
+    if use_unit {
+        let mut probe = Command::new("systemctl");
+        probe.args(["--user", "show", "-p", "LoadState", "--value", unit]);
+        let unit_loaded = run_command_captured(&mut probe, Some(Duration::from_secs(5)))
+            .is_ok_and(|o| o.success() && o.stdout.trim() == "loaded");
+        if unit_loaded {
+            let mut sys = Command::new("systemctl");
+            sys.args(["--user", "start", unit]);
+            return match run_command_captured(&mut sys, Some(timeout)) {
+                Ok(o) if o.success() => None,
+                Ok(o) if o.timed_out => Some(format!("{fallback_label}: timed out")),
+                Ok(o) => Some(
+                    o.stderr_tail()
+                        .unwrap_or_else(|| format!("{fallback_label} ({unit})")),
+                ),
+                Err(e) => Some(format!("{fallback_label}: {e}")),
+            };
+        }
+    }
+
+    let Some(mut cmd) = cli_cmd else {
+        return Some(format!("{fallback_label}: CLI not configured"));
+    };
+    cmd.args(cli_args);
+    match run_command_captured(&mut cmd, Some(timeout)) {
+        Ok(o) if o.success() => None,
+        Ok(o) if o.timed_out => Some(format!("{fallback_label}: timed out")),
+        Ok(o) => Some(o.stderr_tail().unwrap_or_else(|| fallback_label.to_owned())),
+        Err(e) => Some(format!("{fallback_label}: {e}")),
+    }
 }
 
 fn schedule_poll(tx: &Sender<TrayEvent>, delay: Duration) {

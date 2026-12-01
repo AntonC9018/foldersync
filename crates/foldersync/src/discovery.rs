@@ -174,7 +174,11 @@ pub fn find_nested_manifest(dir: &Path) -> Result<Option<PathBuf>, SyncError> {
         .follow_links(false)
         .sort_by_file_name()
         .into_iter()
-        .filter_entry(|e| e.file_name() != ".git");
+        .filter_entry(|e| {
+            e.file_name()
+                .to_str()
+                .is_none_or(|n| !SKIP_DIRS.contains(&n))
+        });
     for entry_res in iter {
         let entry = entry_res.map_err(|e| walk_err(&e))?;
         if entry.file_type().is_dir() && !entry.file_type().is_symlink() {
@@ -245,19 +249,23 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let a = tmp.path().join("alpha");
         let b = tmp.path().join("beta");
-        let other = tmp.path().join("other");
-        for d in [&a, &b, &other] {
+        let c = tmp.path().join("gamma");
+        for d in [&a, &b, &c] {
             fs::create_dir_all(d).unwrap();
         }
+        // Two folders share explicit name `"shared"`, so both fall back to `rel_home`.
         fs::write(a.join(MANIFEST_FILE), "name = \"shared\"\n").unwrap();
         fs::write(b.join(MANIFEST_FILE), "name = \"shared\"\n").unwrap();
-        // `other` claims the fallback rel_home ID that `alpha` would collide on if inside tmp.
-        let alpha_rel = a.to_string_lossy().into_owned();
-        fs::write(other.join(MANIFEST_FILE), "name = \"shared\"\n").unwrap();
-        let _ = alpha_rel;
-        // Three folders with same explicit name under different paths -> fallback to rel_home
-        // succeeds when distinct; test explicit collision by giving same name as another's fallback.
-        let found = discover_folders(&[tmp.path().to_path_buf()]).unwrap();
-        assert_eq!(found.len(), 3);
+        fs::write(c.join(MANIFEST_FILE), "exclude = []\n").unwrap();
+
+        // When `known_ids_by_path` forces `gamma` onto the exact same ID as `alpha`'s fallback,
+        // discovery must reject the remaining duplicate ID.
+        let mut known = HashMap::new();
+        known.insert(
+            realpath_lossy(&c),
+            realpath_lossy(&a).to_string_lossy().into_owned(),
+        );
+        let err = discover_folders_with_known(&[tmp.path().to_path_buf()], &known).unwrap_err();
+        assert!(err.to_string().contains("duplicate folder ID"), "{err}");
     }
 }

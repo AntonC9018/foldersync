@@ -13,7 +13,7 @@ use crate::config::{Config, expand_tilde, folder_storage_key};
 use crate::discovery::discover_folders_with_known;
 use crate::error::SyncError;
 use crate::manifest::{MANIFEST_FILE, ValidatedManifest};
-use crate::registry::{AcceptedManifest, Registry};
+use crate::registry::{AcceptedManifest, Registry, now_unix};
 use crate::ssh::{RemoteTransport, list_local_files};
 
 /// Outcome of the most recent sync attempt for a folder.
@@ -222,6 +222,54 @@ impl FolderStatus {
     }
 }
 
+/// Cached snapshot of the most recent live remote reachability and missing-secret check
+/// (`<state_dir>/remote-status.json`), populated by `foldersync sync` and full `foldersync status`
+/// so `foldersync status --local-only` (used by the tray) stays SSH-free without hiding remote
+/// missing credentials.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RemoteStatusCache {
+    pub checked_at: u64,
+    pub remote_reachable: bool,
+    #[serde(default)]
+    pub folder_missing_secrets: BTreeMap<String, Vec<MissingSecret>>,
+    #[serde(default)]
+    pub delivered_missing_secrets: BTreeMap<String, Vec<MissingSecret>>,
+}
+
+impl RemoteStatusCache {
+    #[must_use]
+    pub fn file_path(state_dir: &Path) -> PathBuf {
+        state_dir.join("remote-status.json")
+    }
+
+    #[must_use]
+    pub fn load(state_dir: &Path) -> Option<Self> {
+        let text = fs::read_to_string(Self::file_path(state_dir)).ok()?;
+        serde_json::from_str(&text).ok()
+    }
+
+    pub fn save_locked(&self, state_dir: &Path) -> Result<(), SyncError> {
+        let _lock = acquire_state_lock(state_dir)?;
+        let json = serde_json::to_string_pretty(self)?;
+        write_private_file(&Self::file_path(state_dir), &json)?;
+        Ok(())
+    }
+}
+
+/// Records that the control center was unreachable on the last sync attempt while preserving any
+/// previously known remote missing-secret entries.
+pub fn record_remote_offline(state_dir: &Path) {
+    let Ok(_lock) = acquire_state_lock(state_dir) else {
+        return;
+    };
+    let mut cache = RemoteStatusCache::load(state_dir).unwrap_or_default();
+    cache.checked_at = now_unix();
+    cache.remote_reachable = false;
+    if let Ok(json) = serde_json::to_string_pretty(&cache) {
+        let _ = write_private_file(&RemoteStatusCache::file_path(state_dir), &json);
+    }
+}
+
 /// Top-level JSON report emitted by `foldersync status --json` (and consumed by the shared tray).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FoldersyncStatusReport {
@@ -261,10 +309,25 @@ pub fn read_status(
     } else {
         RemoteTransport::from_config(cfg).ok()
     };
-    let remote_checked = !local_only && transport.is_some();
-    let remote_reachable = transport
+    let cached_remote = if local_only {
+        RemoteStatusCache::load(&state_dir)
+    } else {
+        None
+    };
+    let live_remote_checked = !local_only && transport.is_some();
+    let live_remote_reachable = transport
         .as_ref()
         .is_some_and(|t| t.is_online().unwrap_or(false));
+    let remote_checked = if local_only {
+        cached_remote.is_some()
+    } else {
+        live_remote_checked
+    };
+    let remote_reachable = if local_only {
+        cached_remote.as_ref().is_some_and(|c| c.remote_reachable)
+    } else {
+        live_remote_reachable
+    };
 
     let (accepted_all, damaged) = AcceptedManifest::load_all_lenient(&state_dir)?;
     let snapshot_errors: Vec<String> = damaged
@@ -380,7 +443,7 @@ pub fn read_status(
                 }
             }
 
-            if remote_reachable && let Some(tr) = &transport {
+            if live_remote_reachable && let Some(tr) = &transport {
                 match tr.list_remote_files(&rel_home) {
                     Ok(remote_files) => {
                         let missing_remote: Vec<MissingSecret> = manifest
@@ -407,6 +470,12 @@ pub fn read_status(
                         secret_check_errors.insert(remote_host.clone(), err.detail());
                     }
                 }
+            } else if local_only
+                && let Some(cache) = &cached_remote
+                && let Some(cached_missing) = cache.folder_missing_secrets.get(&id)
+                && !cached_missing.is_empty()
+            {
+                missing_secrets.insert(remote_host.clone(), cached_missing.clone());
             }
         }
 
@@ -462,34 +531,66 @@ pub fn read_status(
             if !missing.is_empty() {
                 missing_delivered_secrets.insert(host, missing);
             }
-        } else if (host == remote_host || host == "control-center")
-            && remote_reachable
-            && let Some(tr) = &transport
-        {
-            let paths: Vec<String> = items.iter().map(|i| i.path.clone()).collect();
-            match tr.check_remote_paths(&paths) {
-                Ok(exists_vec) => {
-                    let missing: Vec<MissingSecret> = items
-                        .into_iter()
-                        .zip(exists_vec)
-                        .filter_map(|(item, present)| {
-                            (!present).then(|| MissingSecret {
-                                id: item.id,
-                                host: host.clone(),
-                                kind: MissingSecretKind::DeliveredFile,
-                                folder: None,
-                                expected_paths: vec![item.path],
+        } else if host == remote_host || host == "control-center" {
+            if live_remote_reachable && let Some(tr) = &transport {
+                let paths: Vec<String> = items.iter().map(|i| i.path.clone()).collect();
+                match tr.check_remote_paths(&paths) {
+                    Ok(exists_vec) => {
+                        let missing: Vec<MissingSecret> = items
+                            .into_iter()
+                            .zip(exists_vec)
+                            .filter_map(|(item, present)| {
+                                (!present).then(|| MissingSecret {
+                                    id: item.id,
+                                    host: host.clone(),
+                                    kind: MissingSecretKind::DeliveredFile,
+                                    folder: None,
+                                    expected_paths: vec![item.path],
+                                })
                             })
-                        })
-                        .collect();
-                    if !missing.is_empty() {
-                        missing_delivered_secrets.insert(host, missing);
+                            .collect();
+                        if !missing.is_empty() {
+                            missing_delivered_secrets.insert(host, missing);
+                        }
+                    }
+                    Err(err) => {
+                        delivered_check_errors.insert(host, err.detail());
                     }
                 }
-                Err(err) => {
-                    delivered_check_errors.insert(host, err.detail());
+            } else if local_only
+                && let Some(cache) = &cached_remote
+                && let Some(cached_missing) = cache.delivered_missing_secrets.get(&host)
+                && !cached_missing.is_empty()
+            {
+                missing_delivered_secrets.insert(host, cached_missing.clone());
+            }
+        }
+    }
+
+    if live_remote_checked && filter.is_empty() {
+        if live_remote_reachable {
+            let mut folder_missing_secrets = BTreeMap::new();
+            for folder in &folders {
+                if let Some(list) = folder.missing_secrets.get(&remote_host)
+                    && !list.is_empty()
+                {
+                    folder_missing_secrets.insert(folder.id.clone(), list.clone());
                 }
             }
+            let delivered_missing_secrets = missing_delivered_secrets
+                .iter()
+                .filter(|(h, _)| h.as_str() == remote_host || h.as_str() == "control-center")
+                .map(|(h, v)| (h.clone(), v.clone()))
+                .collect();
+            let cache = RemoteStatusCache {
+                checked_at: now_unix(),
+                remote_reachable: true,
+                folder_missing_secrets,
+                delivered_missing_secrets,
+            };
+            let _ = cache.save_locked(&state_dir);
+        } else {
+            record_remote_offline(&state_dir);
         }
     }
 

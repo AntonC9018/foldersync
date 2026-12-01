@@ -151,11 +151,22 @@ where
     let terminal_owned = terminal.to_owned();
     let command_owned = command.to_vec();
     thread::spawn(move || {
+        let Some(parts) = shlex::split(&terminal_owned) else {
+            on_error(format!("invalid terminal command '{terminal_owned}'"));
+            return;
+        };
+        let Some((program, rest)) = parts.split_first() else {
+            on_error("empty terminal command".to_owned());
+            return;
+        };
         #[cfg(feature = "kde")]
         {
             let mut unit_args = systemd_run_base_args();
             unit_args.push("--property=ExitType=cgroup".to_owned());
-            unit_args.extend(["--".to_owned(), terminal_owned.clone(), "-e".to_owned()]);
+            unit_args.push("--".to_owned());
+            unit_args.push(program.clone());
+            unit_args.extend(rest.iter().cloned());
+            unit_args.push("-e".to_owned());
             unit_args.extend(command_owned.iter().cloned());
             if Command::new("systemd-run")
                 .args(&unit_args)
@@ -168,9 +179,10 @@ where
                 return;
             }
         }
-        let mut direct_args = vec!["-e".to_owned()];
+        let mut direct_args: Vec<String> = rest.to_vec();
+        direct_args.push("-e".to_owned());
         direct_args.extend(command_owned);
-        if !spawn_reaped(&terminal_owned, &direct_args) {
+        if !spawn_reaped(program, &direct_args) {
             on_error(format!("failed to start terminal '{terminal_owned}'"));
         }
     });

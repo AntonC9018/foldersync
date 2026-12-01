@@ -3,7 +3,6 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
-use std::fmt::Write as _;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 
 use regex::Regex;
@@ -635,18 +634,103 @@ fn push_unison_literal(out: &mut Vec<u8>, ch: char) {
     out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
 }
 
-fn push_unison_class_byte(out: &mut Vec<u8>, b: u8) {
-    if matches!(b, b'\\' | b']' | b'-' | b'^') {
-        out.push(b'\\');
+/// Emits an ASCII character class in Unison's OCaml `Rx` syntax (POSIX bracket rules: NO backslash
+/// escapes inside `[...]`; literal `]` goes first, literal `-` goes last, and literal `^` never
+/// goes first in a positive class).
+fn push_unison_char_class(out: &mut Vec<u8>, negated: bool, ranges: &[(char, char)]) {
+    let mut set = [false; 128];
+    for &(lo, hi) in ranges {
+        for b in (lo as u8)..=(hi as u8) {
+            set[usize::from(b)] = true;
+        }
     }
-    out.push(b);
+
+    if negated {
+        // Negated ASCII class excludes `/`, all bytes in `set`, and 0x80..=0xff (handled via
+        // the explicit UTF-8 multi-byte branch).
+        set[usize::from(b'/')] = true;
+        out.extend_from_slice(b"([^");
+        if set[usize::from(b']')] {
+            out.push(b']');
+        }
+        emit_ascii_runs(out, &set, false);
+        out.extend_from_slice(b"\x80-\xff");
+        if set[usize::from(b'-')] {
+            out.push(b'-');
+        }
+        out.extend_from_slice(b"]|");
+        out.extend_from_slice(UNISON_UTF8_MULTIBYTE);
+        out.push(b')');
+        return;
+    }
+
+    // Positive class never matches `/`.
+    set[usize::from(b'/')] = false;
+    let count = set.iter().filter(|&&v| v).count();
+    if count == 0 {
+        // Unmatchable empty class (e.g. `[/]`): match nothing without invalid `[]`.
+        out.extend_from_slice(b"[^\x00-\xff]");
+        return;
+    }
+    if count == 1 {
+        let b = set.iter().position(|&v| v).expect("count == 1") as u8;
+        push_unison_literal(out, char::from(b));
+        return;
+    }
+
+    let has_rbracket = set[usize::from(b']')];
+    let has_dash = set[usize::from(b'-')];
+    let has_caret = set[usize::from(b'^')];
+
+    // Special case: positive class containing ONLY `^` and `-` -> `[-^]` (leading `-` is literal
+    // and second `^` is literal in POSIX bracket expressions).
+    if count == 2 && has_caret && has_dash {
+        out.extend_from_slice(b"[-^]");
+        return;
+    }
+
+    out.push(b'[');
+    if has_rbracket {
+        out.push(b']');
+    }
+    emit_ascii_runs(out, &set, true);
+    if has_caret {
+        out.push(b'^');
+    }
+    if has_dash {
+        out.push(b'-');
+    }
+    out.push(b']');
 }
 
-fn push_unison_class_range(out: &mut Vec<u8>, lo: u8, hi: u8) {
-    push_unison_class_byte(out, lo);
-    if lo != hi {
-        out.push(b'-');
-        push_unison_class_byte(out, hi);
+/// Emits contiguous runs of ASCII bytes in `set`, skipping `]` and `-` (and `^` when
+/// `defer_caret` is true so `^` is never emitted first in a positive class).
+fn emit_ascii_runs(out: &mut Vec<u8>, set: &[bool; 128], defer_caret: bool) {
+    let mut b: usize = 0;
+    while b < 128 {
+        let byte = b as u8;
+        if !set[b] || byte == b']' || byte == b'-' || (defer_caret && byte == b'^') {
+            b += 1;
+            continue;
+        }
+        let start = b;
+        while b < 128 {
+            let cur = b as u8;
+            if !set[b] || cur == b']' || cur == b'-' || (defer_caret && cur == b'^') {
+                break;
+            }
+            b += 1;
+        }
+        let end = b - 1;
+        if end.saturating_sub(start) >= 2 {
+            out.push(start as u8);
+            out.push(b'-');
+            out.push(end as u8);
+        } else {
+            for idx in start..=end {
+                out.push(idx as u8);
+            }
+        }
     }
 }
 
@@ -664,33 +748,7 @@ fn push_unison_segment(out: &mut Vec<u8>, seg: &Segment) {
                         out.push(b')');
                     }
                     Token::CharClass { negated, ranges } => {
-                        if *negated {
-                            // Negated ASCII class matches any non-excluded ASCII byte (not '/')
-                            // OR any valid multi-byte UTF-8 scalar.
-                            out.extend_from_slice(b"([^/\x80-\xff");
-                            for &(lo, hi) in ranges {
-                                push_unison_class_range(out, lo as u8, hi as u8);
-                            }
-                            out.extend_from_slice(b"]|");
-                            out.extend_from_slice(UNISON_UTF8_MULTIBYTE);
-                            out.push(b')');
-                        } else {
-                            out.push(b'[');
-                            for &(lo, hi) in ranges {
-                                let (lo_b, hi_b) = (lo as u8, hi as u8);
-                                if lo_b <= b'/' && b'/' <= hi_b {
-                                    if lo_b < b'/' {
-                                        push_unison_class_range(out, lo_b, b'/' - 1);
-                                    }
-                                    if hi_b > b'/' {
-                                        push_unison_class_range(out, b'/' + 1, hi_b);
-                                    }
-                                } else {
-                                    push_unison_class_range(out, lo_b, hi_b);
-                                }
-                            }
-                            out.push(b']');
-                        }
+                        push_unison_char_class(out, *negated, ranges);
                     }
                 }
             }
@@ -764,11 +822,7 @@ fn render_restic_segments(segments: &[Segment], dir_only: bool) -> String {
                                 out.push('^');
                             }
                             for &(lo, hi) in ranges {
-                                if lo == hi {
-                                    push_class_char(&mut out, lo);
-                                } else {
-                                    let _ = write!(&mut out, "{lo}-{hi}");
-                                }
+                                push_class_range(&mut out, lo, hi);
                             }
                             out.push(']');
                         }

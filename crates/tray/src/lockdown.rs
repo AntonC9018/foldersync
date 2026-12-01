@@ -128,9 +128,11 @@ impl LockdownItem {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LockdownExpectation {
     pub started_at: Option<u64>,
+    pub plugin: String,
     pub status: LockdownItemStatus,
     pub steps: Option<String>,
     pub reason: Option<String>,
+    pub url: Option<String>,
 }
 
 /// Top-level lockdown `status.json` document.
@@ -188,7 +190,9 @@ pub fn confirm_item(
         .unwrap_or_else(|| Path::new("."));
     ensure_private_dir(dir)?;
 
-    let lock_path = resolved.with_extension("json.lock");
+    let mut lock_os = resolved.clone().into_os_string();
+    lock_os.push(".lock");
+    let lock_path = PathBuf::from(lock_os);
     let lock_file = OpenOptions::new()
         .create(true)
         .read(true)
@@ -259,7 +263,11 @@ pub fn confirm_item(
             continue;
         }
         if let Some(exp) = expected
-            && (item.status != exp.status || item.steps != exp.steps || item.reason != exp.reason)
+            && (item.plugin != exp.plugin
+                || item.status != exp.status
+                || item.steps != exp.steps
+                || item.reason != exp.reason
+                || item.url != exp.url)
         {
             let _ = flock(&lock_file, FlockOperation::Unlock);
             return Err(TrayError::refused(format!(
@@ -345,12 +353,14 @@ mod tests {
         let raw_after = fs::read_to_string(&path).unwrap();
         assert!(raw_after.contains("\"retrying\""), "{raw_after}");
 
-        // Rejects stale expectation when steps changed.
+        // Rejects stale expectation when steps or url changed.
         let stale = LockdownExpectation {
             started_at: Some(1_700_000_000),
+            plugin: "microsoft".to_owned(),
             status: LockdownItemStatus::Manual,
             steps: Some("Old steps".to_owned()),
             reason: None,
+            url: Some("https://mysignins.microsoft.com".to_owned()),
         };
         assert!(
             confirm_item(
@@ -364,9 +374,11 @@ mod tests {
 
         let matching = LockdownExpectation {
             started_at: Some(1_700_000_000),
+            plugin: "microsoft".to_owned(),
             status: LockdownItemStatus::Manual,
             steps: Some("Sign out everywhere".to_owned()),
             reason: None,
+            url: Some("https://mysignins.microsoft.com".to_owned()),
         };
         let after_ms = confirm_item(
             &path,

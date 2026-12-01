@@ -76,7 +76,22 @@ impl RemoteTransport {
         if ssh_command != "ssh" {
             args.extend(["-sshcmd".to_owned(), ssh_command.clone()]);
         }
-        let mut ssh_args = vec!["-o".to_owned(), "BatchMode=yes".to_owned()];
+        let has_connect_timeout = ssh_options.iter().any(|opt| {
+            opt.split(['=', ' '])
+                .next()
+                .is_some_and(|k| k.eq_ignore_ascii_case("ConnectTimeout"))
+        });
+        let mut ssh_args = vec![
+            "-o".to_owned(),
+            "BatchMode=yes".to_owned(),
+            "-o".to_owned(),
+            "ServerAliveInterval=5".to_owned(),
+            "-o".to_owned(),
+            "ServerAliveCountMax=3".to_owned(),
+        ];
+        if !has_connect_timeout {
+            ssh_args.extend(["-o".to_owned(), "ConnectTimeout=10".to_owned()]);
+        }
         if let Some(key) = ssh_key {
             let key_str = key.to_string_lossy().into_owned();
             validate_ssh_token("ssh_key", &key_str)?;
