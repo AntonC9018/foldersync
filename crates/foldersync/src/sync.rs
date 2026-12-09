@@ -74,6 +74,18 @@ fn prepare_acceptance(cfg: &Config, folder_path: &Path) -> Result<AcceptedManife
         )));
     }
     let validated = ValidatedManifest::load_file(&manifest_path)?;
+    prepare_acceptance_of(cfg, folder_path, validated)
+}
+
+/// Prepares the `AcceptedManifest` snapshot that accepting `validated` as `folder_path`'s
+/// manifest would record, checking the folder's placement and ID without persisting anything.
+fn prepare_acceptance_of(
+    cfg: &Config,
+    folder_path: &Path,
+    validated: ValidatedManifest,
+) -> Result<AcceptedManifest, SyncError> {
+    let canon = realpath_lossy(folder_path);
+    let manifest_path = canon.join(MANIFEST_FILE);
     if let Some(nested) = find_nested_manifest(&canon, &validated)? {
         return Err(SyncError::NestedManifest {
             outer: canon,
@@ -267,8 +279,11 @@ pub fn accept_manifest(
     expected_sha256: Option<&str>,
 ) -> Result<AcceptedManifest, SyncError> {
     let state_dir = cfg.resolved_state_dir();
+    // Consistent lock ordering: folder sync lock before `.state.lock`.
+    let folder_lock = FolderLock::acquire_at(&state_dir, folder_path)?;
     let _lock = acquire_state_lock(&state_dir)?;
     let accepted = prepare_acceptance(cfg, folder_path)?;
+    folder_lock.ensure_covers(&accepted.rel_home)?;
     verify_manifest_change_confirmed(&state_dir, &accepted, expected_sha256)?;
     commit_acceptance(cfg, &accepted)?;
     Ok(accepted)
@@ -283,19 +298,13 @@ pub fn enroll_folder(
     expected_sha256: Option<&str>,
 ) -> Result<(AcceptedManifest, ApplySummary), SyncError> {
     let state_dir = cfg.resolved_state_dir();
-    let initial_id = prepare_acceptance(cfg, folder_path)?.folder_id;
     // Consistent lock ordering: folder sync lock before `.state.lock`.
-    let _folder_lock = acquire_folder_sync_lock(&state_dir, &initial_id)?;
+    let folder_lock = FolderLock::acquire_at(&state_dir, folder_path)?;
 
     let (accepted, was_enrolled) = {
         let _lock = acquire_state_lock(&state_dir)?;
         let accepted = prepare_acceptance(cfg, folder_path)?;
-        if accepted.folder_id != initial_id {
-            return Err(SyncError::refused(format!(
-                "folder ID changed concurrently from '{initial_id}' to '{}' during enroll; please retry",
-                accepted.folder_id
-            )));
-        }
+        folder_lock.ensure_covers(&accepted.rel_home)?;
         let was_enrolled = is_enrolled_at_path(&state_dir, &accepted)?;
 
         // Check enrollment eligibility and manifest-change confirmation BEFORE network transfer.
@@ -411,18 +420,50 @@ pub fn sync_folders(
     })
 }
 
-fn acquire_folder_sync_lock(state_dir: &Path, folder_id: &str) -> Result<File, SyncError> {
-    ensure_private_dir(state_dir)?;
-    let lock_path = state_dir.join(format!(".sync-{}.lock", folder_storage_key(folder_id)));
-    let file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(&lock_path)?;
-    flock(&file, FlockOperation::LockExclusive)
-        .map_err(|e| SyncError::Io(std::io::Error::from_raw_os_error(e.raw_os_error())))?;
-    Ok(file)
+/// Exclusive per-folder lock serializing sync, enroll, accept, and approve on one folder.
+///
+/// It is keyed by the folder's home-relative path rather than its ID: accepting a manifest rename
+/// changes the ID, and a lock keyed by it would then stop excluding work that started under the
+/// old ID. Take it before `.state.lock`, never while holding it.
+struct FolderLock {
+    rel_home: String,
+    _file: File,
+}
+
+impl FolderLock {
+    fn acquire(state_dir: &Path, rel_home: &str) -> Result<Self, SyncError> {
+        ensure_private_dir(state_dir)?;
+        let lock_path = state_dir.join(format!(".sync-{}.lock", folder_storage_key(rel_home)));
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        flock(&file, FlockOperation::LockExclusive)
+            .map_err(|e| SyncError::Io(std::io::Error::from_raw_os_error(e.raw_os_error())))?;
+        Ok(Self {
+            rel_home: rel_home.to_owned(),
+            _file: file,
+        })
+    }
+
+    /// Locks the folder at `folder_path`.
+    fn acquire_at(state_dir: &Path, folder_path: &Path) -> Result<Self, SyncError> {
+        Self::acquire(state_dir, &relative_to_home(folder_path)?)
+    }
+
+    /// Fails if the folder resolved under the lock is not the one this lock covers (for example
+    /// because a symlink in its path was swapped after the lock was taken).
+    fn ensure_covers(&self, rel_home: &str) -> Result<(), SyncError> {
+        if rel_home == self.rel_home {
+            return Ok(());
+        }
+        Err(SyncError::refused(format!(
+            "folder moved concurrently from ~/{} to ~/{rel_home}; please retry",
+            self.rel_home
+        )))
+    }
 }
 
 #[derive(Default)]
@@ -460,79 +501,69 @@ fn save_sync_state_locked(
     latest.save(state_dir)
 }
 
+impl FolderSyncReport {
+    fn failed(folder_id: &str, error: String) -> Self {
+        Self {
+            folder_id: folder_id.to_owned(),
+            outcome: SyncOutcome::Error,
+            transferred: 0,
+            skipped: 0,
+            failed: 0,
+            conflicts: Vec::new(),
+            mass_delete: None,
+            error: Some(error),
+        }
+    }
+}
+
+/// Reloads the folder's accepted snapshot and state under `.state.lock`, once the folder lock is
+/// held. A manifest rename accepted before the folder lock was taken changed the folder's ID, so
+/// the snapshot is looked up by path and sync continues under its current ID.
+fn load_sync_start(
+    state_dir: &Path,
+    listed: &AcceptedManifest,
+) -> Result<(AcceptedManifest, FolderState), String> {
+    let _lock =
+        acquire_state_lock(state_dir).map_err(|err| format!("failed to lock state dir: {err}"))?;
+    let (accepted_all, _) = AcceptedManifest::load_all_lenient(state_dir)
+        .map_err(|err| format!("failed to load accepted manifests: {err}"))?;
+    let accepted = accepted_all
+        .into_iter()
+        .find(|a| a.path == listed.path)
+        .unwrap_or_else(|| listed.clone());
+    match FolderState::load(state_dir, &accepted.folder_id) {
+        Ok(Some(state)) if state.enrolled => Ok((accepted, state)),
+        Ok(_) => Err(format!(
+            "folder '{}' is not enrolled (run `foldersync enroll {}`)",
+            accepted.folder_id,
+            accepted.path.display()
+        )),
+        // Do NOT overwrite a damaged state file; report the error and skip this folder.
+        Err(err) => Err(format!(
+            "failed to load folder state (file preserved): {err}"
+        )),
+    }
+}
+
 fn sync_one_folder(
     cfg: &Config,
     state_dir: &Path,
     transport: &RemoteTransport,
-    accepted: &AcceptedManifest,
+    listed: &AcceptedManifest,
     opts: &SyncOptions,
 ) -> FolderSyncReport {
-    let _folder_lock = match acquire_folder_sync_lock(state_dir, &accepted.folder_id) {
-        Ok(f) => f,
+    let _folder_lock = match FolderLock::acquire(state_dir, &listed.rel_home) {
+        Ok(lock) => lock,
         Err(err) => {
-            return FolderSyncReport {
-                folder_id: accepted.folder_id.clone(),
-                outcome: SyncOutcome::Error,
-                transferred: 0,
-                skipped: 0,
-                failed: 0,
-                conflicts: Vec::new(),
-                mass_delete: None,
-                error: Some(format!("failed to acquire folder sync lock: {err}")),
-            };
+            return FolderSyncReport::failed(
+                &listed.folder_id,
+                format!("failed to acquire folder sync lock: {err}"),
+            );
         }
     };
-
-    let initial_state = {
-        let _lock = match acquire_state_lock(state_dir) {
-            Ok(l) => l,
-            Err(err) => {
-                return FolderSyncReport {
-                    folder_id: accepted.folder_id.clone(),
-                    outcome: SyncOutcome::Error,
-                    transferred: 0,
-                    skipped: 0,
-                    failed: 0,
-                    conflicts: Vec::new(),
-                    mass_delete: None,
-                    error: Some(format!("failed to lock state dir: {err}")),
-                };
-            }
-        };
-        match FolderState::load(state_dir, &accepted.folder_id) {
-            Ok(Some(s)) if s.enrolled => s,
-            Ok(_) => {
-                return FolderSyncReport {
-                    folder_id: accepted.folder_id.clone(),
-                    outcome: SyncOutcome::Error,
-                    transferred: 0,
-                    skipped: 0,
-                    failed: 0,
-                    conflicts: Vec::new(),
-                    mass_delete: None,
-                    error: Some(format!(
-                        "folder '{}' is not enrolled (run `foldersync enroll {}`)",
-                        accepted.folder_id,
-                        accepted.path.display()
-                    )),
-                };
-            }
-            Err(err) => {
-                // Do NOT overwrite a damaged state file; report the error and skip this folder.
-                return FolderSyncReport {
-                    folder_id: accepted.folder_id.clone(),
-                    outcome: SyncOutcome::Error,
-                    transferred: 0,
-                    skipped: 0,
-                    failed: 0,
-                    conflicts: Vec::new(),
-                    mass_delete: None,
-                    error: Some(format!(
-                        "failed to load folder state (file preserved): {err}"
-                    )),
-                };
-            }
-        }
+    let (mut accepted, initial_state) = match load_sync_start(state_dir, listed) {
+        Ok(start) => start,
+        Err(err) => return FolderSyncReport::failed(&listed.folder_id, err),
     };
 
     let mut update = SyncStateUpdate {
@@ -546,13 +577,12 @@ fn sync_one_folder(
         error: initial_state.error,
     };
 
-    let mut effective_accepted = accepted.clone();
     let mut run_conflicts = Vec::new();
     if let Err(err) = sync_one_inner(
         cfg,
         state_dir,
         transport,
-        &mut effective_accepted,
+        &mut accepted,
         &mut update,
         &mut run_conflicts,
         opts,
@@ -568,7 +598,7 @@ fn sync_one_folder(
         update.error = Some(err.detail());
     }
 
-    if let Err(save_err) = save_sync_state_locked(state_dir, &effective_accepted, &update) {
+    if let Err(save_err) = save_sync_state_locked(state_dir, &accepted, &update) {
         update.outcome = SyncOutcome::Error;
         let msg = format!("transfer completed, but failed to save state: {save_err}");
         update.error = Some(match update.error.take() {
@@ -578,7 +608,7 @@ fn sync_one_folder(
     }
 
     FolderSyncReport {
-        folder_id: effective_accepted.folder_id,
+        folder_id: accepted.folder_id,
         outcome: update.outcome,
         transferred: update.last_transferred,
         skipped: update.last_skipped,
@@ -587,6 +617,48 @@ fn sync_one_folder(
         mass_delete: update.mass_delete,
         error: update.error,
     }
+}
+
+/// Accepts a local `.sync.toml` edit and returns the manifest the transfer must apply.
+///
+/// `.sync.toml` is never written by Unison during bidirectional sync, so any change on disk was
+/// authored locally on the laptop. Valid edits are accepted immediately so new `[[secret]]` and
+/// `exclude` rules take effect right away without leaking secrets. A rename migrates the folder's
+/// state and backups, and `accepted` and `update.conflicts` follow it.
+fn accept_local_manifest_edit(
+    cfg: &Config,
+    state_dir: &Path,
+    accepted: &mut AcceptedManifest,
+    update: &mut SyncStateUpdate,
+) -> Result<ValidatedManifest, SyncError> {
+    let on_disk = ValidatedManifest::load_file(&accepted.path.join(MANIFEST_FILE))?;
+    // Walk the folder for git repositories before taking `.state.lock`.
+    ensure_sync_supported(&accepted.path, &on_disk)?;
+    if on_disk.sha256 == accepted.manifest_sha256 {
+        return Ok(on_disk);
+    }
+    let _lock = acquire_state_lock(state_dir)?;
+    // The manifest may have been saved again since `on_disk` was read. Accept the snapshot read
+    // under the lock and build the transfer rules from that exact snapshot, so status never shows
+    // an exclusion as accepted that the running transfer does not apply.
+    let refreshed = prepare_acceptance(cfg, &accepted.path)?;
+    let validated = refreshed.to_validated()?;
+    if refreshed.manifest_sha256 == on_disk.sha256 {
+        ensure_manifest_supported(&validated)?;
+    } else {
+        // Its exclusions differ from the walked snapshot's, so walk again (rare: a racing save).
+        ensure_sync_supported(&accepted.path, &validated)?;
+    }
+    commit_acceptance(cfg, &refreshed)?;
+    let renamed = refreshed.folder_id != accepted.folder_id;
+    // Follow the committed snapshot at once, so a later failure records state under the new ID
+    // instead of recreating the old ID's state file.
+    *accepted = refreshed;
+    if renamed && let Some(migrated) = FolderState::load(state_dir, &accepted.folder_id)? {
+        // The rename moved the discarded backups; keep the rewritten paths.
+        update.conflicts = migrated.conflicts;
+    }
+    Ok(validated)
 }
 
 fn sync_one_inner(
@@ -598,38 +670,14 @@ fn sync_one_inner(
     run_conflicts: &mut Vec<ConflictRecord>,
     opts: &SyncOptions,
 ) -> Result<(), SyncError> {
+    let validated = accept_local_manifest_edit(cfg, state_dir, accepted, update)?;
+    // Prune only once acceptance has settled the folder ID, so a rename can neither restore
+    // records of pruned backups nor leave live backups behind under the old ID.
     let _ = prune_discarded(state_dir, &accepted.folder_id, cfg.discarded_retention_days)?;
     // Drop conflict records whose discarded copies were pruned or removed (preserve dangling symlinks).
     update
         .conflicts
         .retain(|c| fs::symlink_metadata(&c.discarded_path).is_ok());
-
-    // `.sync.toml` is never written by Unison during bidirectional sync, so any change on disk
-    // was authored locally on the laptop. Auto-accept valid user edits immediately so new
-    // `[[secret]]` and `exclude` rules take effect right away without leaking secrets.
-    let on_disk = ValidatedManifest::load_file(&accepted.path.join(MANIFEST_FILE))?;
-    // Walk the folder for git repositories before taking `.state.lock`.
-    ensure_sync_supported(&accepted.path, &on_disk)?;
-    let validated = if on_disk.sha256 == accepted.manifest_sha256 {
-        on_disk
-    } else {
-        let _lock = acquire_state_lock(state_dir)?;
-        // The manifest may have been saved again since `on_disk` was read. Accept the snapshot
-        // read under the lock and build the transfer rules from that exact snapshot, so status
-        // never shows an exclusion as accepted that the running transfer does not apply.
-        let refreshed = prepare_acceptance(cfg, &accepted.path)?;
-        let validated = refreshed.to_validated()?;
-        ensure_manifest_supported(&validated)?;
-        commit_acceptance(cfg, &refreshed)?;
-        if refreshed.folder_id != accepted.folder_id
-            && let Some(migrated) = FolderState::load(state_dir, &refreshed.folder_id)?
-        {
-            // A rename moved the discarded backups; keep the rewritten paths.
-            update.conflicts = migrated.conflicts;
-        }
-        *accepted = refreshed;
-        validated
-    };
 
     let ignores = validated.unison_ignores_os();
     let now = now_unix();
@@ -1399,9 +1447,11 @@ pub fn approve_held_item(
 ) -> Result<(), SyncError> {
     let state_dir = cfg.resolved_state_dir();
     // Consistent lock ordering: folder sync lock before `.state.lock`.
-    let _folder_lock = acquire_folder_sync_lock(&state_dir, folder_id)?;
+    let folder_lock =
+        FolderLock::acquire(&state_dir, &load_folder_state(cfg, folder_id)?.rel_home)?;
     let _lock = acquire_state_lock(&state_dir)?;
     let mut state = load_folder_state(cfg, folder_id)?;
+    folder_lock.ensure_covers(&state.rel_home)?;
     let idx = state
         .held_items
         .iter()
@@ -1450,21 +1500,24 @@ pub fn approve_held_item(
         _ => {}
     }
 
-    // Validate a staged `.sync.toml` as a regular file BEFORE replacing the destination on disk.
-    if item.path == MANIFEST_FILE {
+    // Fully validate a staged `.sync.toml` (regular file, contents, folder placement, and ID)
+    // BEFORE replacing the live manifest, so a refused manifest never reaches the folder.
+    let manifest_acceptance = if item.path == MANIFEST_FILE {
         if staged_meta.file_type().is_symlink() || !staged_meta.is_file() {
             return Err(SyncError::refused(format!(
                 "refusing to promote non-regular file as {MANIFEST_FILE}"
             )));
         }
-        let _ = ValidatedManifest::load_file(staged)?;
-    }
+        let staged_manifest = ValidatedManifest::load_file(staged)?;
+        Some(prepare_acceptance_of(cfg, &state.path, staged_manifest)?)
+    } else {
+        None
+    };
 
     let rel = validate_relative_path(&item.path)?;
     let _ = copy_entry_under_root(staged, &state.path, &rel)?;
 
-    if item.path == MANIFEST_FILE {
-        let accepted = prepare_acceptance(cfg, &state.path)?;
+    if let Some(accepted) = manifest_acceptance {
         commit_acceptance(cfg, &accepted)?;
         if accepted.folder_id != state.folder_id {
             // A rename migrated the state (with rewritten backup paths); continue from that copy.

@@ -10,7 +10,7 @@ use std::process::Command;
 use foldersync::config::{Config, DeliveredSecret, folder_storage_key};
 use foldersync::manifest::MANIFEST_FILE;
 use foldersync::registry::{export_accepted_secrets, now_unix};
-use foldersync::status::{FolderState, HeldItem, SyncOutcome, read_status};
+use foldersync::status::{ConflictRecord, FolderState, HeldItem, SyncOutcome, read_status};
 use foldersync::sync::{
     SyncOptions, approve_held_item, discover_and_update_registry, enroll_folder, prune_discarded,
     sync_folders, write_discarded_diff, write_held_diff,
@@ -912,11 +912,24 @@ fn manifest_rename_keeps_enrollment_and_discarded_backups_and_requires_re_enroll
         "server wins\n"
     );
 
+    // A backup past retention, still recorded as a conflict, must stay pruned across the rename.
+    let expired = old_backups.join("1000-000000000");
+    fs::create_dir_all(expired.join("data")).unwrap();
+    fs::write(expired.join("data/old.txt"), "expired\n").unwrap();
+    let mut before = FolderState::load(&state_dir, "Before").unwrap().unwrap();
+    before.conflicts.push(ConflictRecord {
+        path: "data/old.txt".to_owned(),
+        discarded_path: expired.join("data/old.txt"),
+        at: 1000,
+    });
+    before.save(&state_dir).unwrap();
+
     // Sync auto-accepts the rename and migrates enrollment, conflicts, and backups.
     cli.run_ok(&["sync", "--no-notify", "--json"]);
     let new_backups = state_dir
         .join("discarded")
         .join(folder_storage_key("After"));
+    assert!(!new_backups.join("1000-000000000").exists());
     assert!(
         !old_backups.exists(),
         "old backup directory must be migrated"
@@ -973,7 +986,7 @@ impl FoldersyncCli {
         }
     }
 
-    fn run(&self, args: &[&str]) -> std::process::Output {
+    fn command(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_foldersync"));
         scrub_foldersync_env(&mut cmd);
         cmd.arg("--config")
@@ -981,8 +994,13 @@ impl FoldersyncCli {
             .args(args)
             .env("HOME", &self.home)
             .env("UNISON", &self.unison_dir)
-            .output()
-            .expect("spawn foldersync")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        cmd
+    }
+
+    fn run(&self, args: &[&str]) -> std::process::Output {
+        self.command(args).output().expect("spawn foldersync")
     }
 
     fn run_ok(&self, args: &[&str]) -> std::process::Output {
@@ -1128,4 +1146,115 @@ fn unreadable_excluded_dirs_do_not_block_sync_but_unreadable_synced_dirs_do() {
     let _data = LockedDir::lock(&remote_folder.join("data")).unwrap();
     let text = cli.run_err(&["sync", "--no-notify", "--json"]);
     assert!(text.contains("data"), "{text}");
+}
+
+#[test]
+fn folder_lock_is_keyed_by_path_so_renames_keep_excluding_concurrent_work() {
+    assert!(
+        unison_available(),
+        "unison must be available in PATH for foldersync integration tests"
+    );
+
+    let (tmp, laptop_home, _server_home, cfg) = setup_env();
+    let state_dir = tmp.path().join("state");
+    let folder = laptop_home.join("apps/LockMe");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join(MANIFEST_FILE), "name = \"Before\"\n").unwrap();
+    fs::write(folder.join("a.txt"), "a\n").unwrap();
+    let cli = FoldersyncCli::new(&tmp, &laptop_home, &cfg);
+    cli.run_ok(&["enroll", folder.to_str().unwrap()]);
+
+    // Hold the folder's lock as a running sync would, then accept a rename of its manifest.
+    let lock = fs::File::create(
+        state_dir.join(format!(".sync-{}.lock", folder_storage_key("apps/LockMe"))),
+    )
+    .unwrap();
+    lock.lock().unwrap();
+    fs::write(folder.join(MANIFEST_FILE), "name = \"After\"\n").unwrap();
+    let new_sha = foldersync::manifest::sha256_hex(b"name = \"After\"\n");
+    let mut accept = cli.command(&[
+        "accept",
+        folder.to_str().unwrap(),
+        "--expected-sha256",
+        &new_sha,
+    ]);
+    let mut accept = accept.spawn().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(
+        accept.try_wait().unwrap().is_none(),
+        "accept must wait for the folder lock"
+    );
+    assert!(FolderState::load(&state_dir, "Before").unwrap().is_some());
+
+    drop(lock);
+    let out = accept.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(FolderState::load(&state_dir, "Before").unwrap().is_none());
+    assert!(
+        FolderState::load(&state_dir, "After")
+            .unwrap()
+            .unwrap()
+            .enrolled
+    );
+    cli.run_ok(&["sync", "--no-notify", "--json"]);
+}
+
+#[test]
+fn approve_validates_a_staged_manifest_before_replacing_the_live_one() {
+    assert!(
+        unison_available(),
+        "unison must be available in PATH for foldersync integration tests"
+    );
+
+    let (tmp, laptop_home, _server_home, cfg) = setup_env();
+    let state_dir = tmp.path().join("state");
+    let folder = laptop_home.join("apps/Staged");
+    fs::create_dir_all(folder.join("vendor/lib")).unwrap();
+    let live = "exclude = [\"vendor/\"]\n";
+    fs::write(folder.join(MANIFEST_FILE), live).unwrap();
+    // Excluded today; a manifest that stops excluding it would nest another folder.
+    fs::write(folder.join("vendor/lib").join(MANIFEST_FILE), "").unwrap();
+    let cli = FoldersyncCli::new(&tmp, &laptop_home, &cfg);
+    cli.run_ok(&["enroll", folder.to_str().unwrap()]);
+
+    let stage = |id: &str, content: &str| {
+        let staged = tmp.path().join(format!("staged-{id}"));
+        fs::write(&staged, content).unwrap();
+        let mut state = FolderState::load(&state_dir, "Staged").unwrap().unwrap();
+        state.held_items.push(HeldItem {
+            id: id.to_owned(),
+            path: MANIFEST_FILE.to_owned(),
+            reason: "manifest".to_owned(),
+            staged_path: Some(staged),
+            staged_sha256: None,
+            detected_at: now_unix(),
+        });
+        state.save(&state_dir).unwrap();
+        cli.run_ok(&["review", "Staged", id, "--print-files"]);
+    };
+
+    stage("nesting", "exclude = []\n");
+    let err = cli.run_err(&["approve", "Staged", "nesting"]);
+    assert!(err.contains("vendor/lib"), "{err}");
+    assert_eq!(
+        fs::read_to_string(folder.join(MANIFEST_FILE)).unwrap(),
+        live
+    );
+
+    // A valid staged rename is promoted and accepted, and the item leaves the migrated state.
+    let renamed = "name = \"Renamed\"\nexclude = [\"vendor/\"]\n";
+    stage("rename", renamed);
+    cli.run_ok(&["approve", "Staged", "rename"]);
+    assert_eq!(
+        fs::read_to_string(folder.join(MANIFEST_FILE)).unwrap(),
+        renamed
+    );
+    assert!(FolderState::load(&state_dir, "Staged").unwrap().is_none());
+    let renamed_state = FolderState::load(&state_dir, "Renamed").unwrap().unwrap();
+    let held: Vec<&str> = renamed_state
+        .held_items
+        .iter()
+        .map(|h| h.id.as_str())
+        .collect();
+    assert_eq!(held, ["nesting"]);
 }
