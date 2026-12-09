@@ -540,6 +540,33 @@ plugin = "report"
     }
     fs::remove_file(remote_folder.join("data")).unwrap();
 
+    // C1c: Replacing each file with a directory (`rm f && mkdir f` on server), which Unison plans
+    // as `new dir`, MUST ALSO trigger the guard, and the sample names only destroying paths.
+    for i in 0..8 {
+        let replaced = remote_folder.join(format!("data/f{i}.txt"));
+        fs::create_dir_all(&replaced).unwrap();
+        fs::write(replaced.join("inner"), "dir now\n").unwrap();
+    }
+    let file_replace = run_cli(&["sync", "--no-notify", "--json"]);
+    assert!(!file_replace.status.success());
+    let file_replace_json: serde_json::Value =
+        serde_json::from_slice(&file_replace.stdout).unwrap();
+    let blocked = &file_replace_json["folders"][0];
+    assert_eq!(blocked["outcome"], "mass_delete_blocked");
+    assert_eq!(blocked["mass_delete"]["delete_count"], 8);
+    let samples = blocked["mass_delete"]["sample_paths"].as_array().unwrap();
+    assert_eq!(samples.len(), 5);
+    assert!(
+        samples
+            .iter()
+            .all(|p| p.as_str().unwrap().starts_with("data/f")),
+        "{samples:?}"
+    );
+    for i in 0..8 {
+        assert!(folder.join(format!("data/f{i}.txt")).is_file());
+    }
+    fs::remove_dir_all(remote_folder.join("data")).unwrap();
+
     // C2: Completely emptied remote replica MUST block cleanly and NOT hang.
     fs::remove_file(remote_folder.join("keep.txt")).unwrap();
     let _ = fs::remove_file(remote_folder.join(MANIFEST_FILE));

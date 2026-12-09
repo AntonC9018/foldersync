@@ -65,28 +65,40 @@ pub struct PlannedAction {
 }
 
 impl PlannedAction {
-    #[must_use]
-    pub fn deletes_on_laptop(&self) -> bool {
-        self.direction == SyncDirection::ServerToLaptop && self.right_status.contains("deleted")
+    /// Status of the replica this action copies from, if it propagates in `direction`.
+    fn source_status(&self, direction: SyncDirection) -> Option<&str> {
+        if self.direction != direction {
+            return None;
+        }
+        match direction {
+            SyncDirection::ServerToLaptop => Some(&self.right_status),
+            SyncDirection::LaptopToServer => Some(&self.left_status),
+            SyncDirection::Unresolved => None,
+        }
     }
 
-    /// True if an incoming non-directory update could replace an existing local directory tree.
+    /// True if propagating in `direction` deletes the target path (a file, or a directory with
+    /// everything below it).
     #[must_use]
-    pub fn replaces_dir_on_laptop(&self) -> bool {
-        self.direction == SyncDirection::ServerToLaptop
-            && !matches!(self.right_status.as_str(), "new dir" | "chgd dir" | "props")
+    pub fn deletes(&self, direction: SyncDirection) -> bool {
+        self.source_status(direction)
+            .is_some_and(|status| status.contains("deleted"))
     }
 
+    /// True if propagating in `direction` writes a non-directory at the target path, which
+    /// destroys any directory tree there.
     #[must_use]
-    pub fn deletes_on_server(&self) -> bool {
-        self.direction == SyncDirection::LaptopToServer && self.left_status.contains("deleted")
+    pub fn writes_non_dir(&self, direction: SyncDirection) -> bool {
+        self.source_status(direction)
+            .is_some_and(|status| !matches!(status, "new dir" | "chgd dir" | "props"))
     }
 
-    /// True if an outgoing non-directory update could replace an existing remote directory tree.
+    /// True if propagating in `direction` writes a directory at the target path, which destroys a
+    /// file there (Unison plans `new dir` when a file was replaced by a directory).
     #[must_use]
-    pub fn replaces_dir_on_server(&self) -> bool {
-        self.direction == SyncDirection::LaptopToServer
-            && !matches!(self.left_status.as_str(), "new dir" | "chgd dir" | "props")
+    pub fn writes_dir(&self, direction: SyncDirection) -> bool {
+        self.source_status(direction)
+            .is_some_and(|status| matches!(status, "new dir" | "chgd dir"))
     }
 
     #[must_use]

@@ -31,7 +31,7 @@ use crate::status::{
     ConflictRecord, FolderState, MassDeleteRecord, ProbeStamp, SyncOutcome, acquire_state_lock,
     read_status, record_remote_offline,
 };
-use crate::unison::{self, ApplySummary, GuardedSyncResult, PlannedAction};
+use crate::unison::{self, ApplySummary, GuardedSyncResult, PlannedAction, SyncDirection};
 
 const SECONDS_PER_DAY: u64 = 86_400;
 
@@ -735,28 +735,12 @@ enum GuardSide {
 }
 
 impl GuardSide {
-    /// Paths the plan deletes on this side (a file, or a directory with everything below it).
-    fn deletes(self, actions: &[PlannedAction]) -> Vec<&str> {
-        actions
-            .iter()
-            .filter(|a| match self {
-                Self::Laptop => a.deletes_on_laptop(),
-                Self::Server => a.deletes_on_server(),
-            })
-            .map(|a| a.path.as_str())
-            .collect()
-    }
-
-    /// Paths where the plan may replace an existing directory on this side with a non-directory.
-    fn dir_replacements(self, actions: &[PlannedAction]) -> Vec<&str> {
-        actions
-            .iter()
-            .filter(|a| match self {
-                Self::Laptop => a.replaces_dir_on_laptop(),
-                Self::Server => a.replaces_dir_on_server(),
-            })
-            .map(|a| a.path.as_str())
-            .collect()
+    /// Direction in which Unison propagates changes onto this side.
+    const fn incoming(self) -> SyncDirection {
+        match self {
+            Self::Laptop => SyncDirection::ServerToLaptop,
+            Self::Server => SyncDirection::LaptopToServer,
+        }
     }
 
     fn display_name(self, cfg: &Config) -> String {
@@ -838,27 +822,72 @@ impl GuardBaseline {
     }
 }
 
-/// Counts how many files in `side_files` would be destroyed by either explicit deletions
-/// (`exact_deletes`: the file itself or any ancestor directory is deleted) or non-directory
-/// replacements (`dir_replacements`: a strict ancestor directory is replaced by a file or symlink).
+/// Planned paths that can destroy files already present on one side.
 ///
-/// Targets are indexed, so the cost is linear in the files times their path depth rather than
-/// files times plan size.
-fn count_affected_files(
-    exact_deletes: &[&str],
-    dir_replacements: &[&str],
-    side_files: &[String],
-) -> usize {
-    let deletes: HashSet<&str> = exact_deletes.iter().copied().collect();
-    let replacements: HashSet<&str> = dir_replacements.iter().copied().collect();
-    side_files
-        .iter()
-        .filter(|file| {
-            deletes.contains(file.as_str())
-                || strict_ancestors(file)
-                    .any(|dir| deletes.contains(dir) || replacements.contains(dir))
-        })
-        .count()
+/// Paths are indexed, so finding what destroys a file costs its path depth rather than the plan
+/// size.
+#[derive(Default)]
+struct DestructiveTargets<'a> {
+    /// Deleted paths: a file, or a directory with everything below it.
+    deletes: HashSet<&'a str>,
+    /// Paths where a non-directory may replace a directory, destroying its strict descendants.
+    non_dir_writes: HashSet<&'a str>,
+    /// Paths where a directory replaces whatever is there, destroying a file at that exact path.
+    dir_writes: HashSet<&'a str>,
+}
+
+impl<'a> DestructiveTargets<'a> {
+    fn for_side(side: GuardSide, actions: &'a [PlannedAction]) -> Self {
+        let direction = side.incoming();
+        let mut targets = Self::default();
+        for action in actions {
+            let path = action.path.as_str();
+            if action.deletes(direction) {
+                targets.deletes.insert(path);
+            }
+            if action.writes_non_dir(direction) {
+                targets.non_dir_writes.insert(path);
+            }
+            if action.writes_dir(direction) {
+                targets.dir_writes.insert(path);
+            }
+        }
+        targets
+    }
+
+    fn is_empty(&self) -> bool {
+        self.deletes.is_empty() && self.non_dir_writes.is_empty() && self.dir_writes.is_empty()
+    }
+
+    /// Returns the planned path that destroys the existing file `file`, if any.
+    fn destroyer_of(&self, file: &str) -> Option<&'a str> {
+        self.deletes
+            .get(file)
+            .or_else(|| self.dir_writes.get(file))
+            .copied()
+            .or_else(|| {
+                strict_ancestors(file).find_map(|dir| {
+                    self.deletes
+                        .get(dir)
+                        .or_else(|| self.non_dir_writes.get(dir))
+                        .copied()
+                })
+            })
+    }
+
+    /// Counts the files in `side_files` the plan destroys and collects the planned paths that
+    /// destroy them.
+    fn affected(&self, side_files: &[String]) -> (usize, HashSet<&'a str>) {
+        let mut destroyers = HashSet::new();
+        let count = side_files
+            .iter()
+            .filter_map(|file| self.destroyer_of(file))
+            .inspect(|path| {
+                destroyers.insert(*path);
+            })
+            .count();
+        (count, destroyers)
+    }
 }
 
 /// Yields each strict ancestor directory of a relative path (`a/b/c` yields `a`, then `a/b`).
@@ -873,9 +902,8 @@ fn check_mass_deletions(
     actions: &[PlannedAction],
 ) -> Result<Option<MassDeleteRecord>, SyncError> {
     for side in [GuardSide::Laptop, GuardSide::Server] {
-        let deletes = side.deletes(actions);
-        let replacements = side.dir_replacements(actions);
-        if deletes.is_empty() && replacements.is_empty() {
+        let targets = DestructiveTargets::for_side(side, actions);
+        if targets.is_empty() {
             continue;
         }
         let before = baseline.files(side);
@@ -884,16 +912,18 @@ fn check_mass_deletions(
             .into_iter()
             .filter(|rel| before.contains(rel))
             .collect();
-        let delete_count = count_affected_files(&deletes, &replacements, &stable);
+        let (delete_count, destroyers) = targets.affected(&stable);
         if exceeds_mass_delete(
             delete_count,
             stable.len(),
             cfg.mass_delete_threshold_percent,
             cfg.mass_delete_min_files,
         ) {
-            let sample_paths: Vec<String> = deletes
-                .into_iter()
-                .chain(replacements)
+            // Sample only planned paths that destroy counted files, in plan order.
+            let sample_paths: Vec<String> = actions
+                .iter()
+                .map(|a| a.path.as_str())
+                .filter(|path| destroyers.contains(path))
                 .take(5)
                 .map(ToOwned::to_owned)
                 .collect();
@@ -1741,24 +1771,33 @@ fn validate_relative_path(raw: &str) -> Result<PathBuf, SyncError> {
 mod tests {
     use super::*;
     use crate::test_support::LockedDir;
-    use crate::unison::SyncDirection;
 
-    fn incoming_delete(path: &str) -> PlannedAction {
+    fn incoming(status: &str, path: &str) -> PlannedAction {
         PlannedAction {
             direction: SyncDirection::ServerToLaptop,
             is_conflict: false,
             left_status: String::new(),
-            right_status: "deleted".to_owned(),
+            right_status: status.to_owned(),
             path: path.to_owned(),
         }
+    }
+
+    fn incoming_delete(path: &str) -> PlannedAction {
+        incoming("deleted", path)
     }
 
     fn files(names: &[&str]) -> Vec<String> {
         names.iter().map(|n| (*n).to_owned()).collect()
     }
 
+    fn affected_count(actions: &[PlannedAction], side_files: &[String]) -> usize {
+        DestructiveTargets::for_side(GuardSide::Laptop, actions)
+            .affected(side_files)
+            .0
+    }
+
     #[test]
-    fn counts_deleted_files_descendants_and_replaced_directories_by_ancestor_index() {
+    fn counts_deleted_files_descendants_and_replaced_paths_by_ancestor_index() {
         let side = files(&[
             "a",
             "ab/x",
@@ -1767,13 +1806,56 @@ mod tests {
             "rep",
             "rep/inner",
             "keep",
+            "now-dir",
         ]);
         // `a` deletes only itself (not the sibling prefix `ab/`), `dir` deletes its whole tree.
-        assert_eq!(count_affected_files(&["a", "dir"], &[], &side), 3);
-        // A replaced directory destroys strict descendants only, never the replacing path.
-        assert_eq!(count_affected_files(&[], &["rep"], &side), 1);
-        assert_eq!(count_affected_files(&[], &["missing"], &side), 0);
+        let deletes = [incoming_delete("a"), incoming_delete("dir")];
+        assert_eq!(affected_count(&deletes, &side), 3);
+        // A directory replaced by a file destroys strict descendants only, never the path itself.
+        assert_eq!(affected_count(&[incoming("new file", "rep")], &side), 1);
+        assert_eq!(affected_count(&[incoming("new file", "missing")], &side), 0);
+        // A file replaced by a directory destroys that file, whichever directory status Unison
+        // reports; a directory never destroys files below it.
+        assert_eq!(affected_count(&[incoming("new dir", "now-dir")], &side), 1);
+        assert_eq!(affected_count(&[incoming("chgd dir", "now-dir")], &side), 1);
+        assert_eq!(affected_count(&[incoming("new dir", "dir")], &side), 0);
+        // Outgoing actions never destroy laptop files.
+        let mut outgoing = incoming("new dir", "now-dir");
+        outgoing.direction = SyncDirection::LaptopToServer;
+        outgoing.left_status = "new dir".to_owned();
+        assert_eq!(affected_count(&[outgoing], &side), 0);
         assert_eq!(strict_ancestors("a/b/c").collect::<Vec<_>>(), ["a", "a/b"]);
+    }
+
+    #[test]
+    fn guard_blocks_files_replaced_by_directories_and_samples_only_destroyers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("laptop");
+        let remote_home = tmp.path().join("remote");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(remote_home.join("f")).unwrap();
+        for i in 0..6 {
+            fs::write(root.join(format!("f{i}.txt")), "v").unwrap();
+        }
+        let manifest = ValidatedManifest::parse_str("", Path::new(MANIFEST_FILE)).unwrap();
+        let transport = RemoteTransport::Local { home: remote_home };
+        let scope = GuardScope {
+            local_root: &root,
+            rel_home: "f",
+            transport: &transport,
+            manifest: &manifest,
+        };
+        let cfg = Config::default();
+        let baseline = GuardBaseline::capture(&scope).unwrap();
+
+        // Ordinary updates come first in the plan but must not crowd out the destructive paths.
+        let mut plan = vec![incoming("changed", "f0.txt"), incoming("changed", "f1.txt")];
+        plan.extend((2..6).map(|i| incoming("new dir", &format!("f{i}.txt"))));
+        let md = check_mass_deletions(&cfg, &scope, &baseline, &plan)
+            .unwrap()
+            .expect("replacing 4 of 6 files with directories must be blocked");
+        assert_eq!((md.delete_count, md.total_count), (4, 6));
+        assert_eq!(md.sample_paths, ["f2.txt", "f3.txt", "f4.txt", "f5.txt"]);
     }
 
     #[test]
