@@ -550,15 +550,21 @@ fn sync_one_inner(
     // was authored locally on the laptop. Auto-accept valid user edits immediately so new
     // `[[secret]]` and `exclude` rules take effect right away without leaking secrets.
     let on_disk = ValidatedManifest::load_file(&accepted.path.join(MANIFEST_FILE))?;
+    // Walk the folder for git repositories before taking `.state.lock`.
     ensure_sync_supported(&accepted.path, &on_disk)?;
     let validated = if on_disk.sha256 == accepted.manifest_sha256 {
         on_disk
     } else {
         let _lock = acquire_state_lock(state_dir)?;
+        // The manifest may have been saved again since `on_disk` was read. Accept the snapshot
+        // read under the lock and build the transfer rules from that exact snapshot, so status
+        // never shows an exclusion as accepted that the running transfer does not apply.
         let refreshed = prepare_acceptance(cfg, &accepted.path)?;
+        let validated = refreshed.to_validated()?;
+        ensure_manifest_supported(&validated)?;
         commit_acceptance(cfg, &refreshed)?;
         *accepted = refreshed;
-        on_disk
+        validated
     };
 
     let ignores = validated.unison_ignores_os();
@@ -1494,6 +1500,18 @@ fn ensure_sync_supported(
     folder_root: &Path,
     manifest: &ValidatedManifest,
 ) -> Result<(), SyncError> {
+    ensure_manifest_supported(manifest)?;
+    if contains_git_repo(folder_root)? {
+        return Err(SyncError::refused(format!(
+            "folder '{}' contains a git repository (.git); git-aware sync is not enabled yet (tracked in #6)",
+            folder_root.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Fails closed on manifest features whose sync support is not implemented yet (#7).
+fn ensure_manifest_supported(manifest: &ValidatedManifest) -> Result<(), SyncError> {
     if !manifest.raw.databases.sqlite.is_empty()
         || manifest
             .raw
@@ -1505,12 +1523,6 @@ fn ensure_sync_supported(
         return Err(SyncError::refused(
             "manifests declaring [databases], [hooks], or [group] cannot be enrolled or synced yet (locks/hooks/SQLite support is tracked in #7)",
         ));
-    }
-    if contains_git_repo(folder_root)? {
-        return Err(SyncError::refused(format!(
-            "folder '{}' contains a git repository (.git); git-aware sync is not enabled yet (tracked in #6)",
-            folder_root.display()
-        )));
     }
     Ok(())
 }
