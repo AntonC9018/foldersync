@@ -1,7 +1,7 @@
 //! High-level `foldersync` operations: enroll, re-enroll, accept, single-process guarded sync,
 //! discarded retention, mass-deletion guard, and sanitized review/approve helpers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _};
 use std::os::unix::fs::PermissionsExt;
@@ -26,7 +26,7 @@ use crate::error::SyncError;
 use crate::manifest::{HooksConfig, MANIFEST_FILE, ValidatedManifest};
 use crate::notify::{Urgency, notify_once_per_state};
 use crate::registry::{AcceptedManifest, LenientManifestLoad, Registry, RegistryEntry, now_unix};
-use crate::ssh::{RemoteTransport, list_local_files};
+use crate::ssh::{EntryKinds, RemoteTransport, list_local_entries};
 use crate::status::{
     ConflictRecord, FolderState, MassDeleteRecord, SyncOutcome, acquire_state_lock, read_status,
     record_remote_offline,
@@ -563,6 +563,17 @@ fn sync_one_inner(
 
     let ignores = validated.unison_ignores_os();
     let now = now_unix();
+    let guard_scope = GuardScope {
+        local_root: &accepted.path,
+        rel_home: &accepted.rel_home,
+        transport,
+        manifest: &validated,
+    };
+    let guard_baseline = if opts.allow_mass_delete {
+        None
+    } else {
+        Some(GuardBaseline::capture(&guard_scope)?)
+    };
 
     let result = unison::sync_with_guard(
         &cfg.unison_command,
@@ -571,15 +582,8 @@ fn sync_one_inner(
         transport,
         &ignores,
         |actions| {
-            if !opts.allow_mass_delete
-                && let Some(md) = check_mass_deletions(
-                    cfg,
-                    &accepted.path,
-                    &accepted.rel_home,
-                    transport,
-                    &validated,
-                    actions,
-                )?
+            if let Some(baseline) = &guard_baseline
+                && let Some(md) = check_mass_deletions(cfg, &guard_scope, baseline, actions)?
             {
                 update.mass_delete = Some(md.clone());
                 return Err(SyncError::MassDeleteBlocked {
@@ -653,117 +657,165 @@ fn sync_one_inner(
     }
 }
 
-/// Counts how many synced files in `side_files` would be destroyed by either explicit deletions
-/// (`exact_deletes`: matches exact file OR descendants under a deleted directory) or non-directory
-/// replacements (`dir_replacements`: matches strict descendants under a directory replaced by a
-/// file or symlink).
+/// A replica checked by the mass-deletion guard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GuardSide {
+    Laptop,
+    Server,
+}
+
+impl GuardSide {
+    /// Paths the plan deletes on this side (a file, or a directory with everything below it).
+    fn deletes(self, actions: &[PlannedAction]) -> Vec<&str> {
+        actions
+            .iter()
+            .filter(|a| match self {
+                Self::Laptop => a.deletes_on_laptop(),
+                Self::Server => a.deletes_on_server(),
+            })
+            .map(|a| a.path.as_str())
+            .collect()
+    }
+
+    /// Paths where the plan may replace an existing directory on this side with a non-directory.
+    fn dir_replacements(self, actions: &[PlannedAction]) -> Vec<&str> {
+        actions
+            .iter()
+            .filter(|a| match self {
+                Self::Laptop => a.replaces_dir_on_laptop(),
+                Self::Server => a.replaces_dir_on_server(),
+            })
+            .map(|a| a.path.as_str())
+            .collect()
+    }
+
+    fn display_name(self, cfg: &Config) -> String {
+        match self {
+            Self::Laptop => cfg.local_host_name.clone(),
+            Self::Server => cfg.remote_display_name(),
+        }
+    }
+}
+
+/// Where the guard lists replica files and which of them Unison would propagate.
+struct GuardScope<'a> {
+    local_root: &'a Path,
+    rel_home: &'a str,
+    transport: &'a RemoteTransport,
+    manifest: &'a ValidatedManifest,
+}
+
+impl GuardScope<'_> {
+    /// Lists the files on `side` that guarded sync propagates: regular files only (Unison runs
+    /// with `-links false`), minus Unison's built-in ignores and the manifest's exclusions.
+    fn list(&self, side: GuardSide) -> Result<Vec<String>, SyncError> {
+        let files = match side {
+            GuardSide::Laptop => list_local_entries(self.local_root, EntryKinds::RegularFiles)?,
+            GuardSide::Server => self
+                .transport
+                .list_remote_entries(self.rel_home, EntryKinds::RegularFiles)?,
+        };
+        Ok(files
+            .into_iter()
+            .filter(|rel| {
+                !unison::is_ignored_by_guarded_sync(rel)
+                    && !self.manifest.is_excluded_from_sync(rel)
+            })
+            .collect())
+    }
+}
+
+/// Guarded files on both replicas, listed before Unison's update detection starts.
+///
+/// The guard's denominator must describe the replica state the plan was computed from. A listing
+/// taken only after detection counts files that appeared during detection; one taken only before
+/// counts files removed during it. Either can dilute the deleted share below the threshold, so
+/// the guard counts only files present in both this baseline and the post-plan listing.
+struct GuardBaseline {
+    laptop: HashSet<String>,
+    server: HashSet<String>,
+}
+
+impl GuardBaseline {
+    fn capture(scope: &GuardScope<'_>) -> Result<Self, SyncError> {
+        Ok(Self {
+            laptop: scope.list(GuardSide::Laptop)?.into_iter().collect(),
+            server: scope.list(GuardSide::Server)?.into_iter().collect(),
+        })
+    }
+
+    const fn files(&self, side: GuardSide) -> &HashSet<String> {
+        match side {
+            GuardSide::Laptop => &self.laptop,
+            GuardSide::Server => &self.server,
+        }
+    }
+}
+
+/// Counts how many files in `side_files` would be destroyed by either explicit deletions
+/// (`exact_deletes`: the file itself or any ancestor directory is deleted) or non-directory
+/// replacements (`dir_replacements`: a strict ancestor directory is replaced by a file or symlink).
+///
+/// Targets are indexed, so the cost is linear in the files times their path depth rather than
+/// files times plan size.
 fn count_affected_files(
     exact_deletes: &[&str],
     dir_replacements: &[&str],
     side_files: &[String],
 ) -> usize {
+    let deletes: HashSet<&str> = exact_deletes.iter().copied().collect();
+    let replacements: HashSet<&str> = dir_replacements.iter().copied().collect();
     side_files
         .iter()
         .filter(|file| {
-            let deleted = exact_deletes.iter().any(|target| {
-                file.as_str() == *target
-                    || file
-                        .strip_prefix(*target)
-                        .is_some_and(|rest| rest.starts_with('/'))
-            });
-            let replaced_dir = dir_replacements.iter().any(|target| {
-                file.strip_prefix(*target)
-                    .is_some_and(|rest| rest.starts_with('/'))
-            });
-            deleted || replaced_dir
+            deletes.contains(file.as_str())
+                || strict_ancestors(file)
+                    .any(|dir| deletes.contains(dir) || replacements.contains(dir))
         })
         .count()
 }
 
+/// Yields each strict ancestor directory of a relative path (`a/b/c` yields `a`, then `a/b`).
+fn strict_ancestors(path: &str) -> impl Iterator<Item = &str> {
+    path.match_indices('/').map(move |(idx, _)| &path[..idx])
+}
+
 fn check_mass_deletions(
     cfg: &Config,
-    local_root: &Path,
-    rel_home: &str,
-    transport: &RemoteTransport,
-    manifest: &ValidatedManifest,
+    scope: &GuardScope<'_>,
+    baseline: &GuardBaseline,
     actions: &[PlannedAction],
 ) -> Result<Option<MassDeleteRecord>, SyncError> {
-    let laptop_deletes: Vec<&str> = actions
-        .iter()
-        .filter(|a| a.deletes_on_laptop())
-        .map(|a| a.path.as_str())
-        .collect();
-    let laptop_replacements: Vec<&str> = actions
-        .iter()
-        .filter(|a| a.replaces_dir_on_laptop())
-        .map(|a| a.path.as_str())
-        .collect();
-    if !laptop_deletes.is_empty() || !laptop_replacements.is_empty() {
-        let local_files: Vec<String> = list_local_files(local_root)?
-            .into_iter()
-            .filter(|rel| rel != MANIFEST_FILE && !manifest.is_excluded_from_sync(rel))
-            .collect();
-        let delete_count =
-            count_affected_files(&laptop_deletes, &laptop_replacements, &local_files);
-        let local_total = local_files.len();
-        if exceeds_mass_delete(
-            delete_count,
-            local_total,
-            cfg.mass_delete_threshold_percent,
-            cfg.mass_delete_min_files,
-        ) {
-            let samples: Vec<String> = laptop_deletes
-                .into_iter()
-                .chain(laptop_replacements)
-                .take(5)
-                .map(ToOwned::to_owned)
-                .collect();
-            return Ok(Some(MassDeleteRecord {
-                side: cfg.local_host_name.clone(),
-                delete_count,
-                total_count: local_total,
-                sample_paths: samples,
-                at: now_unix(),
-            }));
+    for side in [GuardSide::Laptop, GuardSide::Server] {
+        let deletes = side.deletes(actions);
+        let replacements = side.dir_replacements(actions);
+        if deletes.is_empty() && replacements.is_empty() {
+            continue;
         }
-    }
-
-    let server_deletes: Vec<&str> = actions
-        .iter()
-        .filter(|a| a.deletes_on_server())
-        .map(|a| a.path.as_str())
-        .collect();
-    let server_replacements: Vec<&str> = actions
-        .iter()
-        .filter(|a| a.replaces_dir_on_server())
-        .map(|a| a.path.as_str())
-        .collect();
-    if !server_deletes.is_empty() || !server_replacements.is_empty() {
-        let remote_files: Vec<String> = transport
-            .list_remote_files(rel_home)?
+        let before = baseline.files(side);
+        let stable: Vec<String> = scope
+            .list(side)?
             .into_iter()
-            .filter(|rel| rel != MANIFEST_FILE && !manifest.is_excluded_from_sync(rel))
+            .filter(|rel| before.contains(rel))
             .collect();
-        let delete_count =
-            count_affected_files(&server_deletes, &server_replacements, &remote_files);
-        let remote_total = remote_files.len();
+        let delete_count = count_affected_files(&deletes, &replacements, &stable);
         if exceeds_mass_delete(
             delete_count,
-            remote_total,
+            stable.len(),
             cfg.mass_delete_threshold_percent,
             cfg.mass_delete_min_files,
         ) {
-            let samples: Vec<String> = server_deletes
+            let sample_paths: Vec<String> = deletes
                 .into_iter()
-                .chain(server_replacements)
+                .chain(replacements)
                 .take(5)
                 .map(ToOwned::to_owned)
                 .collect();
             return Ok(Some(MassDeleteRecord {
-                side: cfg.remote_display_name(),
+                side: side.display_name(cfg),
                 delete_count,
-                total_count: remote_total,
-                sample_paths: samples,
+                total_count: stable.len(),
+                sample_paths,
                 at: now_unix(),
             }));
         }
@@ -1580,4 +1632,95 @@ fn validate_relative_path(raw: &str) -> Result<PathBuf, SyncError> {
         return Err(SyncError::refused(format!("invalid relative path '{raw}'")));
     }
     Ok(path.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::unison::SyncDirection;
+
+    fn incoming_delete(path: &str) -> PlannedAction {
+        PlannedAction {
+            direction: SyncDirection::ServerToLaptop,
+            is_conflict: false,
+            left_status: String::new(),
+            right_status: "deleted".to_owned(),
+            path: path.to_owned(),
+        }
+    }
+
+    fn files(names: &[&str]) -> Vec<String> {
+        names.iter().map(|n| (*n).to_owned()).collect()
+    }
+
+    #[test]
+    fn counts_deleted_files_descendants_and_replaced_directories_by_ancestor_index() {
+        let side = files(&[
+            "a",
+            "ab/x",
+            "dir/f",
+            "dir/sub/g",
+            "rep",
+            "rep/inner",
+            "keep",
+        ]);
+        // `a` deletes only itself (not the sibling prefix `ab/`), `dir` deletes its whole tree.
+        assert_eq!(count_affected_files(&["a", "dir"], &[], &side), 3);
+        // A replaced directory destroys strict descendants only, never the replacing path.
+        assert_eq!(count_affected_files(&[], &["rep"], &side), 1);
+        assert_eq!(count_affected_files(&[], &["missing"], &side), 0);
+        assert_eq!(strict_ancestors("a/b/c").collect::<Vec<_>>(), ["a", "a/b"]);
+    }
+
+    #[test]
+    fn guard_counts_only_files_unison_propagates_and_present_before_detection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("laptop");
+        let remote_home = tmp.path().join("remote");
+        fs::create_dir_all(root.join("nested")).unwrap();
+        fs::create_dir_all(remote_home.join("f")).unwrap();
+        fs::write(root.join("synced.txt"), "s").unwrap();
+        fs::write(root.join(".envrc"), "e").unwrap();
+        fs::write(root.join("nested/.envrc"), "e").unwrap();
+        fs::write(root.join(MANIFEST_FILE), "").unwrap();
+        fs::write(root.join("skip.log"), "l").unwrap();
+        std::os::unix::fs::symlink("synced.txt", root.join("link")).unwrap();
+
+        let manifest =
+            ValidatedManifest::parse_str("exclude = [\"*.log\"]\n", Path::new(MANIFEST_FILE))
+                .unwrap();
+        let transport = RemoteTransport::Local { home: remote_home };
+        let scope = GuardScope {
+            local_root: &root,
+            rel_home: "f",
+            transport: &transport,
+            manifest: &manifest,
+        };
+        let cfg = Config::default();
+
+        // One synced file plus ignored `.envrc`, manifest, excluded and symlink entries: deleting
+        // the synced file deletes everything Unison propagates, so the guard must block it.
+        assert_eq!(scope.list(GuardSide::Laptop).unwrap(), ["synced.txt"]);
+        let baseline = GuardBaseline::capture(&scope).unwrap();
+        let md = check_mass_deletions(&cfg, &scope, &baseline, &[incoming_delete("synced.txt")])
+            .unwrap()
+            .expect("deleting the only synced file must be blocked");
+        assert_eq!((md.delete_count, md.total_count), (1, 1));
+
+        // Files that appear after the baseline (during update detection) do not dilute the share.
+        for i in 0..9 {
+            fs::write(root.join(format!("old{i}.txt")), "o").unwrap();
+        }
+        let baseline = GuardBaseline::capture(&scope).unwrap();
+        for i in 0..11 {
+            fs::write(root.join(format!("late{i}.txt")), "n").unwrap();
+        }
+        let plan: Vec<PlannedAction> = (0..9)
+            .map(|i| incoming_delete(&format!("old{i}.txt")))
+            .collect();
+        let md = check_mass_deletions(&cfg, &scope, &baseline, &plan)
+            .unwrap()
+            .expect("9 of 10 files deleted must stay blocked");
+        assert_eq!((md.delete_count, md.total_count), (9, 10));
+    }
 }

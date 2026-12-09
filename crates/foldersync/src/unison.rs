@@ -32,6 +32,19 @@ const MAX_PLAN_BYTES: usize = 64 * 1024 * 1024;
 const PROMPT_IDLE_MS: i64 = 150;
 const UNEXPECTED_PROMPT_IDLE: Duration = Duration::from_secs(3);
 
+/// File names guarded sync never propagates, at any depth: `.sync.toml` so a compromised control
+/// center cannot rewrite the laptop's manifest without review, and `.envrc` so it cannot plant
+/// shell code (interim protection until #9 incoming-review staging lands).
+pub const GUARDED_SYNC_IGNORED_NAMES: [&str; 2] = [".sync.toml", ".envrc"];
+
+/// True if guarded sync ignores `rel` itself or one of its ancestors by name (Unison's
+/// `-ignore 'Name <name>'` matches the final component of any path and prunes what lies below).
+#[must_use]
+pub fn is_ignored_by_guarded_sync(rel: &str) -> bool {
+    rel.split('/')
+        .any(|component| GUARDED_SYNC_IGNORED_NAMES.contains(&component))
+}
+
 /// Direction of a planned Unison action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -180,17 +193,12 @@ where
         .arg("-prefer")
         .arg(&remote_root)
         // Interim trust-boundary protections until #9 incoming-review staging lands:
-        // never propagate execute bits or symlinks, and never overwrite `.sync.toml` or `.envrc`.
-        .args([
-            "-perms",
-            "0",
-            "-links",
-            "false",
-            "-ignore",
-            "Name .sync.toml",
-            "-ignore",
-            "Name .envrc",
-        ]);
+        // never propagate execute bits or symlinks (`-links false` ignores them during update
+        // detection), and never overwrite `GUARDED_SYNC_IGNORED_NAMES`.
+        .args(["-perms", "0", "-links", "false"]);
+    for name in GUARDED_SYNC_IGNORED_NAMES {
+        cmd.arg("-ignore").arg(format!("Name {name}"));
+    }
     for arg in transport.unison_transport_args()? {
         cmd.arg(arg);
     }

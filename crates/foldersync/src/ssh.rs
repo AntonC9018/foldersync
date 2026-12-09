@@ -20,6 +20,24 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Execution deadline for checked remote commands such as the listing `find`.
 const REMOTE_COMMAND_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
+/// Which non-directory entries a replica listing reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryKinds {
+    /// Regular files and symlinks (everything a secret rule could be satisfied by).
+    FilesAndSymlinks,
+    /// Regular files only (what guarded sync propagates, since it runs with `-links false`).
+    RegularFiles,
+}
+
+impl EntryKinds {
+    const fn find_predicate(self) -> &'static str {
+        match self {
+            Self::FilesAndSymlinks => "\\( -type f -o -type l \\)",
+            Self::RegularFiles => "-type f",
+        }
+    }
+}
+
 /// Transport endpoint for the control center.
 #[derive(Debug, Clone)]
 pub enum RemoteTransport {
@@ -163,12 +181,23 @@ impl RemoteTransport {
         }
     }
 
+    /// Lists files and symlinks under `$HOME/<rel_home>` on the control center.
     pub fn list_remote_files(&self, rel_home: &str) -> Result<Vec<String>, SyncError> {
+        self.list_remote_entries(rel_home, EntryKinds::FilesAndSymlinks)
+    }
+
+    /// Lists entries of `kinds` under `$HOME/<rel_home>` on the control center.
+    pub fn list_remote_entries(
+        &self,
+        rel_home: &str,
+        kinds: EntryKinds,
+    ) -> Result<Vec<String>, SyncError> {
         validate_rel_home(rel_home)?;
         match self {
-            Self::Local { home } => list_local_files(&home.join(rel_home)),
+            Self::Local { home } => list_local_entries(&home.join(rel_home), kinds),
             Self::Ssh { .. } => {
-                let stdout = self.run_ssh_checked("ssh find", &remote_listing_script(rel_home)?)?;
+                let script = remote_listing_script(rel_home, kinds)?;
+                let stdout = self.run_ssh_checked("ssh find", &script)?;
                 let mut files: Vec<String> = stdout
                     .split(|&b| b == 0)
                     .filter(|e| !e.is_empty())
@@ -291,13 +320,18 @@ impl RemoteTransport {
     }
 }
 
-/// Lists all regular files and symlinks inside `root` as sorted folder-relative paths,
-/// propagating directory traversal errors so an unreadable subtree is never silently omitted.
+/// Lists all regular files and symlinks inside `root` as sorted folder-relative paths.
+pub fn list_local_files(root: &Path) -> Result<Vec<String>, SyncError> {
+    list_local_entries(root, EntryKinds::FilesAndSymlinks)
+}
+
+/// Lists entries of `kinds` inside `root` as sorted folder-relative paths, propagating directory
+/// traversal errors so an unreadable subtree is never silently omitted.
 ///
 /// A genuinely absent `root` lists as empty. A `root` that cannot be inspected (for example
 /// because a parent directory is not searchable) or is not a directory is an error, never an
 /// empty folder.
-pub fn list_local_files(root: &Path) -> Result<Vec<String>, SyncError> {
+pub fn list_local_entries(root: &Path, kinds: EntryKinds) -> Result<Vec<String>, SyncError> {
     match fs::metadata(root) {
         Ok(meta) if meta.is_dir() => {}
         Ok(_) => {
@@ -331,7 +365,11 @@ pub fn list_local_files(root: &Path) -> Result<Vec<String>, SyncError> {
             ))
         })?;
         let ft = entry.file_type();
-        if (ft.is_file() || ft.is_symlink())
+        let wanted = match kinds {
+            EntryKinds::FilesAndSymlinks => ft.is_file() || ft.is_symlink(),
+            EntryKinds::RegularFiles => ft.is_file(),
+        };
+        if wanted
             && let Ok(rel) = entry.path().strip_prefix(root)
             && let Some(s) = rel.to_str()
         {
@@ -346,7 +384,7 @@ pub fn list_local_files(root: &Path) -> Result<Vec<String>, SyncError> {
 /// absent folder prints nothing, while an inaccessible or non-directory root fails. A missing
 /// `-d` result is attributed to absence only when the nearest existing ancestor is a searchable
 /// directory (otherwise `test` cannot tell "absent" from "permission denied").
-fn remote_listing_script(rel_home: &str) -> Result<String, SyncError> {
+fn remote_listing_script(rel_home: &str, kinds: EntryKinds) -> Result<String, SyncError> {
     let quoted = shell_quote(rel_home)?;
     Ok(format!(
         concat!(
@@ -357,9 +395,10 @@ fn remote_listing_script(rel_home: &str) -> Result<String, SyncError> {
             "if [ \"$p\" != \"$dir\" ] && [ -d \"$p\" ] && [ -x \"$p\" ]; then exit 0; fi; ",
             "echo \"cannot access $dir\" >&2; exit 1; ",
             "fi; ",
-            "cd \"$dir\" && find . -mindepth 1 \\( -type f -o -type l \\) -print0",
+            "cd \"$dir\" && find . -mindepth 1 {predicate} -print0",
         ),
-        quoted = quoted
+        quoted = quoted,
+        predicate = kinds.find_predicate(),
     ))
 }
 
@@ -435,9 +474,17 @@ mod tests {
     }
 
     fn run_listing_script(home: &Path, rel_home: &str) -> std::process::Output {
+        run_listing_script_for(home, rel_home, EntryKinds::FilesAndSymlinks)
+    }
+
+    fn run_listing_script_for(
+        home: &Path,
+        rel_home: &str,
+        kinds: EntryKinds,
+    ) -> std::process::Output {
         Command::new("sh")
             .arg("-c")
-            .arg(remote_listing_script(rel_home).unwrap())
+            .arg(remote_listing_script(rel_home, kinds).unwrap())
             .env("HOME", home)
             .output()
             .unwrap()
@@ -468,6 +515,20 @@ mod tests {
             list_local_files(&home.join("missing/deeper"))
                 .unwrap()
                 .is_empty()
+        );
+
+        std::os::unix::fs::symlink("sub/a.txt", home.join("present/link")).unwrap();
+        assert_eq!(
+            list_local_entries(&home.join("present"), EntryKinds::RegularFiles).unwrap(),
+            ["sub/a.txt"]
+        );
+        assert_eq!(
+            run_listing_script_for(home, "present", EntryKinds::RegularFiles).stdout,
+            b"./sub/a.txt\0"
+        );
+        assert_eq!(
+            list_local_files(&home.join("present")).unwrap(),
+            ["link", "sub/a.txt"]
         );
 
         assert!(!run_listing_script(home, "plain-file").status.success());
