@@ -3,5 +3,9 @@ Description=Sync enrolled folders with the control center
 
 [Service]
 Type=oneshot
-TimeoutStartSec=45min
+# Folders sync one after another, so a whole-run limit would cut off a healthy later folder.
+# foldersync bounds each external command itself (SSH probes and listings, Unison planning and
+# propagation) and fails only the stalled folder. Add a drop-in to set an outer watchdog sized
+# for your expected total runtime.
+TimeoutStartSec=infinity
 ExecStart=foldersync sync --if-online
