@@ -28,8 +28,8 @@ use crate::notify::{Urgency, notify_once_per_state};
 use crate::registry::{AcceptedManifest, LenientManifestLoad, Registry, RegistryEntry, now_unix};
 use crate::ssh::{EntryKinds, RemoteTransport, list_local_entries};
 use crate::status::{
-    ConflictRecord, FolderState, MassDeleteRecord, SyncOutcome, acquire_state_lock, read_status,
-    record_remote_offline,
+    ConflictRecord, FolderState, MassDeleteRecord, ProbeStamp, SyncOutcome, acquire_state_lock,
+    read_status, record_remote_offline,
 };
 use crate::unison::{self, ApplySummary, GuardedSyncResult, PlannedAction};
 
@@ -311,8 +311,9 @@ pub fn enroll_folder(
     let validated = accepted.to_validated()?;
     ensure_sync_supported(&accepted.path, &validated)?;
     let transport = RemoteTransport::from_config(cfg)?;
+    let probed_at = ProbeStamp::now();
     if !transport.is_online()? {
-        record_remote_offline(&state_dir);
+        record_remote_offline(&state_dir, probed_at);
         return Err(SyncError::HostOffline(cfg.remote_display_name()));
     }
     transport.ensure_remote_dir(&accepted.rel_home)?;
@@ -360,8 +361,9 @@ pub fn sync_folders(
 ) -> Result<SyncRunReport, SyncError> {
     let state_dir = cfg.resolved_state_dir();
     let transport = RemoteTransport::from_config(cfg)?;
+    let probed_at = ProbeStamp::now();
     if !transport.is_online()? {
-        record_remote_offline(&state_dir);
+        record_remote_offline(&state_dir, probed_at);
         if opts.if_online {
             return Ok(SyncRunReport {
                 remote_online: false,

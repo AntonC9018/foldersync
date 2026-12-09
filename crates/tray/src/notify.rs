@@ -359,6 +359,7 @@ mod tests {
                 remote_host: "cc".to_owned(),
                 remote_checked: true,
                 remote_reachable: true,
+                remote_error: None,
                 folders: vec![status],
                 missing_delivered_secrets: BTreeMap::new(),
                 delivered_check_errors: BTreeMap::new(),

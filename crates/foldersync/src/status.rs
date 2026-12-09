@@ -13,7 +13,7 @@ use crate::config::{Config, expand_tilde, folder_storage_key};
 use crate::discovery::discover_folders_with_known;
 use crate::error::SyncError;
 use crate::manifest::{MANIFEST_FILE, ValidatedManifest};
-use crate::registry::{AcceptedManifest, Registry, now_unix};
+use crate::registry::{AcceptedManifest, Registry};
 use crate::ssh::{RemoteTransport, list_local_files};
 
 /// Outcome of the most recent sync attempt for a folder.
@@ -228,7 +228,12 @@ impl FolderStatus {
 /// missing credentials.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RemoteStatusCache {
+    /// Unix time (seconds) of the reachability observation this cache reflects.
     pub checked_at: u64,
+    /// Ordering token of that observation (nanoseconds since the Unix epoch). A writer whose
+    /// observation is older than the cached one leaves the cache unchanged.
+    #[serde(default)]
+    pub observed_at_ns: u64,
     pub remote_reachable: bool,
     #[serde(default)]
     pub folder_missing_secrets: BTreeMap<String, Vec<MissingSecret>>,
@@ -252,26 +257,57 @@ impl RemoteStatusCache {
         serde_json::from_str(&text).ok()
     }
 
-    pub fn save_locked(&self, state_dir: &Path) -> Result<(), SyncError> {
+    /// Under `.state.lock`, replaces the cache with `build(previous)` stamped with `observed`,
+    /// unless the cache already holds a newer observation (a slow status run must not overwrite
+    /// a reachability result recorded by a sync that probed later). Returns whether it wrote.
+    pub fn commit_observation(
+        state_dir: &Path,
+        observed: ProbeStamp,
+        build: impl FnOnce(Self) -> Self,
+    ) -> Result<bool, SyncError> {
         let _lock = acquire_state_lock(state_dir)?;
-        let json = serde_json::to_string_pretty(self)?;
+        let previous = Self::load(state_dir).unwrap_or_default();
+        if previous.observed_at_ns > observed.nanos {
+            return Ok(false);
+        }
+        let mut next = build(previous);
+        next.checked_at = observed.unix_secs();
+        next.observed_at_ns = observed.nanos;
+        let json = serde_json::to_string_pretty(&next)?;
         write_private_file(&Self::file_path(state_dir), &json)?;
-        Ok(())
+        Ok(true)
     }
 }
 
-/// Records that the control center was unreachable on the last sync attempt while preserving any
-/// previously known remote missing-secret entries.
-pub fn record_remote_offline(state_dir: &Path) {
-    let Ok(_lock) = acquire_state_lock(state_dir) else {
-        return;
-    };
-    let mut cache = RemoteStatusCache::load(state_dir).unwrap_or_default();
-    cache.checked_at = now_unix();
-    cache.remote_reachable = false;
-    if let Ok(json) = serde_json::to_string_pretty(&cache) {
-        let _ = write_private_file(&RemoteStatusCache::file_path(state_dir), &json);
+/// When a reachability probe started; orders concurrent writers of [`RemoteStatusCache`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ProbeStamp {
+    nanos: u64,
+}
+
+impl ProbeStamp {
+    /// Stamps an observation starting now. Take it immediately before probing.
+    #[must_use]
+    pub fn now() -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+        Self { nanos }
     }
+
+    const fn unix_secs(self) -> u64 {
+        self.nanos / 1_000_000_000
+    }
+}
+
+/// Records that the control center was unreachable at `observed` while preserving any previously
+/// known remote missing-secret entries.
+pub fn record_remote_offline(state_dir: &Path, observed: ProbeStamp) {
+    let _ =
+        RemoteStatusCache::commit_observation(state_dir, observed, |previous| RemoteStatusCache {
+            remote_reachable: false,
+            ..previous
+        });
 }
 
 /// Top-level JSON report emitted by `foldersync status --json` (and consumed by the shared tray).
@@ -282,6 +318,10 @@ pub struct FoldersyncStatusReport {
     #[serde(default = "default_true")]
     pub remote_checked: bool,
     pub remote_reachable: bool,
+    /// Why reachability could not be determined (for example the SSH executable is missing or
+    /// the probe stalled). Set only when `remote_checked` is false because the probe failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_error: Option<String>,
     pub folders: Vec<FolderStatus>,
     /// Delivered host secrets missing per host (`host -> [MissingSecret]`).
     pub missing_delivered_secrets: BTreeMap<String, Vec<MissingSecret>>,
@@ -318,10 +358,16 @@ pub fn read_status(
     } else {
         None
     };
-    let live_remote_checked = !local_only && transport.is_some();
-    let live_remote_reachable = transport
-        .as_ref()
-        .is_some_and(|t| t.is_online().unwrap_or(false));
+    let probe_stamp = ProbeStamp::now();
+    let probe = transport.as_ref().map(RemoteTransport::is_online);
+    // A probe that could not run (missing SSH binary, stalled command) observed nothing: report
+    // the error instead of recording the host as offline.
+    let remote_error = match &probe {
+        Some(Err(err)) => Some(err.detail()),
+        _ => None,
+    };
+    let live_remote_checked = matches!(probe, Some(Ok(_)));
+    let live_remote_reachable = matches!(probe, Some(Ok(true)));
     let remote_checked = if local_only {
         cached_remote.is_some()
     } else {
@@ -591,17 +637,18 @@ pub fn read_status(
                     cached_delivered_missing.insert(h.clone(), list.clone());
                 }
             }
-            let cache = RemoteStatusCache {
-                checked_at: now_unix(),
-                remote_reachable: true,
-                folder_missing_secrets,
-                folder_check_errors,
-                delivered_missing_secrets: cached_delivered_missing,
-                delivered_check_errors: cached_delivered_errors,
-            };
-            let _ = cache.save_locked(&state_dir);
+            let _ = RemoteStatusCache::commit_observation(&state_dir, probe_stamp, |_| {
+                RemoteStatusCache {
+                    remote_reachable: true,
+                    folder_missing_secrets,
+                    folder_check_errors,
+                    delivered_missing_secrets: cached_delivered_missing,
+                    delivered_check_errors: cached_delivered_errors,
+                    ..RemoteStatusCache::default()
+                }
+            });
         } else {
-            record_remote_offline(&state_dir);
+            record_remote_offline(&state_dir, probe_stamp);
         }
     }
 
@@ -610,6 +657,7 @@ pub fn read_status(
         remote_host,
         remote_checked,
         remote_reachable,
+        remote_error,
         folders,
         missing_delivered_secrets,
         delivered_check_errors,
@@ -649,12 +697,14 @@ fn missing_secrets_for_files(
 #[must_use]
 pub fn format_status_lines(report: &FoldersyncStatusReport) -> Vec<String> {
     let mut lines = Vec::new();
-    let reach = if !report.remote_checked {
-        "not checked"
+    let reach = if let Some(err) = &report.remote_error {
+        format!("check failed: {err}")
+    } else if !report.remote_checked {
+        "not checked".to_owned()
     } else if report.remote_reachable {
-        "online"
+        "online".to_owned()
     } else {
-        "offline"
+        "offline".to_owned()
     };
     lines.push(format!(
         "Hosts: {} (local), {} ({reach})",
@@ -733,6 +783,67 @@ pub fn format_status_lines(report: &FoldersyncStatusReport) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn older_reachability_observation_never_overwrites_a_newer_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path();
+        let older = ProbeStamp::now();
+        let newer = ProbeStamp {
+            nanos: older.nanos + 1,
+        };
+
+        // A sync probes later and records the host offline first ...
+        record_remote_offline(state_dir, newer);
+        // ... then a slower status run that probed earlier tries to record it online.
+        let wrote =
+            RemoteStatusCache::commit_observation(state_dir, older, |prev| RemoteStatusCache {
+                remote_reachable: true,
+                ..prev
+            })
+            .unwrap();
+        assert!(!wrote);
+        let cache = RemoteStatusCache::load(state_dir).unwrap();
+        assert!(!cache.remote_reachable);
+        assert_eq!(cache.observed_at_ns, newer.nanos);
+
+        // A newer observation still replaces it.
+        let newest = ProbeStamp {
+            nanos: newer.nanos + 1,
+        };
+        assert!(
+            RemoteStatusCache::commit_observation(state_dir, newest, |prev| {
+                RemoteStatusCache {
+                    remote_reachable: true,
+                    ..prev
+                }
+            })
+            .unwrap()
+        );
+        assert!(RemoteStatusCache::load(state_dir).unwrap().remote_reachable);
+    }
+
+    #[test]
+    fn probe_launch_failure_is_reported_not_recorded_as_offline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            host: Some("control-center".to_owned()),
+            ssh_command: tmp
+                .path()
+                .join("missing-ssh")
+                .to_string_lossy()
+                .into_owned(),
+            state_dir: Some(tmp.path().join("state")),
+            cache_dir: Some(tmp.path().join("cache")),
+            ..Config::default()
+        };
+        let report = read_status(&cfg, &[], false).unwrap();
+        assert!(!report.remote_checked);
+        assert!(!report.remote_reachable);
+        assert!(report.remote_error.is_some());
+        assert!(RemoteStatusCache::load(&tmp.path().join("state")).is_none());
+        assert!(format_status_lines(&report)[0].contains("check failed"));
+    }
 
     #[test]
     fn missing_secrets_uses_owning_rule_not_any_matching_rule() {
