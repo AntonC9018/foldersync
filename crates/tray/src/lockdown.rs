@@ -183,23 +183,20 @@ pub fn confirm_item(
     host: Option<&str>,
     expected: Option<&LockdownExpectation>,
 ) -> Result<LockdownStatus, TrayError> {
-    let configured_dir = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    ensure_private_dir(configured_dir)?;
-
-    // Derive the sibling `.lock` path from the configured path (not its symlink target) so
-    // `credctl` and `foldersync-tray` always lock the exact same lockfile.
-    let mut lock_os = path.as_os_str().to_os_string();
-    lock_os.push(".lock");
-    let lock_path = PathBuf::from(lock_os);
     let resolved = realpath_lossy(path);
     let dir = resolved
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     ensure_private_dir(dir)?;
+
+    // Derive the sibling `.lock` path from the resolved target, not the possibly symlinked
+    // configured path. Otherwise one process using `status.json` and another using a symlink to
+    // it would take different locks while rewriting the same file. This keeps `credctl`'s
+    // documented `status.json.lock` protocol: the lock always sits next to the real target.
+    let mut lock_os = resolved.as_os_str().to_os_string();
+    lock_os.push(".lock");
+    let lock_path = PathBuf::from(lock_os);
     let lock_file = OpenOptions::new()
         .create(true)
         .read(true)
@@ -302,6 +299,26 @@ pub fn confirm_item(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn symlink_alias_and_target_share_one_lockfile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("status.json");
+        let alias = tmp.path().join("alias.json");
+        fs::write(
+            &target,
+            r#"{"items":[{"id":"ms/account","status":"failed"}]}"#,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&target, &alias).unwrap();
+
+        confirm_item(&alias, "ms/account", None, None).unwrap();
+
+        assert!(tmp.path().join("status.json.lock").exists());
+        assert!(!tmp.path().join("alias.json.lock").exists());
+        let status = read_status(&target).unwrap().unwrap();
+        assert!(status.items[0].confirmed);
+    }
 
     #[test]
     fn reads_pending_preserves_unknown_status_and_enforces_host_and_expectation() {

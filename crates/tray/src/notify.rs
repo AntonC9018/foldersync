@@ -3,8 +3,9 @@
 //! sync-run summary alerts already emitted by `foldersync sync`.
 
 use std::collections::HashMap;
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread;
+use std::time::Duration;
 
 use fetch_guard::tray::format::escape_notification_body;
 use foldersync::notify::{Urgency, send_on_connection};
@@ -13,6 +14,10 @@ use review_view::sanitize_line;
 use crate::sources::TraySnapshot;
 
 const APP_TITLE: &str = "Foldersync";
+/// How long a failed notification waits before the notifier retries it without a new event.
+const RETRY_INTERVAL: Duration = Duration::from_secs(30);
+/// Upper bound on alerts retained while the notification service is unreachable.
+const MAX_PENDING: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotifyMessage {
@@ -305,15 +310,79 @@ pub fn format_notification_body(body: &str) -> String {
     escape_notification_body(body)
 }
 
+/// Delivers queued messages oldest first, retaining every message from the first failure onward.
+///
+/// Stopping at the first failure avoids spending one D-Bus timeout per queued alert while the
+/// service is down; once it recovers, the next pass drains the queue in order.
+fn deliver_pending(
+    pending: &mut Vec<NotifyMessage>,
+    mut deliver: impl FnMut(&NotifyMessage) -> bool,
+) {
+    let mut unsent = Vec::new();
+    let mut blocked = false;
+    for msg in pending.drain(..) {
+        if blocked || !deliver(&msg) {
+            blocked = true;
+            unsent.push(msg);
+        }
+    }
+    *pending = unsent;
+}
+
+fn queue_message(pending: &mut Vec<NotifyMessage>, msg: NotifyMessage) {
+    pending.push(msg);
+    if pending.len() > MAX_PENDING {
+        // While the service is down only the newest alerts are worth replaying; keep them in
+        // arrival order and drop the oldest stale ones.
+        let excess = pending.len() - MAX_PENDING;
+        pending.drain(..excess);
+    }
+}
+
+fn deliver_pending_with_conn(
+    conn: &mut Option<zbus::blocking::Connection>,
+    pending: &mut Vec<NotifyMessage>,
+) {
+    deliver_pending(pending, |msg| {
+        let body = format_notification_body(&msg.body);
+        let title = sanitize_line(&msg.title, false);
+        send_on_connection(conn, APP_TITLE, &title, &body, msg.level, msg.sticky)
+    });
+}
+
+/// Starts the tray notifier thread.
+///
+/// Delivery failures are kept in a pending queue and retried on the next message or after
+/// [`RETRY_INTERVAL`], so a transient D-Bus outage does not silently swallow a state-change alert.
 #[must_use]
 pub fn start_notifier() -> Sender<NotifyMessage> {
     let (tx, rx) = mpsc::channel::<NotifyMessage>();
     thread::spawn(move || {
         let mut conn = None;
-        while let Ok(msg) = rx.recv() {
-            let body = format_notification_body(&msg.body);
-            let title = sanitize_line(&msg.title, false);
-            let _ = send_on_connection(&mut conn, APP_TITLE, &title, &body, msg.level, msg.sticky);
+        let mut pending: Vec<NotifyMessage> = Vec::new();
+        loop {
+            let incoming = if pending.is_empty() {
+                match rx.recv() {
+                    Ok(msg) => msg,
+                    Err(_) => break,
+                }
+            } else {
+                match rx.recv_timeout(RETRY_INTERVAL) {
+                    Ok(msg) => msg,
+                    Err(RecvTimeoutError::Timeout) => {
+                        deliver_pending_with_conn(&mut conn, &mut pending);
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => {
+                        // One last attempt before the channel closes; the tray may be shutting
+                        // down while the notification service has just recovered.
+                        deliver_pending_with_conn(&mut conn, &mut pending);
+                        break;
+                    }
+                }
+            };
+            queue_message(&mut pending, incoming);
+            deliver_pending_with_conn(&mut conn, &mut pending);
         }
     });
     tx
@@ -364,9 +433,58 @@ mod tests {
                 missing_delivered_secrets: BTreeMap::new(),
                 delivered_check_errors: BTreeMap::new(),
                 snapshot_errors: Vec::new(),
+                discovery_error: None,
             }),
             ..TraySnapshot::default()
         }
+    }
+
+    fn message(title: &str) -> NotifyMessage {
+        NotifyMessage {
+            title: title.to_owned(),
+            body: String::new(),
+            level: Urgency::Info,
+            sticky: false,
+        }
+    }
+
+    #[test]
+    fn failed_deliveries_stay_queued_in_order_until_they_succeed() {
+        let mut pending = vec![message("a"), message("b")];
+        let mut attempts = Vec::new();
+
+        // While delivery fails, the first message is retried and the rest wait behind it.
+        deliver_pending(&mut pending, |msg| {
+            attempts.push(msg.title.clone());
+            false
+        });
+        assert_eq!(attempts, ["a"]);
+        assert_eq!(
+            pending.iter().map(|m| m.title.as_str()).collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+
+        // After recovery the oldest succeeds, the next one fails, and the queue shrinks.
+        deliver_pending(&mut pending, |msg| msg.title == "a");
+        assert_eq!(
+            pending.iter().map(|m| m.title.as_str()).collect::<Vec<_>>(),
+            ["b"]
+        );
+
+        // A successful delivery leaves nothing to replay.
+        deliver_pending(&mut pending, |_| true);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn pending_queue_keeps_only_the_newest_alerts() {
+        let mut pending = Vec::new();
+        for i in 0..=MAX_PENDING {
+            queue_message(&mut pending, message(&i.to_string()));
+        }
+        assert_eq!(pending.len(), MAX_PENDING);
+        assert_eq!(pending[0].title, "1");
+        assert_eq!(pending[MAX_PENDING - 1].title, MAX_PENDING.to_string());
     }
 
     #[test]
