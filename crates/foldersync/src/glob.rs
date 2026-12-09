@@ -232,9 +232,13 @@ impl GlobPattern {
 
     /// Emits a Restic `--exclude` pattern derived from the same parsed glob AST, escaping any
     /// glob metacharacters in `folder_prefix`.
+    ///
+    /// A trailing `/` is dropped: sync matches `foo/` against a file named `foo` too, while
+    /// Restic's `foo/` would only exclude directories, so a file covered by a `dir_only` secret
+    /// rule would still be backed up. Without the slash Restic excludes at least as much as sync.
     #[must_use]
     pub fn to_restic_exclude(&self, folder_prefix: Option<&str>) -> String {
-        let body = render_restic_segments(&self.segments, self.dir_only);
+        let body = render_restic_segments(&self.segments);
         match folder_prefix
             .map(|p| p.trim_end_matches('/'))
             .filter(|p| !p.is_empty())
@@ -817,7 +821,7 @@ fn escape_restic_literal(text: &str) -> String {
     out
 }
 
-fn render_restic_segments(segments: &[Segment], dir_only: bool) -> String {
+fn render_restic_segments(segments: &[Segment]) -> String {
     let mut out = String::new();
     for (idx, seg) in segments.iter().enumerate() {
         if idx > 0 {
@@ -852,9 +856,6 @@ fn render_restic_segments(segments: &[Segment], dir_only: bool) -> String {
             }
         }
     }
-    if dir_only {
-        out.push('/');
-    }
     out
 }
 
@@ -884,7 +885,7 @@ mod tests {
         assert_eq!(
             set.restic_excludes(Some("/home/me/Notes[old]")),
             vec![
-                "/home/me/Notes\\[old]/**/locks/",
+                "/home/me/Notes\\[old]/**/locks",
                 "/home/me/Notes\\[old]/**/*.lock",
                 "/home/me/Notes\\[old]/auth/microsoft/**",
                 "/home/me/Notes\\[old]/private/**/*.db",
@@ -894,6 +895,20 @@ mod tests {
         let bracket = GlobPattern::parse("notes].txt").unwrap();
         assert_eq!(bracket.to_unison_ignore(), "Regex ^(.+/)?notes]\\.txt$");
         assert!(bracket.matches("notes].txt"));
+    }
+
+    #[test]
+    fn restic_excludes_dir_only_patterns_at_least_as_broadly_as_sync() {
+        let pattern = GlobPattern::parse("auth/").unwrap();
+        // Sync treats `auth/` as also covering a regular file named `auth` ...
+        assert!(pattern.matches("auth"));
+        assert!(pattern.matches("auth/token.json"));
+        // ... so Restic must not restrict the exclude to directories with a trailing slash.
+        assert_eq!(pattern.to_restic_exclude(None), "auth");
+        assert_eq!(
+            GlobPattern::parse("/auth/").unwrap().to_restic_exclude(Some("/home/me/app")),
+            "/home/me/app/auth"
+        );
     }
 
     #[test]
