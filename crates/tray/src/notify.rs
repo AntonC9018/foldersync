@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use fetch_guard::tray::format::escape_notification_body;
 use foldersync::notify::{Urgency, send_on_connection};
@@ -310,79 +310,109 @@ pub fn format_notification_body(body: &str) -> String {
     escape_notification_body(body)
 }
 
-/// Delivers queued messages oldest first, retaining every message from the first failure onward.
+/// Alerts waiting for the notification service, with a retry backoff after a failed delivery.
 ///
-/// Stopping at the first failure avoids spending one D-Bus timeout per queued alert while the
-/// service is down; once it recovers, the next pass drains the queue in order.
-fn deliver_pending(
-    pending: &mut Vec<NotifyMessage>,
-    mut deliver: impl FnMut(&NotifyMessage) -> bool,
-) {
-    let mut unsent = Vec::new();
-    let mut blocked = false;
-    for msg in pending.drain(..) {
-        if blocked || !deliver(&msg) {
-            blocked = true;
-            unsent.push(msg);
+/// A hung service blocks each delivery attempt for the D-Bus method timeout, so after a failure
+/// new arrivals only queue until `retry_at`; the whole backlog is then retried in one pass.
+#[derive(Debug, Default)]
+struct RetryQueue {
+    pending: Vec<NotifyMessage>,
+    retry_at: Option<Instant>,
+}
+
+impl RetryQueue {
+    /// Queues `msg`, evicting the oldest non-critical alert (or, if every alert is critical, the
+    /// oldest one) once more than [`MAX_PENDING`] are waiting.
+    fn push(&mut self, msg: NotifyMessage) {
+        self.pending.push(msg);
+        while self.pending.len() > MAX_PENDING {
+            let victim = self
+                .pending
+                .iter()
+                .position(|m| m.level != Urgency::Critical)
+                .unwrap_or(0);
+            self.pending.remove(victim);
         }
     }
-    *pending = unsent;
-}
 
-fn queue_message(pending: &mut Vec<NotifyMessage>, msg: NotifyMessage) {
-    pending.push(msg);
-    if pending.len() > MAX_PENDING {
-        // While the service is down only the newest alerts are worth replaying; keep them in
-        // arrival order and drop the oldest stale ones.
-        let excess = pending.len() - MAX_PENDING;
-        pending.drain(..excess);
+    /// How long the notifier may block waiting for new messages: `None` means indefinitely
+    /// (nothing to retry), otherwise the time left until the next retry is due.
+    fn wait_budget(&self, now: Instant) -> Option<Duration> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        Some(
+            self.retry_at
+                .map_or(Duration::ZERO, |at| at.saturating_duration_since(now)),
+        )
+    }
+
+    /// Attempts delivery unless a retry backoff is still running.
+    fn deliver_if_due(&mut self, now: Instant, deliver: impl FnMut(&NotifyMessage) -> bool) {
+        if self.retry_at.is_some_and(|at| now < at) {
+            return;
+        }
+        self.deliver(now, deliver);
+    }
+
+    /// Delivers queued messages oldest first, keeping every message from the first failure on.
+    ///
+    /// Stopping at the first failure avoids spending one D-Bus timeout per queued alert while
+    /// the service is down; a failure schedules the next pass [`RETRY_INTERVAL`] after `now`.
+    fn deliver(&mut self, now: Instant, mut deliver: impl FnMut(&NotifyMessage) -> bool) {
+        let mut unsent = Vec::new();
+        for msg in self.pending.drain(..) {
+            if !unsent.is_empty() || !deliver(&msg) {
+                unsent.push(msg);
+            }
+        }
+        self.pending = unsent;
+        self.retry_at = (!self.pending.is_empty()).then(|| now + RETRY_INTERVAL);
     }
 }
 
-fn deliver_pending_with_conn(
-    conn: &mut Option<zbus::blocking::Connection>,
-    pending: &mut Vec<NotifyMessage>,
-) {
-    deliver_pending(pending, |msg| {
-        let body = format_notification_body(&msg.body);
-        let title = sanitize_line(&msg.title, false);
-        send_on_connection(conn, APP_TITLE, &title, &body, msg.level, msg.sticky)
-    });
+fn send_with_conn(conn: &mut Option<zbus::blocking::Connection>, msg: &NotifyMessage) -> bool {
+    let body = format_notification_body(&msg.body);
+    let title = sanitize_line(&msg.title, false);
+    send_on_connection(conn, APP_TITLE, &title, &body, msg.level, msg.sticky)
 }
 
 /// Starts the tray notifier thread.
 ///
-/// Delivery failures are kept in a pending queue and retried on the next message or after
-/// [`RETRY_INTERVAL`], so a transient D-Bus outage does not silently swallow a state-change alert.
+/// Delivery failures are kept in a pending queue and retried after [`RETRY_INTERVAL`], so a
+/// transient D-Bus outage does not silently swallow a state-change alert, and a hung service
+/// costs at most one timeout per retry interval rather than one per alert.
 #[must_use]
 pub fn start_notifier() -> Sender<NotifyMessage> {
     let (tx, rx) = mpsc::channel::<NotifyMessage>();
     thread::spawn(move || {
         let mut conn = None;
-        let mut pending: Vec<NotifyMessage> = Vec::new();
+        let mut queue = RetryQueue::default();
         loop {
-            let incoming = if pending.is_empty() {
-                match rx.recv() {
-                    Ok(msg) => msg,
+            let incoming = match queue.wait_budget(Instant::now()) {
+                None => match rx.recv() {
+                    Ok(msg) => Some(msg),
                     Err(_) => break,
-                }
-            } else {
-                match rx.recv_timeout(RETRY_INTERVAL) {
-                    Ok(msg) => msg,
-                    Err(RecvTimeoutError::Timeout) => {
-                        deliver_pending_with_conn(&mut conn, &mut pending);
-                        continue;
-                    }
+                },
+                Some(budget) => match rx.recv_timeout(budget) {
+                    Ok(msg) => Some(msg),
+                    Err(RecvTimeoutError::Timeout) => None,
                     Err(RecvTimeoutError::Disconnected) => {
                         // One last attempt before the channel closes; the tray may be shutting
                         // down while the notification service has just recovered.
-                        deliver_pending_with_conn(&mut conn, &mut pending);
+                        queue.deliver(Instant::now(), |msg| send_with_conn(&mut conn, msg));
                         break;
                     }
-                }
+                },
             };
-            queue_message(&mut pending, incoming);
-            deliver_pending_with_conn(&mut conn, &mut pending);
+            if let Some(msg) = incoming {
+                queue.push(msg);
+            }
+            // Batch a burst of alerts into one delivery pass.
+            while let Ok(msg) = rx.try_recv() {
+                queue.push(msg);
+            }
+            queue.deliver_if_due(Instant::now(), |msg| send_with_conn(&mut conn, msg));
         }
     });
     tx
@@ -448,43 +478,109 @@ mod tests {
         }
     }
 
+    fn titles(queue: &RetryQueue) -> Vec<&str> {
+        queue.pending.iter().map(|m| m.title.as_str()).collect()
+    }
+
     #[test]
     fn failed_deliveries_stay_queued_in_order_until_they_succeed() {
-        let mut pending = vec![message("a"), message("b")];
+        let now = Instant::now();
+        let mut queue = RetryQueue::default();
+        queue.push(message("a"));
+        queue.push(message("b"));
         let mut attempts = Vec::new();
 
         // While delivery fails, the first message is retried and the rest wait behind it.
-        deliver_pending(&mut pending, |msg| {
+        queue.deliver(now, |msg| {
             attempts.push(msg.title.clone());
             false
         });
         assert_eq!(attempts, ["a"]);
-        assert_eq!(
-            pending.iter().map(|m| m.title.as_str()).collect::<Vec<_>>(),
-            ["a", "b"]
-        );
+        assert_eq!(titles(&queue), ["a", "b"]);
 
         // After recovery the oldest succeeds, the next one fails, and the queue shrinks.
-        deliver_pending(&mut pending, |msg| msg.title == "a");
-        assert_eq!(
-            pending.iter().map(|m| m.title.as_str()).collect::<Vec<_>>(),
-            ["b"]
-        );
+        queue.deliver(now, |msg| msg.title == "a");
+        assert_eq!(titles(&queue), ["b"]);
 
-        // A successful delivery leaves nothing to replay.
-        deliver_pending(&mut pending, |_| true);
-        assert!(pending.is_empty());
+        // A successful delivery leaves nothing to replay and clears the backoff.
+        queue.deliver(now, |_| true);
+        assert!(queue.pending.is_empty());
+        assert_eq!(queue.retry_at, None);
+        assert_eq!(queue.wait_budget(now), None);
+    }
+
+    #[test]
+    fn arrivals_during_backoff_only_queue_until_the_retry_is_due() {
+        let start = Instant::now();
+        let mut queue = RetryQueue::default();
+        let mut attempts = 0;
+        queue.push(message("a"));
+        queue.deliver_if_due(start, |_| {
+            attempts += 1;
+            false
+        });
+        assert_eq!(attempts, 1);
+        assert_eq!(queue.retry_at, Some(start + RETRY_INTERVAL));
+
+        // A burst arriving before the retry is due does not touch the hung service.
+        let soon = start + Duration::from_secs(1);
+        for title in ["b", "c", "d"] {
+            queue.push(message(title));
+            queue.deliver_if_due(soon, |_| {
+                attempts += 1;
+                false
+            });
+        }
+        assert_eq!(attempts, 1);
+        assert_eq!(titles(&queue), ["a", "b", "c", "d"]);
+        assert_eq!(queue.wait_budget(soon), Some(RETRY_INTERVAL - Duration::from_secs(1)));
+
+        // Once the backoff expires the whole backlog is delivered in one pass.
+        let due = start + RETRY_INTERVAL;
+        assert_eq!(queue.wait_budget(due), Some(Duration::ZERO));
+        let mut delivered = Vec::new();
+        queue.deliver_if_due(due, |msg| {
+            delivered.push(msg.title.clone());
+            true
+        });
+        assert_eq!(delivered, ["a", "b", "c", "d"]);
+        assert!(queue.pending.is_empty());
     }
 
     #[test]
     fn pending_queue_keeps_only_the_newest_alerts() {
-        let mut pending = Vec::new();
+        let mut queue = RetryQueue::default();
         for i in 0..=MAX_PENDING {
-            queue_message(&mut pending, message(&i.to_string()));
+            queue.push(message(&i.to_string()));
         }
-        assert_eq!(pending.len(), MAX_PENDING);
-        assert_eq!(pending[0].title, "1");
-        assert_eq!(pending[MAX_PENDING - 1].title, MAX_PENDING.to_string());
+        assert_eq!(queue.pending.len(), MAX_PENDING);
+        assert_eq!(queue.pending[0].title, "1");
+        assert_eq!(queue.pending[MAX_PENDING - 1].title, MAX_PENDING.to_string());
+    }
+
+    #[test]
+    fn pending_queue_evicts_routine_alerts_before_critical_ones() {
+        let mut queue = RetryQueue::default();
+        queue.push(NotifyMessage {
+            level: Urgency::Critical,
+            ..message("lockdown")
+        });
+        for i in 0..MAX_PENDING {
+            queue.push(message(&i.to_string()));
+        }
+        assert_eq!(queue.pending.len(), MAX_PENDING);
+        assert_eq!(queue.pending[0].title, "lockdown");
+        assert_eq!(queue.pending[1].title, "1");
+
+        // With only critical alerts left, the oldest critical one goes first.
+        let mut queue = RetryQueue::default();
+        for i in 0..=MAX_PENDING {
+            queue.push(NotifyMessage {
+                level: Urgency::Critical,
+                ..message(&i.to_string())
+            });
+        }
+        assert_eq!(queue.pending[0].title, "1");
     }
 
     #[test]
