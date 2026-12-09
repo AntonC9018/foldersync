@@ -1,8 +1,8 @@
 //! Command-line interface for `foldersync`.
 
+use std::fs;
 use std::io::Write as _;
 use std::os::unix::ffi::OsStrExt as _;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -438,13 +438,18 @@ mod tests {
         let (dir, manifest) = resolve_manifest_arg(&link);
         assert_eq!(dir, real_dir);
         assert_eq!(manifest, link);
-        let err = ValidatedManifest::load_file(&manifest).unwrap_err().to_string();
+        let err = ValidatedManifest::load_file(&manifest)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("must be a regular file"), "{err}");
 
         // A folder argument (even through a symlinked directory) resolves to its manifest.
         let dir_link = tmp.path().join("folder-link");
         std::os::unix::fs::symlink(&real_dir, &dir_link).unwrap();
-        assert_eq!(resolve_manifest_arg(&dir_link), (real_dir.clone(), link.clone()));
+        assert_eq!(
+            resolve_manifest_arg(&dir_link),
+            (real_dir.clone(), link.clone())
+        );
         // A missing path is treated as a folder, as before.
         let missing = real_dir.join("missing");
         assert_eq!(

@@ -906,7 +906,9 @@ mod tests {
         // ... so Restic must not restrict the exclude to directories with a trailing slash.
         assert_eq!(pattern.to_restic_exclude(None), "auth");
         assert_eq!(
-            GlobPattern::parse("/auth/").unwrap().to_restic_exclude(Some("/home/me/app")),
+            GlobPattern::parse("/auth/")
+                .unwrap()
+                .to_restic_exclude(Some("/home/me/app")),
             "/home/me/app/auth"
         );
     }

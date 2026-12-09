@@ -964,7 +964,11 @@ mod tests {
                 "unescaped control in {line:?}"
             );
         }
-        assert!(lines.iter().any(|l| l.contains("bad\\u001b[2J\\u000afake: ok")));
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("bad\\u001b[2J\\u000afake: ok"))
+        );
     }
 
     #[test]
@@ -1098,8 +1102,14 @@ plugin = "microsoft"
         let cfg = test_config(Path::new("/unused"));
         let previous = RemoteStatusCache {
             folder_missing_secrets: BTreeMap::from([
-                ("failed".to_owned(), vec![folder_warning("failed", "a", "a/**")]),
-                ("checked".to_owned(), vec![folder_warning("checked", "b", "b/**")]),
+                (
+                    "failed".to_owned(),
+                    vec![folder_warning("failed", "a", "a/**")],
+                ),
+                (
+                    "checked".to_owned(),
+                    vec![folder_warning("checked", "b", "b/**")],
+                ),
             ]),
             ..RemoteStatusCache::default()
         };

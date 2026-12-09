@@ -276,8 +276,7 @@ mod tests {
         fs::write(&manifest, "exclude = []\n").unwrap();
         let child = app.join("child");
         fs::create_dir_all(&child).unwrap();
-        std::os::unix::fs::symlink(tmp.path().join("missing"), child.join(MANIFEST_FILE))
-            .unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("missing"), child.join(MANIFEST_FILE)).unwrap();
         let err = discover_folders(&[tmp.path().to_path_buf()]).unwrap_err();
         assert!(matches!(err, SyncError::NestedManifest { .. }), "{err}");
     }
