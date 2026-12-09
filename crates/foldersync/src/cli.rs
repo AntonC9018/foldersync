@@ -1,10 +1,12 @@
 //! Command-line interface for `foldersync`.
 
+use std::io::Write as _;
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use review_view::{BOLD, RED, open_in_editor, page_text, paint, sanitize_line};
+use review_view::{BOLD, RED, open_in_editor, page_text, paint, sanitize_text};
 
 use crate::config::{load_config, realpath_lossy};
 use crate::error::SyncError;
@@ -151,10 +153,9 @@ pub fn run() -> ExitCode {
     let code = match dispatch(cli) {
         Ok(c) => c,
         Err(err) => {
-            eprintln!(
-                "{}",
-                paint(&sanitize_line(&err.to_string(), false), &[RED, BOLD])
-            );
+            // Preserve line breaks so multi-line diagnostics such as manifest confirmation diffs
+            // stay readable, while still escaping every other control character.
+            eprintln!("{}", paint(&sanitize_text(&err.to_string()), &[RED, BOLD]));
             1
         }
     };
@@ -219,16 +220,24 @@ fn dispatch(cli: Cli) -> Result<i32, SyncError> {
                 (canon.clone(), canon.join(MANIFEST_FILE))
             };
             let validated = ValidatedManifest::load_file(&manifest_path)?;
-            let lines = match format {
+            match format {
                 ExcludeFormat::Restic => {
                     let default_prefix = folder_dir.to_string_lossy().into_owned();
                     let effective = prefix.as_deref().unwrap_or(&default_prefix);
-                    validated.restic_excludes(Some(effective))
+                    for line in validated.restic_excludes(Some(effective)) {
+                        println!("{line}");
+                    }
                 }
-                ExcludeFormat::Unison => validated.unison_ignores(),
-            };
-            for line in lines {
-                println!("{line}");
+                ExcludeFormat::Unison => {
+                    // Unison regexes for `?` and negated classes are byte-oriented and are not
+                    // valid UTF-8. Write the exact bytes sync would pass instead of a lossy
+                    // preview that no longer matches the same files.
+                    let mut stdout = std::io::stdout().lock();
+                    for rule in validated.unison_ignores_os() {
+                        stdout.write_all(rule.as_bytes())?;
+                        stdout.write_all(b"\n")?;
+                    }
+                }
             }
             Ok(0)
         }

@@ -131,11 +131,42 @@ impl SyncError {
                 command,
                 code,
                 stderr_tail,
-            } => stderr_tail.clone().unwrap_or_else(|| match code {
-                Some(c) => format!("{command} exited with {c}"),
-                None => format!("{command} terminated by signal"),
-            }),
+            } => stderr_tail.as_deref().map_or_else(
+                || match code {
+                    Some(c) => format!("{command} exited with {c}"),
+                    None => format!("{command} terminated by signal"),
+                },
+                |tail| review_view::sanitize_line(tail, false),
+            ),
             other => other.to_string(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detail_escapes_terminal_controls_in_stderr_tail() {
+        let err = SyncError::CommandFailed {
+            command: "unison".to_owned(),
+            code: Some(1),
+            stderr_tail: Some("fatal: \x1b[31mred\x1b[0m\nnext line".to_owned()),
+        };
+        let detail = err.detail();
+        assert!(detail.contains("fatal: \\u001b[31mred\\u001b[0m\\u000anext line"));
+        assert!(!detail.contains('\x1b'));
+        assert!(!detail.contains('\n'));
+    }
+
+    #[test]
+    fn detail_falls_back_to_exit_status_without_stderr() {
+        let err = SyncError::CommandFailed {
+            command: "ssh".to_owned(),
+            code: Some(255),
+            stderr_tail: None,
+        };
+        assert_eq!(err.detail(), "ssh exited with 255");
     }
 }

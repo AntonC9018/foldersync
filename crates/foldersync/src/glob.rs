@@ -208,7 +208,11 @@ impl GlobPattern {
         !normalized.is_empty() && !normalized.starts_with('/') && self.compiled.is_match(normalized)
     }
 
-    /// Emits a UTF-8 Unison `-ignore` representation for display (`foldersync excludes --format unison`).
+    /// Emits a lossy UTF-8 Unison `-ignore` representation for human display only.
+    ///
+    /// Byte-oriented rules for `?` and negated ASCII classes are not valid UTF-8, so this string
+    /// must never be passed to Unison or emitted as a reusable rule. Use
+    /// [`Self::to_unison_ignore_os`] for the exact argument.
     #[must_use]
     pub fn to_unison_ignore(&self) -> String {
         format!(
@@ -638,11 +642,12 @@ const UNISON_UTF8_MULTIBYTE: &[u8] =
 /// Escapes a literal character for Unison's `Rx` engine (which rejects `\]` and `\}` outside
 /// character classes).
 fn push_unison_literal(out: &mut Vec<u8>, ch: char) {
-    // Unison's Rx metacharacters outside `[...]`: . + * ? ^ $ ( ) [ | \
-    // `]` and `}` are literal in Rx and MUST NOT be backslash-escaped.
+    // Unison's Rx metacharacters outside `[...]`: . + * ? ^ $ ( ) [ | \ `{` (repetition).
+    // `]` and `}` are literal in Rx and MUST NOT be backslash-escaped. An unescaped `{` only
+    // stays literal when it is not followed by digits, so escape it to keep that guarantee.
     if matches!(
         ch,
-        '.' | '+' | '*' | '?' | '^' | '$' | '(' | ')' | '[' | '|' | '\\'
+        '.' | '+' | '*' | '?' | '^' | '$' | '(' | ')' | '[' | '|' | '\\' | '{'
     ) {
         out.push(b'\\');
     }
@@ -889,6 +894,17 @@ mod tests {
         let bracket = GlobPattern::parse("notes].txt").unwrap();
         assert_eq!(bracket.to_unison_ignore(), "Regex ^(.+/)?notes]\\.txt$");
         assert!(bracket.matches("notes].txt"));
+    }
+
+    #[test]
+    fn unison_rules_escape_opening_braces_but_not_closing_braces() {
+        let brace = GlobPattern::parse("notes-{1}.txt").unwrap();
+        // Unison Rx treats `{` as repetition syntax when digits follow it, so a literal brace
+        // must be escaped. `}` has no escape in Rx and must stay bare.
+        assert_eq!(brace.to_unison_ignore(), "Regex ^(.+/)?notes-\\{1}\\.txt$");
+        assert!(brace.matches("notes-{1}.txt"));
+        assert!(!brace.matches("notes-1.txt"));
+        assert!(!brace.matches("notes-{2}.txt"));
     }
 
     #[test]
