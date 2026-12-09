@@ -535,7 +535,7 @@ mod tests {
         assert_eq!(titles(&queue), ["a", "b", "c", "d"]);
         assert_eq!(
             queue.wait_budget(soon),
-            Some(RETRY_INTERVAL - Duration::from_secs(1))
+            RETRY_INTERVAL.checked_sub(Duration::from_secs(1))
         );
 
         // Once the backoff expires the whole backlog is delivered in one pass.

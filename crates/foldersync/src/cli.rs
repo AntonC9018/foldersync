@@ -385,21 +385,18 @@ fn dispatch(cli: Cli) -> Result<i32, SyncError> {
 /// there instead of being silently replaced by its target.
 fn resolve_manifest_arg(arg: &Path) -> (PathBuf, PathBuf) {
     let names_file = fs::symlink_metadata(arg).is_ok() && !arg.is_dir();
-    match arg.file_name().filter(|_| names_file) {
-        Some(name) => {
-            let parent = arg
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            let dir = realpath_lossy(parent);
-            let manifest = dir.join(name);
-            (dir, manifest)
-        }
-        None => {
-            let dir = realpath_lossy(arg);
-            let manifest = dir.join(MANIFEST_FILE);
-            (dir, manifest)
-        }
+    if let Some(name) = arg.file_name().filter(|_| names_file) {
+        let parent = arg
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let dir = realpath_lossy(parent);
+        let manifest = dir.join(name);
+        (dir, manifest)
+    } else {
+        let dir = realpath_lossy(arg);
+        let manifest = dir.join(MANIFEST_FILE);
+        (dir, manifest)
     }
 }
 
