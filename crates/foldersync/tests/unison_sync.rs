@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::process::Command;
@@ -20,6 +21,18 @@ fn unison_available() -> bool {
         .arg("-version")
         .output()
         .is_ok_and(|o| o.status.success())
+}
+
+/// Removes every `FOLDERSYNC_*` override so the child reads only the test's config file.
+///
+/// `std::env::vars` panics when any unrelated variable holds non-UTF-8 bytes, so this inspects
+/// OS keys; only the name prefix matters, never the value.
+fn scrub_foldersync_env(cmd: &mut Command) {
+    for (key, _) in std::env::vars_os() {
+        if key.as_os_str().as_bytes().starts_with(b"FOLDERSYNC_") {
+            cmd.env_remove(&key);
+        }
+    }
 }
 
 fn setup_env() -> (tempfile::TempDir, PathBuf, PathBuf, Config) {
@@ -123,11 +136,7 @@ tenant = "consumers"
 
     let run_cli = |args: &[&str]| {
         let mut cmd = Command::new(bin);
-        for (k, _) in std::env::vars() {
-            if k.starts_with("FOLDERSYNC_") {
-                cmd.env_remove(k);
-            }
-        }
+        scrub_foldersync_env(&mut cmd);
         cmd.arg("--config")
             .arg(&cfg_path)
             .args(args)
@@ -417,11 +426,7 @@ plugin = "report"
 
     let run_cli = |args: &[&str]| {
         let mut cmd = Command::new(bin);
-        for (k, _) in std::env::vars() {
-            if k.starts_with("FOLDERSYNC_") {
-                cmd.env_remove(k);
-            }
-        }
+        scrub_foldersync_env(&mut cmd);
         cmd.arg("--config")
             .arg(&cfg_path)
             .args(args)
