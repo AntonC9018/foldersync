@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 
-use review_view::{ensure_private_dir, write_private_file};
+use review_view::{ensure_private_dir, sanitize_line, write_private_file};
 use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
 
@@ -723,8 +723,18 @@ fn missing_secrets_for_files(
 }
 
 /// Formats a human-readable status summary for terminal output.
+///
+/// Folder paths, manifest errors and remote check errors can carry text the control center
+/// controls, so every returned line has terminal controls and line breaks escaped.
 #[must_use]
 pub fn format_status_lines(report: &FoldersyncStatusReport) -> Vec<String> {
+    raw_status_lines(report)
+        .iter()
+        .map(|line| sanitize_line(line, false))
+        .collect()
+}
+
+fn raw_status_lines(report: &FoldersyncStatusReport) -> Vec<String> {
     let mut lines = Vec::new();
     let reach = if let Some(err) = &report.remote_error {
         format!("check failed: {err}")
@@ -886,6 +896,33 @@ mod tests {
         assert!(report.remote_error.is_some());
         assert!(RemoteStatusCache::load(&tmp.path().join("state")).is_none());
         assert!(format_status_lines(&report)[0].contains("check failed"));
+    }
+
+    #[test]
+    fn status_lines_escape_untrusted_text() {
+        let report = FoldersyncStatusReport {
+            local_host: "laptop".to_owned(),
+            remote_host: "control-center".to_owned(),
+            remote_checked: true,
+            remote_reachable: true,
+            remote_error: None,
+            folders: Vec::new(),
+            missing_delivered_secrets: BTreeMap::new(),
+            delivered_check_errors: BTreeMap::from([(
+                "control-center".to_owned(),
+                "bad\x1b[2J\nfake: ok".to_owned(),
+            )]),
+            snapshot_errors: vec!["snap\x07".to_owned()],
+            discovery_error: Some("disc\u{202e}".to_owned()),
+        };
+        let lines = format_status_lines(&report);
+        for line in &lines {
+            assert!(
+                !line.chars().any(|c| c.is_control() || c == '\u{202e}'),
+                "unescaped control in {line:?}"
+            );
+        }
+        assert!(lines.iter().any(|l| l.contains("bad\\u001b[2J\\u000afake: ok")));
     }
 
     #[test]

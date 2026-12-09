@@ -123,10 +123,13 @@ impl SyncError {
         }
     }
 
-    /// Concise detail string suitable for status files and notifications.
+    /// Concise single-line detail suitable for status files and notifications.
+    ///
+    /// Every variant can carry text the control center controls (remote paths, Unison output,
+    /// manifest contents), so the result always has terminal controls and line breaks escaped.
     #[must_use]
     pub fn detail(&self) -> String {
-        match self {
+        let raw = match self {
             Self::CommandFailed {
                 command,
                 code,
@@ -136,10 +139,11 @@ impl SyncError {
                     Some(c) => format!("{command} exited with {c}"),
                     None => format!("{command} terminated by signal"),
                 },
-                |tail| review_view::sanitize_line(tail, false),
+                str::to_owned,
             ),
             other => other.to_string(),
-        }
+        };
+        review_view::sanitize_line(&raw, false)
     }
 }
 
@@ -158,6 +162,23 @@ mod tests {
         assert!(detail.contains("fatal: \\u001b[31mred\\u001b[0m\\u000anext line"));
         assert!(!detail.contains('\x1b'));
         assert!(!detail.contains('\n'));
+    }
+
+    #[test]
+    fn detail_escapes_terminal_controls_in_every_variant() {
+        let cases = [
+            SyncError::Io(std::io::Error::other("remote/\x1b]52;c;evil\x07path")),
+            SyncError::refused("plan line\n\x1b[2Jcleared"),
+            SyncError::HostOffline("host\u{202e}reversed".to_owned()),
+        ];
+        for err in cases {
+            let detail = err.detail();
+            assert!(
+                !detail.chars().any(|c| c.is_control() || c == '\u{202e}'),
+                "unescaped control in {detail:?}"
+            );
+            assert!(detail.contains("\\u"), "expected escapes in {detail:?}");
+        }
     }
 
     #[test]

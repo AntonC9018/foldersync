@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use review_view::{BOLD, RED, open_in_editor, page_text, paint, sanitize_text};
+use review_view::{BOLD, RED, open_in_editor, page_text, paint, sanitize_line, sanitize_text};
 
 use crate::config::{load_config, realpath_lossy};
 use crate::error::SyncError;
@@ -17,6 +17,21 @@ use crate::sync::{
     SyncOptions, accept_manifest, approve_held_item, discover_and_update_registry, enroll_folder,
     sync_folders, write_discarded_diff, write_held_diff,
 };
+
+/// Prints one line of human-readable output with terminal controls escaped, since folder paths,
+/// IDs and error details can carry text the control center controls.
+macro_rules! say {
+    ($($arg:tt)*) => {
+        println!("{}", sanitize_line(&format!($($arg)*), false))
+    };
+}
+
+/// Like [`say!`], for standard error.
+macro_rules! warn {
+    ($($arg:tt)*) => {
+        eprintln!("{}", sanitize_line(&format!($($arg)*), false))
+    };
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -181,7 +196,7 @@ fn dispatch(cli: Cli) -> Result<i32, SyncError> {
                 println!("{}", serde_json::to_string_pretty(&entries)?);
             } else {
                 for f in folders {
-                    println!("{}  {}", f.id, f.path.display());
+                    say!("{}  {}", f.id, f.path.display());
                 }
             }
             Ok(0)
@@ -194,7 +209,7 @@ fn dispatch(cli: Cli) -> Result<i32, SyncError> {
                 canon.join(MANIFEST_FILE)
             };
             let validated = ValidatedManifest::load_file(&manifest_path)?;
-            println!(
+            say!(
                 "Valid manifest: {} ({} exclude(s), {} secret rule(s))",
                 manifest_path.display(),
                 validated.raw.exclude.len(),
@@ -247,7 +262,7 @@ fn dispatch(cli: Cli) -> Result<i32, SyncError> {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 for sec in report.secrets {
-                    println!(
+                    say!(
                         "{}  plugin={}  paths={}",
                         sec.id,
                         sec.plugin,
@@ -262,7 +277,7 @@ fn dispatch(cli: Cli) -> Result<i32, SyncError> {
             expected_sha256,
         } => {
             let accepted = accept_manifest(&cfg, &folder, expected_sha256.as_deref())?;
-            println!(
+            say!(
                 "Accepted manifest for {} ({})",
                 accepted.folder_id,
                 accepted.path.display()
@@ -276,7 +291,7 @@ fn dispatch(cli: Cli) -> Result<i32, SyncError> {
         } => {
             let (accepted, summary) =
                 enroll_folder(&cfg, &folder, re_enroll, expected_sha256.as_deref())?;
-            println!(
+            say!(
                 "Enrolled {} ({} transferred, {} partial, {} skipped, {} failed)",
                 accepted.folder_id,
                 summary.transferred,
@@ -285,7 +300,7 @@ fn dispatch(cli: Cli) -> Result<i32, SyncError> {
                 summary.failed
             );
             if let Some(reason) = summary.incomplete_reason() {
-                eprintln!("  enrollment incomplete: {reason}");
+                warn!("  enrollment incomplete: {reason}");
             }
             Ok(i32::from(!summary.is_complete()))
         }
@@ -308,7 +323,7 @@ fn dispatch(cli: Cli) -> Result<i32, SyncError> {
                 println!("Control center offline; skipped.");
             } else {
                 for f in &report.folders {
-                    println!(
+                    say!(
                         "{}: {:?} ({} transferred, {} skipped, {} failed, {} conflict(s))",
                         f.folder_id,
                         f.outcome,
@@ -318,7 +333,7 @@ fn dispatch(cli: Cli) -> Result<i32, SyncError> {
                         f.conflicts.len()
                     );
                     if let Some(err) = &f.error {
-                        eprintln!("  {}: {err}", f.folder_id);
+                        warn!("  {}: {err}", f.folder_id);
                     }
                 }
             }
@@ -361,7 +376,7 @@ fn dispatch(cli: Cli) -> Result<i32, SyncError> {
             expected_sha256,
         } => {
             approve_held_item(&cfg, &folder, &item, expected_sha256.as_deref())?;
-            println!("Approved {item} in {folder}");
+            say!("Approved {item} in {folder}");
             Ok(0)
         }
         Command::DiffDiscarded {
