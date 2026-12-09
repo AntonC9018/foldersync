@@ -11,7 +11,7 @@
 use std::ffi::OsString;
 use std::io::{Read as _, Write as _};
 use std::path::Path;
-use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -19,10 +19,15 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde::{Deserialize, Serialize};
 
 use crate::error::SyncError;
+use crate::process::{WaitOutcome, deadline_after, drain_until_exit, timed_out};
 use crate::ssh::{RemoteTransport, stderr_tail};
 
 const PLAN_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+/// Deadline from launch until Unison presents its plan (or exits without one).
 const PLAN_OVERALL_TIMEOUT: Duration = Duration::from_secs(40 * 60);
+/// Deadline from approval (or from launch, for enrollment) until Unison exits. Unison prints
+/// nothing while copying under `-dumbtty`, so this bounds total propagation rather than idleness.
+const PROPAGATION_TIMEOUT: Duration = Duration::from_secs(4 * 60 * 60);
 const MAX_PLAN_BYTES: usize = 64 * 1024 * 1024;
 const PROMPT_IDLE_MS: i64 = 150;
 const UNEXPECTED_PROMPT_IDLE: Duration = Duration::from_secs(3);
@@ -100,11 +105,41 @@ pub enum GuardedSyncResult {
 /// Summary parsed from Unison's apply / enroll run.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApplySummary {
+    /// Items transferred completely (Unison's own count minus `partial`).
     pub transferred: usize,
+    /// Items Unison only partially transferred (for example a directory with failed children).
+    #[serde(default)]
+    pub partial: usize,
     pub skipped: usize,
     pub failed: usize,
+    /// Planned items Unison never started (for example after an interruption).
+    #[serde(default)]
+    pub not_started: usize,
     pub exit_code: i32,
     pub raw_summary: Option<String>,
+}
+
+impl ApplySummary {
+    /// True if every planned item was transferred completely.
+    #[must_use]
+    pub const fn is_complete(&self) -> bool {
+        self.failed == 0 && self.partial == 0 && self.not_started == 0
+    }
+
+    /// Human-readable reason the run was incomplete, or `None` if it completed.
+    #[must_use]
+    pub fn incomplete_reason(&self) -> Option<String> {
+        let parts: Vec<String> = [
+            (self.failed, "transfer(s) failed"),
+            (self.partial, "item(s) only partially transferred"),
+            (self.not_started, "item(s) not started"),
+        ]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, what)| format!("{n} {what}"))
+        .collect();
+        (!parts.is_empty()).then(|| parts.join(", "))
+    }
 }
 
 enum PlanReadOutcome {
@@ -175,14 +210,20 @@ where
 
     let mut stdout_buf = Vec::new();
     let mut stderr_buf = Vec::new();
-    let outcome =
-        match read_until_prompt(&mut stdout, &mut stderr, &mut stdout_buf, &mut stderr_buf) {
-            Ok(o) => o,
-            Err(err) => {
-                abort_child(stdin, stdout, stderr, child);
-                return Err(err);
-            }
-        };
+    let plan_deadline = deadline_after(PLAN_OVERALL_TIMEOUT);
+    let outcome = match read_until_prompt(
+        &mut stdout,
+        &mut stderr,
+        &mut stdout_buf,
+        &mut stderr_buf,
+        plan_deadline,
+    ) {
+        Ok(o) => o,
+        Err(err) => {
+            abort_child(stdin, stdout, stderr, child);
+            return Err(err);
+        }
+    };
 
     match outcome {
         PlanReadOutcome::MissingArchive => {
@@ -193,8 +234,21 @@ where
         }
         PlanReadOutcome::Eof => {
             drop(stdin);
-            let _ = stderr.read_to_end(&mut stderr_buf);
-            let status = child.wait()?;
+            drop(stdout);
+            // Stdout is closed, but stderr and the process itself stay under the plan deadline.
+            let status = match drain_until_exit(
+                &mut child,
+                None,
+                Some(stderr),
+                &mut stdout_buf,
+                &mut stderr_buf,
+                plan_deadline,
+            )? {
+                WaitOutcome::Exited(status) => status,
+                WaitOutcome::TimedOut => {
+                    return Err(timed_out(unison_cmd, PLAN_OVERALL_TIMEOUT, false));
+                }
+            };
             let stdout_text = String::from_utf8_lossy(&stdout_buf);
             let stderr_text = String::from_utf8_lossy(&stderr_buf);
             if stderr_text.contains("The archive file is missing on some hosts")
@@ -245,29 +299,24 @@ where
         let _ = s.write_all(b"y\n");
         let _ = s.flush();
     }
-    let stderr_handle = thread::spawn(move || {
-        let mut rest = Vec::new();
-        let _ = stderr.read_to_end(&mut rest);
-        rest
-    });
-    let mut rest_out = Vec::new();
-    let _ = stdout.read_to_end(&mut rest_out);
-    let status = child.wait()?;
-    let rest_err = stderr_handle.join().unwrap_or_default();
-
-    stdout_buf.extend_from_slice(&rest_out);
-    stderr_buf.extend_from_slice(&rest_err);
-    let full_stdout = String::from_utf8_lossy(&stdout_buf);
-    let full_stderr = String::from_utf8_lossy(&stderr_buf);
-    let exit_code = status.code().unwrap_or(3);
+    let status = match drain_until_exit(
+        &mut child,
+        Some(stdout),
+        Some(stderr),
+        &mut stdout_buf,
+        &mut stderr_buf,
+        deadline_after(PROPAGATION_TIMEOUT),
+    )? {
+        WaitOutcome::Exited(status) => status,
+        WaitOutcome::TimedOut => return Err(timed_out(unison_cmd, PROPAGATION_TIMEOUT, true)),
+    };
     let summary = finalize_batch_summary(
         unison_cmd,
-        &full_stdout,
-        &full_stderr,
-        &stdout_buf,
-        &stderr_buf,
-        status.code(),
-        exit_code,
+        &Output {
+            status,
+            stdout: stdout_buf,
+            stderr: stderr_buf,
+        },
     )?;
     Ok(GuardedSyncResult::Applied(summary))
 }
@@ -277,13 +326,9 @@ fn read_until_prompt(
     stderr: &mut ChildStderr,
     stdout_buf: &mut Vec<u8>,
     stderr_buf: &mut Vec<u8>,
+    overall_deadline: Instant,
 ) -> Result<PlanReadOutcome, SyncError> {
-    let overall_deadline = Instant::now()
-        .checked_add(PLAN_OVERALL_TIMEOUT)
-        .unwrap_or_else(Instant::now);
-    let mut idle_deadline = Instant::now()
-        .checked_add(PLAN_IDLE_TIMEOUT)
-        .unwrap_or_else(Instant::now);
+    let mut idle_deadline = deadline_after(PLAN_IDLE_TIMEOUT);
     let mut chunk = [0u8; 8192];
     let mut idle_since: Option<Instant> = None;
     let mut stderr_eof = false;
@@ -364,9 +409,7 @@ fn read_until_prompt(
                 stdout_buf.extend_from_slice(&chunk[..n]);
             }
             idle_since = None;
-            idle_deadline = Instant::now()
-                .checked_add(PLAN_IDLE_TIMEOUT)
-                .unwrap_or_else(Instant::now);
+            idle_deadline = deadline_after(PLAN_IDLE_TIMEOUT);
             continue;
         }
 
@@ -478,40 +521,46 @@ pub fn run_enroll(
         cmd.arg("-ignore").arg(ignore);
     }
 
-    let output = cmd
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let exit_code = output.status.code().unwrap_or(3);
+        .spawn()?;
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    let (mut stdout_buf, mut stderr_buf) = (Vec::new(), Vec::new());
+    let status = match drain_until_exit(
+        &mut child,
+        stdout,
+        stderr,
+        &mut stdout_buf,
+        &mut stderr_buf,
+        deadline_after(PROPAGATION_TIMEOUT),
+    )? {
+        WaitOutcome::Exited(status) => status,
+        WaitOutcome::TimedOut => return Err(timed_out(unison_cmd, PROPAGATION_TIMEOUT, true)),
+    };
     finalize_batch_summary(
         unison_cmd,
-        &stdout,
-        &stderr,
-        &output.stdout,
-        &output.stderr,
-        output.status.code(),
-        exit_code,
+        &Output {
+            status,
+            stdout: stdout_buf,
+            stderr: stderr_buf,
+        },
     )
 }
 
-fn finalize_batch_summary(
-    unison_cmd: &str,
-    stdout: &str,
-    stderr: &str,
-    stdout_bytes: &[u8],
-    stderr_bytes: &[u8],
-    raw_code: Option<i32>,
-    exit_code: i32,
-) -> Result<ApplySummary, SyncError> {
-    let mut summary = parse_apply_output(stdout, stderr, exit_code);
+fn finalize_batch_summary(unison_cmd: &str, output: &Output) -> Result<ApplySummary, SyncError> {
+    let exit_code = output.status.code().unwrap_or(3);
+    let mut summary = parse_apply_output(
+        &String::from_utf8_lossy(&output.stdout),
+        &String::from_utf8_lossy(&output.stderr),
+        exit_code,
+    );
     if exit_code >= 3 && summary.raw_summary.is_none() {
         return Err(SyncError::CommandFailed {
             command: unison_cmd.to_owned(),
-            code: raw_code,
-            stderr_tail: stderr_tail(stderr_bytes).or_else(|| stderr_tail(stdout_bytes)),
+            code: output.status.code(),
+            stderr_tail: stderr_tail(&output.stderr).or_else(|| stderr_tail(&output.stdout)),
         });
     }
     if exit_code >= 2 && summary.failed == 0 {
@@ -748,10 +797,13 @@ pub fn parse_apply_output(stdout: &str, stderr: &str, exit_code: i32) -> ApplySu
                 || trimmed.starts_with("Nothing to do:")
             {
                 summary.raw_summary = Some(trimmed.to_owned());
-                if let Some((t, s, f)) = parse_counts_tuple(trimmed) {
-                    summary.transferred = t;
-                    summary.skipped = s;
-                    summary.failed = f;
+                if let Some(counts) = parse_counts_tuple(trimmed) {
+                    // Unison's `transferred` includes partially transferred items.
+                    summary.transferred = counts.transferred.saturating_sub(counts.partial);
+                    summary.partial = counts.partial;
+                    summary.skipped = counts.skipped;
+                    summary.failed = counts.failed;
+                    summary.not_started = counts.not_started;
                 }
                 found = true;
             }
@@ -763,13 +815,22 @@ pub fn parse_apply_output(stdout: &str, stderr: &str, exit_code: i32) -> ApplySu
     summary
 }
 
-fn parse_counts_tuple(line: &str) -> Option<(usize, usize, usize)> {
+/// Counts from the parenthesized tail of Unison 2.54's summary line (`src/uitext.ml`):
+/// `(N items transferred, [P partially transferred, ]S skipped, F failed[, U not started])`.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SummaryCounts {
+    transferred: usize,
+    partial: usize,
+    skipped: usize,
+    failed: usize,
+    not_started: usize,
+}
+
+fn parse_counts_tuple(line: &str) -> Option<SummaryCounts> {
     let start = line.rfind('(')?;
     let end = line[start..].find(')')? + start;
     let inner = &line[(start + 1)..end];
-    let mut transferred = 0;
-    let mut skipped = 0;
-    let mut failed = 0;
+    let mut counts = SummaryCounts::default();
     let mut matched_any = false;
     for part in inner.split(',') {
         let mut words = part.split_whitespace();
@@ -777,21 +838,23 @@ fn parse_counts_tuple(line: &str) -> Option<(usize, usize, usize)> {
             continue;
         };
         let rest = part.to_ascii_lowercase();
-        if rest.contains("partially") {
-            continue;
-        }
-        if rest.contains("transferred") {
-            transferred = num;
-            matched_any = true;
+        let slot = if rest.contains("partially transferred") {
+            &mut counts.partial
+        } else if rest.contains("transferred") {
+            &mut counts.transferred
         } else if rest.contains("skipped") {
-            skipped = num;
-            matched_any = true;
+            &mut counts.skipped
         } else if rest.contains("failed") {
-            failed = num;
-            matched_any = true;
-        }
+            &mut counts.failed
+        } else if rest.contains("not started") {
+            &mut counts.not_started
+        } else {
+            continue;
+        };
+        *slot = num;
+        matched_any = true;
     }
-    matched_any.then_some((transferred, skipped, failed))
+    matched_any.then_some(counts)
 }
 
 #[cfg(test)]
@@ -869,9 +932,40 @@ mod tests {
     fn parses_complete_incomplete_and_partially_transferred_summaries() {
         let stderr = "Synchronization incomplete at 19:18:18  (5 items transferred, 1 partially transferred, 2 skipped, 3 failed)\n";
         let sum = parse_apply_output("", stderr, 2);
-        assert_eq!(sum.transferred, 5);
+        assert_eq!(sum.transferred, 4);
+        assert_eq!(sum.partial, 1);
         assert_eq!(sum.skipped, 2);
         assert_eq!(sum.failed, 3);
         assert!(sum.raw_summary.is_some());
+        assert!(!sum.is_complete());
+    }
+
+    #[test]
+    fn partial_only_completion_is_reported_incomplete() {
+        // Unison reports "complete" and exits 1 when items were only partially transferred.
+        let stderr = "Synchronization complete at 10:00:00  (3 items transferred, 2 partially transferred, 0 skipped, 0 failed)\n";
+        let sum = parse_apply_output("", stderr, 1);
+        assert_eq!((sum.transferred, sum.partial, sum.failed), (1, 2, 0));
+        assert!(!sum.is_complete());
+        assert_eq!(
+            sum.incomplete_reason().as_deref(),
+            Some("2 item(s) only partially transferred")
+        );
+
+        let stderr = "Synchronization incomplete at 10:00:00  (1 item transferred, 0 skipped, 1 failed, 4 not started)\n";
+        let sum = parse_apply_output("", stderr, 2);
+        assert_eq!((sum.transferred, sum.failed, sum.not_started), (1, 1, 4));
+        assert_eq!(
+            sum.incomplete_reason().as_deref(),
+            Some("1 transfer(s) failed, 4 item(s) not started")
+        );
+
+        let complete = parse_apply_output(
+            "",
+            "Synchronization complete at 10:00:00  (2 items transferred, 0 skipped, 0 failed)\n",
+            0,
+        );
+        assert!(complete.is_complete());
+        assert_eq!(complete.incomplete_reason(), None);
     }
 }

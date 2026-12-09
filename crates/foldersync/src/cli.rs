@@ -268,10 +268,17 @@ fn dispatch(cli: Cli) -> Result<i32, SyncError> {
             let (accepted, summary) =
                 enroll_folder(&cfg, &folder, re_enroll, expected_sha256.as_deref())?;
             println!(
-                "Enrolled {} ({} transferred, {} skipped, {} failed)",
-                accepted.folder_id, summary.transferred, summary.skipped, summary.failed
+                "Enrolled {} ({} transferred, {} partial, {} skipped, {} failed)",
+                accepted.folder_id,
+                summary.transferred,
+                summary.partial,
+                summary.skipped,
+                summary.failed
             );
-            Ok(i32::from(summary.failed > 0))
+            if let Some(reason) = summary.incomplete_reason() {
+                eprintln!("  enrollment incomplete: {reason}");
+            }
+            Ok(i32::from(!summary.is_complete()))
         }
         Command::Sync {
             folder,

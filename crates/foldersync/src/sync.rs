@@ -279,13 +279,10 @@ pub fn enroll_folder(
     state.folder_id.clone_from(&accepted.folder_id);
     state.path.clone_from(&accepted.path);
     state.rel_home.clone_from(&accepted.rel_home);
-    state.enrolled = if summary.failed == 0 {
-        true
-    } else {
-        was_enrolled
-    };
+    let incomplete = summary.incomplete_reason();
+    state.enrolled = incomplete.is_none() || was_enrolled;
     state.last_sync_at = Some(now_unix());
-    state.outcome = if summary.failed > 0 {
+    state.outcome = if incomplete.is_some() {
         SyncOutcome::Error
     } else {
         SyncOutcome::Ok
@@ -295,7 +292,7 @@ pub fn enroll_folder(
     state.last_failed = summary.failed;
     state.conflicts.clear();
     state.mass_delete = None;
-    state.error = (summary.failed > 0).then(|| format!("{} transfer(s) failed", summary.failed));
+    state.error = incomplete;
     state.save(&state_dir)?;
     Ok((accepted, summary))
 }
@@ -635,9 +632,9 @@ fn sync_one_inner(
             update.last_skipped = summary.skipped;
             update.last_failed = summary.failed;
             update.mass_delete = None;
-            if summary.failed > 0 {
+            if let Some(reason) = summary.incomplete_reason() {
                 update.outcome = SyncOutcome::Error;
-                update.error = Some(format!("{} transfer(s) failed", summary.failed));
+                update.error = Some(reason);
             } else {
                 // Only clear previous conflict banners AFTER apply completes cleanly with no new
                 // conflicts; `diff-discarded` continues to find discarded backups for 30 days.
