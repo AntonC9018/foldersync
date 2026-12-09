@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::{Config, HostRole, expand_tilde, folder_storage_key};
 use crate::discovery::discover_folders_with_known;
 use crate::error::SyncError;
-use crate::manifest::{MANIFEST_FILE, ValidatedManifest};
+use crate::manifest::{CompiledSecretRule, MANIFEST_FILE, ValidatedManifest};
 use crate::registry::{AcceptedManifest, Registry};
 use crate::ssh::{RemoteTransport, list_local_files};
 
@@ -503,10 +503,11 @@ pub fn read_status(
                     }
                 }
             } else if local_only && let Some(cache) = &cached_remote {
-                if let Some(cached_missing) = cache.folder_missing_secrets.get(&id)
-                    && !cached_missing.is_empty()
-                {
-                    missing_secrets.insert(remote_host.clone(), cached_missing.clone());
+                if let Some(cached_missing) = cache.folder_missing_secrets.get(&id) {
+                    let missing = still_configured_folder_secrets(manifest, &id, cached_missing);
+                    if !missing.is_empty() {
+                        missing_secrets.insert(remote_host.clone(), missing);
+                    }
                 }
                 if let Some(cached_err) = cache.folder_check_errors.get(&id) {
                     secret_check_errors.insert(remote_host.clone(), cached_err.clone());
@@ -628,52 +629,17 @@ pub fn read_status(
 
     if live_remote_checked && filter.is_empty() {
         if live_remote_reachable {
-            let prev = RemoteStatusCache::load(&state_dir).unwrap_or_default();
-            let mut folder_missing_secrets = BTreeMap::new();
-            let mut folder_check_errors = BTreeMap::new();
-            for folder in &folders {
-                if let Some(err) = folder.secret_check_errors.get(&remote_host) {
-                    // Preserve previous missing-secret warnings on transient check error.
-                    if let Some(prev_list) = prev.folder_missing_secrets.get(&folder.id)
-                        && !prev_list.is_empty()
-                    {
-                        folder_missing_secrets.insert(folder.id.clone(), prev_list.clone());
-                    }
-                    folder_check_errors.insert(folder.id.clone(), err.clone());
-                } else if let Some(list) = folder.missing_secrets.get(&remote_host)
-                    && !list.is_empty()
-                {
-                    folder_missing_secrets.insert(folder.id.clone(), list.clone());
-                }
-            }
-            let mut cached_delivered_missing = BTreeMap::new();
-            let mut cached_delivered_errors = BTreeMap::new();
-            for (h, err) in &delivered_check_errors {
-                if cfg.host_role(h) == Some(HostRole::Remote) {
-                    if let Some(prev_list) = prev.delivered_missing_secrets.get(h)
-                        && !prev_list.is_empty()
-                    {
-                        cached_delivered_missing.insert(h.clone(), prev_list.clone());
-                    }
-                    cached_delivered_errors.insert(h.clone(), err.clone());
-                }
-            }
-            for (h, list) in &missing_delivered_secrets {
-                if cfg.host_role(h) == Some(HostRole::Remote)
-                    && !cached_delivered_errors.contains_key(h)
-                {
-                    cached_delivered_missing.insert(h.clone(), list.clone());
-                }
-            }
-            let _ = RemoteStatusCache::commit_observation(&state_dir, probe_stamp, |_| {
-                RemoteStatusCache {
-                    remote_reachable: true,
-                    folder_missing_secrets,
-                    folder_check_errors,
-                    delivered_missing_secrets: cached_delivered_missing,
-                    delivered_check_errors: cached_delivered_errors,
-                    ..RemoteStatusCache::default()
-                }
+            // Build from the cache read under `.state.lock` so warnings preserved across a
+            // failed check are never taken from a snapshot another writer has since replaced.
+            let _ = RemoteStatusCache::commit_observation(&state_dir, probe_stamp, |previous| {
+                reachable_remote_cache(
+                    &previous,
+                    cfg,
+                    &remote_host,
+                    &folders,
+                    &missing_delivered_secrets,
+                    &delivered_check_errors,
+                )
             });
         } else {
             record_remote_offline(&state_dir, probe_stamp);
@@ -694,6 +660,88 @@ pub fn read_status(
     })
 }
 
+/// Builds the remote status cache for a reachable probe from this run's results. Where a remote
+/// check failed this run, the warnings `previous` recorded are kept rather than cleared.
+fn reachable_remote_cache(
+    previous: &RemoteStatusCache,
+    cfg: &Config,
+    remote_host: &str,
+    folders: &[FolderStatus],
+    missing_delivered_secrets: &BTreeMap<String, Vec<MissingSecret>>,
+    delivered_check_errors: &BTreeMap<String, String>,
+) -> RemoteStatusCache {
+    let mut folder_missing_secrets = BTreeMap::new();
+    let mut folder_check_errors = BTreeMap::new();
+    for folder in folders {
+        if let Some(err) = folder.secret_check_errors.get(remote_host) {
+            if let Some(prev_list) = previous.folder_missing_secrets.get(&folder.id)
+                && !prev_list.is_empty()
+            {
+                folder_missing_secrets.insert(folder.id.clone(), prev_list.clone());
+            }
+            folder_check_errors.insert(folder.id.clone(), err.clone());
+        } else if let Some(list) = folder.missing_secrets.get(remote_host)
+            && !list.is_empty()
+        {
+            folder_missing_secrets.insert(folder.id.clone(), list.clone());
+        }
+    }
+    let mut delivered_missing = BTreeMap::new();
+    let mut delivered_errors = BTreeMap::new();
+    for (host, err) in delivered_check_errors {
+        if cfg.host_role(host) == Some(HostRole::Remote) {
+            if let Some(prev_list) = previous.delivered_missing_secrets.get(host)
+                && !prev_list.is_empty()
+            {
+                delivered_missing.insert(host.clone(), prev_list.clone());
+            }
+            delivered_errors.insert(host.clone(), err.clone());
+        }
+    }
+    for (host, list) in missing_delivered_secrets {
+        if cfg.host_role(host) == Some(HostRole::Remote) && !delivered_errors.contains_key(host) {
+            delivered_missing.insert(host.clone(), list.clone());
+        }
+    }
+    RemoteStatusCache {
+        remote_reachable: true,
+        folder_missing_secrets,
+        folder_check_errors,
+        delivered_missing_secrets: delivered_missing,
+        delivered_check_errors: delivered_errors,
+        ..RemoteStatusCache::default()
+    }
+}
+
+/// Keeps cached missing-secret warnings that still describe a rule of the accepted manifest; a
+/// rule removed, renamed or re-pointed since the last live probe stays unchecked until the next.
+fn still_configured_folder_secrets(
+    manifest: &ValidatedManifest,
+    folder_id: &str,
+    cached: &[MissingSecret],
+) -> Vec<MissingSecret> {
+    cached
+        .iter()
+        .filter(|secret| {
+            manifest.secrets.iter().any(|rule| {
+                let current = folder_secret_warning(rule, folder_id, &secret.host);
+                current.id == secret.id && current.expected_paths == secret.expected_paths
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+fn folder_secret_warning(rule: &CompiledSecretRule, folder_id: &str, host: &str) -> MissingSecret {
+    MissingSecret {
+        id: rule.full_id(folder_id),
+        host: host.to_owned(),
+        kind: MissingSecretKind::FolderSecret,
+        folder: Some(folder_id.to_owned()),
+        expected_paths: rule.patterns.iter().map(|p| p.raw().to_owned()).collect(),
+    }
+}
+
 /// Computes missing secret rules by owning-rule classification (`classify_secret`) so a file
 /// owned by a more specific rule (e.g. `auth/microsoft/**`) never falsely satisfies a broader
 /// rule (e.g. `auth/**`).
@@ -712,13 +760,7 @@ fn missing_secrets_for_files(
         .secrets
         .iter()
         .filter(|rule| !present_rules.contains(rule.name.as_str()))
-        .map(|rule| MissingSecret {
-            id: rule.full_id(folder_id),
-            host: host.to_owned(),
-            kind: MissingSecretKind::FolderSecret,
-            folder: Some(folder_id.to_owned()),
-            expected_paths: rule.patterns.iter().map(|p| p.raw().to_owned()).collect(),
-        })
+        .map(|rule| folder_secret_warning(rule, folder_id, host))
         .collect()
 }
 
@@ -1014,6 +1056,118 @@ plugin = "microsoft"
             report.missing_delivered_secrets["control-center"][0].id,
             "github"
         );
+    }
+
+    fn folder_warning(folder: &str, rule: &str, path: &str) -> MissingSecret {
+        MissingSecret {
+            id: format!("{folder}/{rule}"),
+            host: "control-center".to_owned(),
+            kind: MissingSecretKind::FolderSecret,
+            folder: Some(folder.to_owned()),
+            expected_paths: vec![path.to_owned()],
+        }
+    }
+
+    fn folder_status(id: &str) -> FolderStatus {
+        FolderStatus {
+            id: id.to_owned(),
+            path: PathBuf::from("/home/u").join(id),
+            rel_home: id.to_owned(),
+            enrolled: true,
+            accepted: true,
+            manifest_changed: false,
+            manifest_error: None,
+            last_sync_at: None,
+            outcome: SyncOutcome::Ok,
+            last_transferred: 0,
+            last_skipped: 0,
+            last_failed: 0,
+            conflicts: Vec::new(),
+            mass_delete: None,
+            unpushed_work: Vec::new(),
+            consecutive_lock_skips: 0,
+            held_items: Vec::new(),
+            missing_secrets: BTreeMap::new(),
+            secret_check_errors: BTreeMap::new(),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn reachable_cache_keeps_previous_warnings_only_where_a_check_failed() {
+        let cfg = test_config(Path::new("/unused"));
+        let previous = RemoteStatusCache {
+            folder_missing_secrets: BTreeMap::from([
+                ("failed".to_owned(), vec![folder_warning("failed", "a", "a/**")]),
+                ("checked".to_owned(), vec![folder_warning("checked", "b", "b/**")]),
+            ]),
+            ..RemoteStatusCache::default()
+        };
+        let mut failed = folder_status("failed");
+        failed
+            .secret_check_errors
+            .insert("control-center".to_owned(), "listing failed".to_owned());
+        let checked = folder_status("checked");
+
+        let next = reachable_remote_cache(
+            &previous,
+            &cfg,
+            "control-center",
+            &[failed, checked],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        );
+        assert!(next.remote_reachable);
+        assert_eq!(
+            next.folder_missing_secrets.keys().collect::<Vec<_>>(),
+            ["failed"]
+        );
+        assert_eq!(next.folder_check_errors["failed"], "listing failed");
+    }
+
+    #[test]
+    fn cached_folder_warnings_must_match_a_current_secret_rule() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        let folder = tmp.path().join("app");
+        fs::create_dir_all(&folder).unwrap();
+        let manifest_path = folder.join(MANIFEST_FILE);
+        fs::write(
+            &manifest_path,
+            "[[secret]]\nname = \"token\"\npaths = [\"auth/**\"]\nplugin = \"report\"\n",
+        )
+        .unwrap();
+        let validated = ValidatedManifest::load_file(&manifest_path).unwrap();
+        AcceptedManifest {
+            folder_id: "app".to_owned(),
+            path: folder.clone(),
+            rel_home: "app".to_owned(),
+            manifest_sha256: validated.sha256.clone(),
+            accepted_at: 0,
+            manifest: validated.raw,
+        }
+        .save(&state_dir)
+        .unwrap();
+
+        RemoteStatusCache::commit_observation(&state_dir, ProbeStamp::now(), |_| {
+            RemoteStatusCache {
+                remote_reachable: true,
+                folder_missing_secrets: BTreeMap::from([(
+                    "app".to_owned(),
+                    vec![
+                        folder_warning("app", "removed", "old/**"),
+                        folder_warning("app", "token", "elsewhere/**"),
+                        folder_warning("app", "token", "auth/**"),
+                    ],
+                )]),
+                ..RemoteStatusCache::default()
+            }
+        })
+        .unwrap();
+
+        let report = read_status(&test_config(&state_dir), &[], true).unwrap();
+        let remote = &report.folders[0].missing_secrets["control-center"];
+        assert_eq!(remote, &vec![folder_warning("app", "token", "auth/**")]);
     }
 
     #[test]
