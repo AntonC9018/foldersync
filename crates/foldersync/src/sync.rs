@@ -172,18 +172,16 @@ fn commit_acceptance(cfg: &Config, accepted: &AcceptedManifest) -> Result<(), Sy
         .map(|a| a.folder_id)
         .collect();
 
+    // If the folder's ID changed (e.g. `name` edited in `.sync.toml`), migrate its persisted
+    // storage BEFORE publishing the new snapshot, because publishing removes the old snapshot and
+    // with it the only record of the old ID. Every step below is idempotent, so a retry after any
+    // failure finds the old ID again and finishes the move.
+    for old_id in &renamed_from {
+        migrate_folder_storage(&state_dir, old_id, accepted)?;
+    }
     accepted.save(&state_dir)?;
-
-    // If the folder's ID changed (e.g. `name` edited in `.sync.toml`), migrate persisted
-    // `FolderState` so `enrolled`, `held_items`, and `conflicts` stay attached to the folder.
-    for old_id in renamed_from {
-        if let Some(mut old_state) = FolderState::load(&state_dir, &old_id)? {
-            old_state.folder_id.clone_from(&accepted.folder_id);
-            old_state.path.clone_from(&accepted.path);
-            old_state.rel_home.clone_from(&accepted.rel_home);
-            old_state.save(&state_dir)?;
-            let _ = fs::remove_file(FolderState::file_path(&state_dir, &old_id));
-        }
+    for old_id in &renamed_from {
+        let _ = fs::remove_file(FolderState::file_path(&state_dir, old_id));
     }
 
     let cache_dir = cfg.resolved_cache_dir();
@@ -198,6 +196,64 @@ fn commit_acceptance(cfg: &Config, accepted: &AcceptedManifest) -> Result<(), Sy
         }
     }
     Ok(())
+}
+
+/// Copies `old_id`'s persisted `FolderState` (so `enrolled`, `held_items`, and `conflicts` stay
+/// attached to the folder) and moves its discarded backups to `accepted`'s ID, rewriting the
+/// recorded backup paths. The old state file is left for the caller to remove once the new
+/// snapshot is durable.
+fn migrate_folder_storage(
+    state_dir: &Path,
+    old_id: &str,
+    accepted: &AcceptedManifest,
+) -> Result<(), SyncError> {
+    let old_discarded = discarded_dir(state_dir, old_id);
+    let new_discarded = discarded_dir(state_dir, &accepted.folder_id);
+    move_discarded_backups(&old_discarded, &new_discarded)?;
+    let Some(mut state) = FolderState::load(state_dir, old_id)? else {
+        return Ok(());
+    };
+    for conflict in &mut state.conflicts {
+        if let Ok(rest) = conflict.discarded_path.strip_prefix(&old_discarded) {
+            conflict.discarded_path = new_discarded.join(rest);
+        }
+    }
+    state.folder_id.clone_from(&accepted.folder_id);
+    state.path.clone_from(&accepted.path);
+    state.rel_home.clone_from(&accepted.rel_home);
+    state.save(state_dir)
+}
+
+/// Moves every timestamped backup directory from `old_dir` into `new_dir` (a no-op once moved).
+fn move_discarded_backups(old_dir: &Path, new_dir: &Path) -> Result<(), SyncError> {
+    let entries = match fs::read_dir(old_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(SyncError::Io(err)),
+    };
+    ensure_private_dir(new_dir)?;
+    for entry in entries {
+        let entry = entry?;
+        fs::rename(entry.path(), new_dir.join(entry.file_name()))?;
+    }
+    let _ = fs::remove_dir(old_dir);
+    Ok(())
+}
+
+/// True if the folder at `candidate.path` is enrolled under its proposed ID or, when a manifest
+/// edit renames it, under the ID its existing accepted snapshot records.
+fn is_enrolled_at_path(state_dir: &Path, candidate: &AcceptedManifest) -> Result<bool, SyncError> {
+    let (accepted_all, _) = AcceptedManifest::load_all_lenient(state_dir)?;
+    let previous_ids = accepted_all
+        .into_iter()
+        .filter(|a| a.path == candidate.path && a.folder_id != candidate.folder_id)
+        .map(|a| a.folder_id);
+    for id in std::iter::once(candidate.folder_id.clone()).chain(previous_ids) {
+        if FolderState::load(state_dir, &id)?.is_some_and(|s| s.enrolled) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Records the laptop's current `.sync.toml` for `folder_path` as accepted.
@@ -239,8 +295,7 @@ pub fn enroll_folder(
                 accepted.folder_id
             )));
         }
-        let existing = FolderState::load(&state_dir, &accepted.folder_id)?;
-        let was_enrolled = existing.as_ref().is_some_and(|s| s.enrolled);
+        let was_enrolled = is_enrolled_at_path(&state_dir, &accepted)?;
 
         // Check enrollment eligibility and manifest-change confirmation BEFORE network transfer.
         if !re_enroll && was_enrolled {
@@ -563,6 +618,12 @@ fn sync_one_inner(
         let validated = refreshed.to_validated()?;
         ensure_manifest_supported(&validated)?;
         commit_acceptance(cfg, &refreshed)?;
+        if refreshed.folder_id != accepted.folder_id
+            && let Some(migrated) = FolderState::load(state_dir, &refreshed.folder_id)?
+        {
+            // A rename moved the discarded backups; keep the rewritten paths.
+            update.conflicts = migrated.conflicts;
+        }
         *accepted = refreshed;
         validated
     };
@@ -856,10 +917,8 @@ fn save_conflict_copies(
     let subsec_nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.subsec_nanos());
-    let discarded_root = state_dir
-        .join("discarded")
-        .join(folder_storage_key(folder_id))
-        .join(format!("{timestamp}-{subsec_nanos:09}"));
+    let discarded_root =
+        discarded_dir(state_dir, folder_id).join(format!("{timestamp}-{subsec_nanos:09}"));
     ensure_private_dir(state_dir)?;
     ensure_private_dir(&discarded_root)?;
 
@@ -1048,15 +1107,20 @@ fn hash_file_into(path: &Path, hasher: &mut Sha256) -> Result<(), SyncError> {
     Ok(())
 }
 
+/// Directory holding `folder_id`'s timestamped discarded backups.
+fn discarded_dir(state_dir: &Path, folder_id: &str) -> PathBuf {
+    state_dir
+        .join("discarded")
+        .join(folder_storage_key(folder_id))
+}
+
 /// Removes `<state_dir>/discarded/<key>/<timestamp>` directories older than `retention_days`.
 pub fn prune_discarded(
     state_dir: &Path,
     folder_id: &str,
     retention_days: u64,
 ) -> Result<usize, SyncError> {
-    let dir = state_dir
-        .join("discarded")
-        .join(folder_storage_key(folder_id));
+    let dir = discarded_dir(state_dir, folder_id);
     if !dir.is_dir() {
         return Ok(0);
     }
@@ -1184,9 +1248,7 @@ fn parse_discarded_dir_key(name: &str) -> Option<(u64, u32)> {
 }
 
 fn find_latest_discarded(state_dir: &Path, folder_id: &str, rel: &Path) -> Option<(PathBuf, u64)> {
-    let dir = state_dir
-        .join("discarded")
-        .join(folder_storage_key(folder_id));
+    let dir = discarded_dir(state_dir, folder_id);
     let mut timestamps: Vec<((u64, u32), PathBuf)> = fs::read_dir(dir)
         .ok()?
         .filter_map(Result::ok)
@@ -1350,7 +1412,14 @@ pub fn approve_held_item(
     if item.path == MANIFEST_FILE {
         let accepted = prepare_acceptance(cfg, &state.path)?;
         commit_acceptance(cfg, &accepted)?;
-        state.folder_id = accepted.folder_id;
+        if accepted.folder_id != state.folder_id {
+            // A rename migrated the state (with rewritten backup paths); continue from that copy.
+            state = FolderState::load(&state_dir, &accepted.folder_id)?.unwrap_or_else(|| {
+                let mut renamed = state.clone();
+                renamed.folder_id = accepted.folder_id;
+                renamed
+            });
+        }
     }
 
     state.held_items.remove(idx);

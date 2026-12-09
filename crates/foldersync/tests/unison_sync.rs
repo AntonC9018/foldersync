@@ -803,3 +803,121 @@ plugin = "report"
         .mode();
     assert_eq!(mode & 0o111, 0, "exec bits must not propagate: {mode:o}");
 }
+
+#[test]
+fn manifest_rename_keeps_enrollment_and_discarded_backups_and_requires_re_enroll() {
+    assert!(
+        unison_available(),
+        "unison must be available in PATH for foldersync integration tests"
+    );
+
+    let (tmp, laptop_home, server_home, cfg) = setup_env();
+    let unison_dir = tmp.path().join("unison_home");
+    let state_dir = tmp.path().join("state");
+    let bin = env!("CARGO_BIN_EXE_foldersync");
+
+    let folder = laptop_home.join("apps/RenameMe");
+    fs::create_dir_all(folder.join("data")).unwrap();
+    fs::write(folder.join(MANIFEST_FILE), "name = \"Before\"\n").unwrap();
+    for i in 0..4 {
+        fs::write(folder.join(format!("data/f{i}.txt")), format!("v{i}\n")).unwrap();
+    }
+    fs::write(folder.join("data/conflict.txt"), "base\n").unwrap();
+
+    let cfg_path = tmp.path().join("config.toml");
+    fs::write(&cfg_path, toml::to_string(&cfg).unwrap()).unwrap();
+    let run_cli = |args: &[&str]| {
+        let mut cmd = Command::new(bin);
+        for (k, _) in std::env::vars_os() {
+            if k.as_encoded_bytes().starts_with(b"FOLDERSYNC_") {
+                cmd.env_remove(k);
+            }
+        }
+        cmd.arg("--config")
+            .arg(&cfg_path)
+            .args(args)
+            .env("HOME", &laptop_home)
+            .env("UNISON", &unison_dir)
+            .output()
+            .expect("spawn foldersync")
+    };
+    let assert_ok = |out: &std::process::Output| {
+        assert!(
+            out.status.success(),
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    assert_ok(&run_cli(&["enroll", folder.to_str().unwrap()]));
+    let remote_folder = server_home.join("apps/RenameMe");
+
+    // Produce a discarded laptop copy under the original ID.
+    fs::write(folder.join("data/conflict.txt"), "laptop edit\n").unwrap();
+    fs::write(remote_folder.join("data/conflict.txt"), "server wins\n").unwrap();
+    let conflict_sync = run_cli(&["sync", "--no-notify", "--json"]);
+    assert_ok(&conflict_sync);
+    let old_backups = state_dir
+        .join("discarded")
+        .join(folder_storage_key("Before"));
+    assert!(old_backups.is_dir());
+
+    // Renaming an enrolled folder in its manifest must not let plain `enroll` overwrite the
+    // control center's copy.
+    fs::write(folder.join(MANIFEST_FILE), "name = \"After\"\n").unwrap();
+    let plain = run_cli(&["enroll", folder.to_str().unwrap()]);
+    assert!(!plain.status.success());
+    assert!(
+        String::from_utf8_lossy(&plain.stderr).contains("--re-enroll"),
+        "{}",
+        String::from_utf8_lossy(&plain.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(remote_folder.join("data/conflict.txt")).unwrap(),
+        "server wins\n"
+    );
+
+    // Sync auto-accepts the rename and migrates enrollment, conflicts, and backups.
+    assert_ok(&run_cli(&["sync", "--no-notify", "--json"]));
+    let new_backups = state_dir
+        .join("discarded")
+        .join(folder_storage_key("After"));
+    assert!(
+        !old_backups.exists(),
+        "old backup directory must be migrated"
+    );
+    let state = FolderState::load(&state_dir, "After").unwrap().unwrap();
+    assert!(state.enrolled);
+    assert!(FolderState::load(&state_dir, "Before").unwrap().is_none());
+    assert_eq!(state.conflicts.len(), 1);
+    assert!(state.conflicts[0].discarded_path.starts_with(&new_backups));
+    assert_eq!(
+        fs::read_to_string(&state.conflicts[0].discarded_path).unwrap(),
+        "laptop edit\n"
+    );
+
+    // After a clean apply clears the conflict record, the backup is still found by its new ID.
+    fs::write(folder.join("data/f0.txt"), "changed\n").unwrap();
+    assert_ok(&run_cli(&["sync", "--no-notify", "--json"]));
+    assert!(
+        FolderState::load(&state_dir, "After")
+            .unwrap()
+            .unwrap()
+            .conflicts
+            .is_empty()
+    );
+    let diff = run_cli(&[
+        "diff-discarded",
+        "After",
+        "data/conflict.txt",
+        "--print-files",
+    ]);
+    assert_ok(&diff);
+    let diff_files: Vec<String> = serde_json::from_slice(&diff.stdout).unwrap();
+    assert!(
+        fs::read_to_string(&diff_files[0])
+            .unwrap()
+            .contains("-laptop edit")
+    );
+}
