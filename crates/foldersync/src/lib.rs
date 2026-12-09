@@ -5,6 +5,7 @@ pub mod error;
 pub mod glob;
 pub mod manifest;
 pub mod notify;
+pub mod process;
 pub mod registry;
 pub mod ssh;
 pub mod status;

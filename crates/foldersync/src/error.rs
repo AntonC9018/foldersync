@@ -82,6 +82,14 @@ pub enum SyncError {
         stderr_tail: Option<String>,
     },
 
+    /// External subprocess exceeded its execution deadline and was killed.
+    #[error("command timed out: {command} was terminated after {seconds}s{}", if *may_have_applied_changes { "; some changes may already have been applied" } else { "" })]
+    CommandTimedOut {
+        command: String,
+        seconds: u64,
+        may_have_applied_changes: bool,
+    },
+
     /// Local filesystem or process I/O error.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),

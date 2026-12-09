@@ -2,13 +2,23 @@
 //! plus a local-directory backend for deterministic integration testing.
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use walkdir::WalkDir;
 
 use crate::config::{Config, expand_path_buf};
 use crate::error::SyncError;
+use crate::process::{
+    WaitOutcome, deadline_after, drain_until_exit, output_with_timeout, timed_out,
+};
+
+/// Execution deadline for the reachability probe (`ssh host true`), covering connection setup.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Execution deadline for checked remote commands such as the listing `find`.
+const REMOTE_COMMAND_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// Transport endpoint for the control center.
 #[derive(Debug, Clone)]
@@ -113,19 +123,30 @@ impl RemoteTransport {
     }
 
     /// Returns `Ok(true)` if the control center is reachable, `Ok(false)` if unreachable, or
-    /// `Err` if launching the configured SSH executable failed (e.g. missing binary).
+    /// `Err` if launching the configured SSH executable failed (e.g. missing binary) or the probe
+    /// stalled past its execution deadline.
     pub fn is_online(&self) -> Result<bool, SyncError> {
         match self {
             Self::Local { home } => Ok(home.is_dir()),
             Self::Ssh { .. } => {
-                let status = self
+                let mut child = self
                     .base_ssh_command(5)
                     .arg("true")
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
-                    .status()?;
-                Ok(status.success())
+                    .spawn()?;
+                match drain_until_exit(
+                    &mut child,
+                    None,
+                    None,
+                    &mut Vec::new(),
+                    &mut Vec::new(),
+                    deadline_after(PROBE_TIMEOUT),
+                )? {
+                    WaitOutcome::Exited(status) => Ok(status.success()),
+                    WaitOutcome::TimedOut => Err(timed_out("ssh probe", PROBE_TIMEOUT, false)),
+                }
             }
         }
     }
@@ -145,20 +166,9 @@ impl RemoteTransport {
     pub fn list_remote_files(&self, rel_home: &str) -> Result<Vec<String>, SyncError> {
         validate_rel_home(rel_home)?;
         match self {
-            Self::Local { home } => {
-                let root = home.join(rel_home);
-                if root.is_dir() {
-                    list_local_files(&root)
-                } else {
-                    Ok(Vec::new())
-                }
-            }
+            Self::Local { home } => list_local_files(&home.join(rel_home)),
             Self::Ssh { .. } => {
-                let quoted = shell_quote(rel_home)?;
-                let script = format!(
-                    "dir=\"$HOME/\"{quoted}; [ -d \"$dir\" ] || exit 0; cd \"$dir\" && find . -mindepth 1 \\( -type f -o -type l \\) -print0"
-                );
-                let stdout = self.run_ssh_checked("ssh find", &script)?;
+                let stdout = self.run_ssh_checked("ssh find", &remote_listing_script(rel_home)?)?;
                 let mut files: Vec<String> = stdout
                     .split(|&b| b == 0)
                     .filter(|e| !e.is_empty())
@@ -227,11 +237,11 @@ impl RemoteTransport {
     }
 
     fn run_ssh_checked(&self, label: &str, script: &str) -> Result<Vec<u8>, SyncError> {
-        let out = self
-            .base_ssh_command(10)
-            .arg(script)
-            .stdin(Stdio::null())
-            .output()?;
+        let out = output_with_timeout(
+            self.base_ssh_command(10).arg(script),
+            label,
+            REMOTE_COMMAND_TIMEOUT,
+        )?;
         if !out.status.success() {
             return Err(SyncError::CommandFailed {
                 command: label.to_owned(),
@@ -283,9 +293,26 @@ impl RemoteTransport {
 
 /// Lists all regular files and symlinks inside `root` as sorted folder-relative paths,
 /// propagating directory traversal errors so an unreadable subtree is never silently omitted.
+///
+/// A genuinely absent `root` lists as empty. A `root` that cannot be inspected (for example
+/// because a parent directory is not searchable) or is not a directory is an error, never an
+/// empty folder.
 pub fn list_local_files(root: &Path) -> Result<Vec<String>, SyncError> {
-    if !root.is_dir() {
-        return Ok(Vec::new());
+    match fs::metadata(root) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            return Err(SyncError::Io(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                format!("cannot list {}: not a directory", root.display()),
+            )));
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => {
+            return Err(SyncError::Io(io::Error::new(
+                err.kind(),
+                format!("cannot access {}: {err}", root.display()),
+            )));
+        }
     }
     let mut files = Vec::new();
     for entry_res in WalkDir::new(root)
@@ -298,9 +325,8 @@ pub fn list_local_files(root: &Path) -> Result<Vec<String>, SyncError> {
             let p = err
                 .path()
                 .map_or_else(|| root.display().to_string(), |p| p.display().to_string());
-            SyncError::Io(std::io::Error::new(
-                err.io_error()
-                    .map_or(std::io::ErrorKind::Other, std::io::Error::kind),
+            SyncError::Io(io::Error::new(
+                err.io_error().map_or(io::ErrorKind::Other, io::Error::kind),
                 format!("cannot read {p}: {err}"),
             ))
         })?;
@@ -314,6 +340,27 @@ pub fn list_local_files(root: &Path) -> Result<Vec<String>, SyncError> {
     }
     files.sort();
     Ok(files)
+}
+
+/// Builds the remote listing script for `$HOME/<rel_home>`, mirroring [`list_local_files`]: an
+/// absent folder prints nothing, while an inaccessible or non-directory root fails. A missing
+/// `-d` result is attributed to absence only when the nearest existing ancestor is a searchable
+/// directory (otherwise `test` cannot tell "absent" from "permission denied").
+fn remote_listing_script(rel_home: &str) -> Result<String, SyncError> {
+    let quoted = shell_quote(rel_home)?;
+    Ok(format!(
+        concat!(
+            "dir=\"$HOME/\"{quoted}; ",
+            "if [ ! -d \"$dir\" ]; then ",
+            "p=\"$dir\"; ",
+            "while [ ! -e \"$p\" ] && [ ! -L \"$p\" ]; do p=$(dirname -- \"$p\"); done; ",
+            "if [ \"$p\" != \"$dir\" ] && [ -d \"$p\" ] && [ -x \"$p\" ]; then exit 0; fi; ",
+            "echo \"cannot access $dir\" >&2; exit 1; ",
+            "fi; ",
+            "cd \"$dir\" && find . -mindepth 1 \\( -type f -o -type l \\) -print0",
+        ),
+        quoted = quoted
+    ))
 }
 
 pub(crate) fn stderr_tail(bytes: &[u8]) -> Option<String> {
@@ -361,6 +408,8 @@ fn validate_rel_home(rel_home: &str) -> Result<(), SyncError> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
     use super::*;
 
     #[test]
@@ -383,6 +432,63 @@ mod tests {
                 .any(|a| a.contains("BatchMode=yes") && a.contains("IdentitiesOnly=yes"))
         );
         assert!(args.contains(&"-servercmd".to_owned()));
+    }
+
+    fn run_listing_script(home: &Path, rel_home: &str) -> std::process::Output {
+        Command::new("sh")
+            .arg("-c")
+            .arg(remote_listing_script(rel_home).unwrap())
+            .env("HOME", home)
+            .output()
+            .unwrap()
+    }
+
+    #[test]
+    fn listing_distinguishes_absent_root_from_inaccessible_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        fs::create_dir_all(home.join("present/sub")).unwrap();
+        fs::write(home.join("present/sub/a.txt"), "a").unwrap();
+        fs::create_dir(home.join("locked")).unwrap();
+        fs::create_dir(home.join("locked/inner")).unwrap();
+        fs::write(home.join("plain-file"), "x").unwrap();
+
+        let out = run_listing_script(home, "present");
+        assert!(out.status.success());
+        assert_eq!(out.stdout, b"./sub/a.txt\0");
+        assert_eq!(
+            list_local_files(&home.join("present")).unwrap(),
+            ["sub/a.txt"]
+        );
+
+        let out = run_listing_script(home, "missing/deeper");
+        assert!(out.status.success());
+        assert!(out.stdout.is_empty());
+        assert!(
+            list_local_files(&home.join("missing/deeper"))
+                .unwrap()
+                .is_empty()
+        );
+
+        assert!(!run_listing_script(home, "plain-file").status.success());
+        assert!(list_local_files(&home.join("plain-file")).is_err());
+
+        // Root may bypass permission bits; only assert the access-error case when they apply.
+        fs::set_permissions(home.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
+        let enforced = fs::metadata(home.join("locked/inner")).is_err();
+        let script_ok = run_listing_script(home, "locked/inner").status.success();
+        let local = list_local_files(&home.join("locked/inner"));
+        fs::set_permissions(home.join("locked"), fs::Permissions::from_mode(0o700)).unwrap();
+        if enforced {
+            assert!(
+                !script_ok,
+                "inaccessible remote root must not list as empty"
+            );
+            assert!(
+                local.is_err(),
+                "inaccessible local root must not list as empty"
+            );
+        }
     }
 
     #[test]
