@@ -35,14 +35,15 @@ pub fn summarize_tray(snapshot: &TraySnapshot, initialized: bool) -> TraySummary
     let mut has_problem = false;
     let mut waiting_count: usize = 0;
 
-    // 1. Lockdown pending rows (highest urgency).
+    // 1. Unfinished lockdown rows (highest urgency). Rows with an unknown status count too, so
+    //    the tray is never green while a lockdown is still running.
     if let Some(lockdown) = &snapshot.lockdown {
-        let pending = lockdown.pending_items();
-        if !pending.is_empty() {
+        let unfinished = lockdown.unfinished_items();
+        if !unfinished.is_empty() {
             critical = true;
-            waiting_count += pending.len();
-            lines.push(format!("Lockdown: {} pending item(s)", pending.len()));
-            for item in pending.iter().take(4) {
+            waiting_count += unfinished.len();
+            lines.push(format!("Lockdown: {} unfinished item(s)", unfinished.len()));
+            for item in unfinished.iter().take(4) {
                 lines.push(clip(
                     &format!("  {} ({})", item.id, item.kind_label()),
                     MAX_LINE_WIDTH,
@@ -266,7 +267,7 @@ pub fn folder_status_lines(folder: &FolderStatus) -> Vec<String> {
     lines
 }
 
-/// Detail lines for one pending lockdown row.
+/// Detail lines for one unfinished lockdown row.
 #[must_use]
 pub fn lockdown_item_detail_lines(item: &LockdownItem, default_host: Option<&str>) -> Vec<String> {
     let mut lines = Vec::new();
@@ -416,5 +417,37 @@ mod tests {
         let red = summarize_tray(&red_snap, true);
         assert_eq!(red.color, BadgeColor::Red);
         assert_eq!(red.total_waiting, 3);
+    }
+
+    #[test]
+    fn unfinished_lockdown_row_with_unknown_status_is_never_green() {
+        let lockdown = LockdownStatus {
+            host: Some("cc".to_owned()),
+            started_at: Some(10),
+            items: vec![LockdownItem {
+                id: "ms/account".to_owned(),
+                plugin: "microsoft".to_owned(),
+                host: None,
+                status: LockdownItemStatus::Other("retrying".to_owned()),
+                reason: None,
+                steps: None,
+                url: None,
+                confirmed: false,
+                confirmed_at: None,
+                extra: BTreeMap::new(),
+            }],
+            extra: BTreeMap::new(),
+        };
+        assert!(lockdown.pending_items().is_empty());
+        let summary = summarize_tray(
+            &TraySnapshot {
+                lockdown: Some(lockdown),
+                ..TraySnapshot::default()
+            },
+            true,
+        );
+        assert_eq!(summary.color, BadgeColor::Red);
+        assert_eq!(summary.total_waiting, 1);
+        assert!(summary.tooltip_lines[1].contains("ms/account (retrying)"));
     }
 }

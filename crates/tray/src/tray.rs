@@ -190,6 +190,12 @@ impl SharedTray {
                 TrayEvent::OpenUrl(url.to_owned()),
             ));
         }
+        if !item.is_pending() {
+            // Only `manual` and `failed` rows can be confirmed; anything else is still being
+            // worked on by lockdown itself.
+            items.push(label_item("Waiting for lockdown to resolve this row"));
+            return items;
+        }
         items.push(action_item(
             "Done",
             true,
@@ -404,13 +410,16 @@ impl ksni::Tray for SharedTray {
         let mut items: Vec<MenuItem<Self>> = Vec::new();
         let mut any_waiting = false;
 
-        // 1. Lockdown pending rows.
+        // 1. Unfinished lockdown rows, including unknown statuses that cannot be confirmed here.
         if let Some(lockdown) = &self.snapshot.lockdown {
-            let pending = lockdown.pending_items();
-            if !pending.is_empty() {
+            let unfinished = lockdown.unfinished_items();
+            if !unfinished.is_empty() {
                 any_waiting = true;
-                items.push(label_item(&format!("Lockdown pending ({})", pending.len())));
-                for row in pending {
+                items.push(label_item(&format!(
+                    "Lockdown unfinished ({})",
+                    unfinished.len()
+                )));
+                for row in unfinished {
                     let title = clip(
                         &format!("{} ({})", row.id, row.kind_label()),
                         MAX_LINE_WIDTH,

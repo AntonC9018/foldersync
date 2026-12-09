@@ -533,7 +533,10 @@ mod tests {
         }
         assert_eq!(attempts, 1);
         assert_eq!(titles(&queue), ["a", "b", "c", "d"]);
-        assert_eq!(queue.wait_budget(soon), Some(RETRY_INTERVAL - Duration::from_secs(1)));
+        assert_eq!(
+            queue.wait_budget(soon),
+            Some(RETRY_INTERVAL - Duration::from_secs(1))
+        );
 
         // Once the backoff expires the whole backlog is delivered in one pass.
         let due = start + RETRY_INTERVAL;
@@ -555,7 +558,10 @@ mod tests {
         }
         assert_eq!(queue.pending.len(), MAX_PENDING);
         assert_eq!(queue.pending[0].title, "1");
-        assert_eq!(queue.pending[MAX_PENDING - 1].title, MAX_PENDING.to_string());
+        assert_eq!(
+            queue.pending[MAX_PENDING - 1].title,
+            MAX_PENDING.to_string()
+        );
     }
 
     #[test]

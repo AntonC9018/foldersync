@@ -104,6 +104,13 @@ impl LockdownItem {
             )
     }
 
+    /// True while this row keeps the lockdown unfinished: neither revoked nor confirmed,
+    /// including statuses this tray does not know (which the user cannot confirm from here).
+    #[must_use]
+    pub fn is_unfinished(&self) -> bool {
+        !self.confirmed && self.status != LockdownItemStatus::Revoked
+    }
+
     /// Returns a validated `http://` or `https://` URL safe to hand to a browser opener.
     #[must_use]
     pub fn safe_url(&self) -> Option<&str> {
@@ -155,12 +162,17 @@ impl LockdownStatus {
         self.items.iter().filter(|i| i.is_pending()).collect()
     }
 
+    /// Returns every row that keeps the lockdown unfinished: pending rows plus unconfirmed rows
+    /// with an unknown status.
+    #[must_use]
+    pub fn unfinished_items(&self) -> Vec<&LockdownItem> {
+        self.items.iter().filter(|i| i.is_unfinished()).collect()
+    }
+
     /// True only when EVERY row has been revoked or confirmed (including unknown statuses).
     #[must_use]
     pub fn is_finished(&self) -> bool {
-        self.items
-            .iter()
-            .all(|i| i.confirmed || i.status == LockdownItemStatus::Revoked)
+        !self.items.iter().any(LockdownItem::is_unfinished)
     }
 }
 
@@ -416,5 +428,11 @@ mod tests {
         let after_b = confirm_item(&path, "openrouter/key", Some("host-b"), None).unwrap();
         assert!(after_b.pending_items().is_empty());
         assert!(!after_b.is_finished());
+        let unfinished: Vec<_> = after_b
+            .unfinished_items()
+            .iter()
+            .map(|i| i.kind_label())
+            .collect();
+        assert_eq!(unfinished, ["retrying"]);
     }
 }
