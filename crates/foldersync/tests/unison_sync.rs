@@ -846,9 +846,7 @@ fn manifest_rename_keeps_enrollment_and_discarded_backups_and_requires_re_enroll
     );
 
     let (tmp, laptop_home, server_home, cfg) = setup_env();
-    let unison_dir = tmp.path().join("unison_home");
     let state_dir = tmp.path().join("state");
-    let bin = env!("CARGO_BIN_EXE_foldersync");
 
     let folder = laptop_home.join("apps/RenameMe");
     fs::create_dir_all(folder.join("data")).unwrap();
@@ -858,40 +856,15 @@ fn manifest_rename_keeps_enrollment_and_discarded_backups_and_requires_re_enroll
     }
     fs::write(folder.join("data/conflict.txt"), "base\n").unwrap();
 
-    let cfg_path = tmp.path().join("config.toml");
-    fs::write(&cfg_path, toml::to_string(&cfg).unwrap()).unwrap();
-    let run_cli = |args: &[&str]| {
-        let mut cmd = Command::new(bin);
-        for (k, _) in std::env::vars_os() {
-            if k.as_encoded_bytes().starts_with(b"FOLDERSYNC_") {
-                cmd.env_remove(k);
-            }
-        }
-        cmd.arg("--config")
-            .arg(&cfg_path)
-            .args(args)
-            .env("HOME", &laptop_home)
-            .env("UNISON", &unison_dir)
-            .output()
-            .expect("spawn foldersync")
-    };
-    let assert_ok = |out: &std::process::Output| {
-        assert!(
-            out.status.success(),
-            "stdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-    };
+    let cli = FoldersyncCli::new(&tmp, &laptop_home, &cfg);
 
-    assert_ok(&run_cli(&["enroll", folder.to_str().unwrap()]));
+    cli.run_ok(&["enroll", folder.to_str().unwrap()]);
     let remote_folder = server_home.join("apps/RenameMe");
 
     // Produce a discarded laptop copy under the original ID.
     fs::write(folder.join("data/conflict.txt"), "laptop edit\n").unwrap();
     fs::write(remote_folder.join("data/conflict.txt"), "server wins\n").unwrap();
-    let conflict_sync = run_cli(&["sync", "--no-notify", "--json"]);
-    assert_ok(&conflict_sync);
+    cli.run_ok(&["sync", "--no-notify", "--json"]);
     let old_backups = state_dir
         .join("discarded")
         .join(folder_storage_key("Before"));
@@ -900,7 +873,7 @@ fn manifest_rename_keeps_enrollment_and_discarded_backups_and_requires_re_enroll
     // Renaming an enrolled folder in its manifest must not let plain `enroll` overwrite the
     // control center's copy.
     fs::write(folder.join(MANIFEST_FILE), "name = \"After\"\n").unwrap();
-    let plain = run_cli(&["enroll", folder.to_str().unwrap()]);
+    let plain = cli.run(&["enroll", folder.to_str().unwrap()]);
     assert!(!plain.status.success());
     assert!(
         String::from_utf8_lossy(&plain.stderr).contains("--re-enroll"),
@@ -913,7 +886,7 @@ fn manifest_rename_keeps_enrollment_and_discarded_backups_and_requires_re_enroll
     );
 
     // Sync auto-accepts the rename and migrates enrollment, conflicts, and backups.
-    assert_ok(&run_cli(&["sync", "--no-notify", "--json"]));
+    cli.run_ok(&["sync", "--no-notify", "--json"]);
     let new_backups = state_dir
         .join("discarded")
         .join(folder_storage_key("After"));
@@ -933,7 +906,7 @@ fn manifest_rename_keeps_enrollment_and_discarded_backups_and_requires_re_enroll
 
     // After a clean apply clears the conflict record, the backup is still found by its new ID.
     fs::write(folder.join("data/f0.txt"), "changed\n").unwrap();
-    assert_ok(&run_cli(&["sync", "--no-notify", "--json"]));
+    cli.run_ok(&["sync", "--no-notify", "--json"]);
     assert!(
         FolderState::load(&state_dir, "After")
             .unwrap()
@@ -941,17 +914,127 @@ fn manifest_rename_keeps_enrollment_and_discarded_backups_and_requires_re_enroll
             .conflicts
             .is_empty()
     );
-    let diff = run_cli(&[
+    let diff = cli.run_ok(&[
         "diff-discarded",
         "After",
         "data/conflict.txt",
         "--print-files",
     ]);
-    assert_ok(&diff);
     let diff_files: Vec<String> = serde_json::from_slice(&diff.stdout).unwrap();
     assert!(
         fs::read_to_string(&diff_files[0])
             .unwrap()
             .contains("-laptop edit")
     );
+}
+
+/// Runs the `foldersync` binary against an isolated config, laptop home, and Unison directory.
+struct FoldersyncCli {
+    cfg_path: PathBuf,
+    home: PathBuf,
+    unison_dir: PathBuf,
+}
+
+impl FoldersyncCli {
+    fn new(tmp: &tempfile::TempDir, laptop_home: &std::path::Path, cfg: &Config) -> Self {
+        let cfg_path = tmp.path().join("config.toml");
+        fs::write(&cfg_path, toml::to_string(cfg).unwrap()).unwrap();
+        Self {
+            cfg_path,
+            home: laptop_home.to_path_buf(),
+            unison_dir: tmp.path().join("unison_home"),
+        }
+    }
+
+    fn run(&self, args: &[&str]) -> std::process::Output {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_foldersync"));
+        scrub_foldersync_env(&mut cmd);
+        cmd.arg("--config")
+            .arg(&self.cfg_path)
+            .args(args)
+            .env("HOME", &self.home)
+            .env("UNISON", &self.unison_dir)
+            .output()
+            .expect("spawn foldersync")
+    }
+
+    fn run_ok(&self, args: &[&str]) -> std::process::Output {
+        let out = self.run(args);
+        assert!(
+            out.status.success(),
+            "foldersync {args:?} failed\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    }
+
+    /// Runs a command that must fail and returns its combined stdout and stderr.
+    fn run_err(&self, args: &[&str]) -> String {
+        let out = self.run(args);
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !out.status.success(),
+            "foldersync {args:?} succeeded: {text}"
+        );
+        text
+    }
+}
+
+#[test]
+fn symlinked_manifest_is_never_trusted() {
+    assert!(
+        unison_available(),
+        "unison must be available in PATH for foldersync integration tests"
+    );
+
+    let (tmp, laptop_home, server_home, cfg) = setup_env();
+    let cli = FoldersyncCli::new(&tmp, &laptop_home, &cfg);
+    let manifest_text =
+        "[[secret]]\nname = \"token\"\npaths = [\"token.txt\"]\nplugin = \"file\"\n";
+
+    // A symlinked manifest is refused by discovery, accept, and enroll.
+    let linked = laptop_home.join("apps/Linked");
+    fs::create_dir_all(&linked).unwrap();
+    fs::write(linked.join("policy.toml"), manifest_text).unwrap();
+    std::os::unix::fs::symlink("policy.toml", linked.join(MANIFEST_FILE)).unwrap();
+    let linked_arg = linked.to_str().unwrap();
+    for args in [
+        vec!["discover"],
+        vec!["accept", linked_arg],
+        vec!["enroll", linked_arg],
+    ] {
+        let text = cli.run_err(&args);
+        assert!(text.contains("must be a regular file"), "{args:?}: {text}");
+    }
+    fs::remove_dir_all(&linked).unwrap();
+
+    // An enrolled folder whose manifest is later swapped for a symlink to a synced file with the
+    // same content (and hence the accepted hash) must stop syncing, so the control center cannot
+    // rewrite the trusted rules through that file.
+    let folder = laptop_home.join("apps/Policy");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join(MANIFEST_FILE), manifest_text).unwrap();
+    fs::write(folder.join("policy.toml"), manifest_text).unwrap();
+    fs::write(folder.join("token.txt"), "LAPTOP-ONLY-SECRET\n").unwrap();
+    cli.run_ok(&["enroll", folder.to_str().unwrap()]);
+    let remote_folder = server_home.join("apps/Policy");
+    assert!(remote_folder.join("policy.toml").is_file());
+    assert!(!remote_folder.join("token.txt").exists());
+
+    fs::remove_file(folder.join(MANIFEST_FILE)).unwrap();
+    std::os::unix::fs::symlink("policy.toml", folder.join(MANIFEST_FILE)).unwrap();
+    fs::write(remote_folder.join("policy.toml"), "exclude = []\n").unwrap();
+    let text = cli.run_err(&["sync", "--no-notify", "--json"]);
+    assert!(text.contains("must be a regular file"), "{text}");
+    assert_eq!(
+        fs::read_to_string(folder.join("policy.toml")).unwrap(),
+        manifest_text,
+        "a refused sync must not pull the server's edit"
+    );
+    assert!(!remote_folder.join("token.txt").exists());
 }

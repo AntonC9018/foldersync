@@ -66,7 +66,8 @@ pub struct SyncRunReport {
 fn prepare_acceptance(cfg: &Config, folder_path: &Path) -> Result<AcceptedManifest, SyncError> {
     let canon = realpath_lossy(folder_path);
     let manifest_path = canon.join(MANIFEST_FILE);
-    if !manifest_path.is_file() {
+    // Any entry counts as present; `ValidatedManifest::load_file` refuses non-regular ones.
+    if fs::symlink_metadata(&manifest_path).is_err() {
         return Err(SyncError::refused(format!(
             "no {MANIFEST_FILE} found in {}",
             canon.display()

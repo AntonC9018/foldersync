@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -161,8 +162,13 @@ pub struct ValidatedManifest {
 
 impl ValidatedManifest {
     /// Loads, parses, and validates `.sync.toml` from `manifest_path`.
+    ///
+    /// The manifest must be a regular file. A symlink could point at an ordinary synced file
+    /// that the untrusted control center may rewrite, which would turn its edits into trusted
+    /// manifest changes. The file is opened with `O_NOFOLLOW` and checked through the opened
+    /// handle, so the check and the read see the same file.
     pub fn load_file(manifest_path: &Path) -> Result<Self, SyncError> {
-        let content = fs::read_to_string(manifest_path)?;
+        let content = read_regular_file(manifest_path)?;
         Self::parse_str(&content, manifest_path)
     }
 
@@ -468,6 +474,32 @@ fn validate_plugin_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Reads `path` as UTF-8, refusing symlinks and anything that is not a regular file.
+fn read_regular_file(path: &Path) -> Result<String, SyncError> {
+    use rustix::fs::{Mode, OFlags};
+
+    let not_regular = || {
+        SyncError::manifest(
+            path,
+            format!("{MANIFEST_FILE} must be a regular file, not a symlink or special file"),
+        )
+    };
+    // `O_NONBLOCK` keeps a FIFO planted as the manifest from blocking the open.
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let fd = match rustix::fs::open(path, flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::LOOP) => return Err(not_regular()),
+        Err(err) => return Err(std::io::Error::from(err).into()),
+    };
+    let mut file = fs::File::from(fd);
+    if !file.metadata()?.is_file() {
+        return Err(not_regular());
+    }
+    let mut content = String::new();
+    file.read_to_string(&mut content)?;
+    Ok(content)
+}
+
 #[must_use]
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
@@ -482,6 +514,39 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn load_file_refuses_symlinked_and_special_manifests() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("policy.toml");
+        fs::write(&target, "exclude = []\n").unwrap();
+
+        let regular = tmp.path().join("regular.toml");
+        fs::write(&regular, "exclude = []\n").unwrap();
+        assert!(ValidatedManifest::load_file(&regular).is_ok());
+
+        let link = tmp.path().join(MANIFEST_FILE);
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = ValidatedManifest::load_file(&link).unwrap_err().to_string();
+        assert!(err.contains("must be a regular file"), "{err}");
+
+        let dir = tmp.path().join("dir.toml");
+        fs::create_dir(&dir).unwrap();
+        let err = ValidatedManifest::load_file(&dir).unwrap_err().to_string();
+        assert!(err.contains("must be a regular file"), "{err}");
+
+        let fifo = tmp.path().join("fifo.toml");
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+            0,
+        )
+        .unwrap();
+        let err = ValidatedManifest::load_file(&fifo).unwrap_err().to_string();
+        assert!(err.contains("must be a regular file"), "{err}");
+    }
 
     #[test]
     fn parses_design_doc_manifest_and_resolves_secret_precedence() {
