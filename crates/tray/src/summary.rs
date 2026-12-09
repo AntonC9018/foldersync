@@ -328,6 +328,7 @@ mod tests {
                 missing_delivered_secrets: BTreeMap::new(),
                 delivered_check_errors: BTreeMap::new(),
                 snapshot_errors: Vec::new(),
+                discovery_error: None,
             }),
             ..TraySnapshot::default()
         };
@@ -385,6 +386,7 @@ mod tests {
                 missing_delivered_secrets: BTreeMap::new(),
                 delivered_check_errors: BTreeMap::new(),
                 snapshot_errors: Vec::new(),
+                discovery_error: None,
             }),
             ..TraySnapshot::default()
         };

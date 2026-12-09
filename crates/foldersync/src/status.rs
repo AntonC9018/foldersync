@@ -9,7 +9,7 @@ use review_view::{ensure_private_dir, write_private_file};
 use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{Config, expand_tilde, folder_storage_key};
+use crate::config::{Config, HostRole, expand_tilde, folder_storage_key};
 use crate::discovery::discover_folders_with_known;
 use crate::error::SyncError;
 use crate::manifest::{MANIFEST_FILE, ValidatedManifest};
@@ -331,6 +331,9 @@ pub struct FoldersyncStatusReport {
     /// Corrupted or unreadable accepted-manifest snapshot diagnostics.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub snapshot_errors: Vec<String>,
+    /// Discovery failure when walking configured roots, even if cached folders are still usable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovery_error: Option<String>,
 }
 
 const fn default_true() -> bool {
@@ -403,13 +406,17 @@ pub fn read_status(
     }
     // Skip walking all configured roots on `--local-only` (used by 60s tray polls); use accepted
     // snapshots + cached registry instead so periodic polls remain lightweight.
-    if !local_only
-        && !cfg.roots.is_empty()
-        && let Ok(discovered) =
-            discover_folders_with_known(&cfg.expanded_roots(), &known_ids_by_path)
-    {
-        for f in discovered {
-            folder_map.entry(f.id).or_insert((f.path, f.rel_home));
+    let mut discovery_error = None;
+    if !local_only && !cfg.roots.is_empty() {
+        match discover_folders_with_known(&cfg.expanded_roots(), &known_ids_by_path) {
+            Ok(discovered) => {
+                for f in discovered {
+                    folder_map.entry(f.id).or_insert((f.path, f.rel_home));
+                }
+            }
+            // Keep using cached folders, but surface the failure so a malformed manifest is not
+            // hidden behind an otherwise successful status run.
+            Err(err) => discovery_error = Some(err.to_string()),
         }
     }
     if let Ok(reg) = Registry::load(&cache_dir) {
@@ -536,65 +543,86 @@ pub fn read_status(
     let mut delivered_check_errors: BTreeMap<String, String> = BTreeMap::new();
     let delivered_by_host = cfg.all_delivered_secrets()?;
     for (host, items) in delivered_by_host {
-        if host == local_host || host == "laptop" {
-            let mut missing = Vec::new();
-            for item in items {
-                let target = expand_tilde(&item.path);
-                match fs::symlink_metadata(&target) {
-                    Ok(_) => {}
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                        missing.push(MissingSecret {
-                            id: item.id,
-                            host: host.clone(),
-                            kind: MissingSecretKind::DeliveredFile,
-                            folder: None,
-                            expected_paths: vec![item.path],
-                        });
-                    }
-                    Err(err) => {
-                        delivered_check_errors.insert(host.clone(), err.to_string());
-                    }
-                }
-            }
-            if !missing.is_empty() {
-                missing_delivered_secrets.insert(host, missing);
-            }
-        } else if host == remote_host || host == "control-center" {
-            if live_remote_reachable && let Some(tr) = &transport {
-                let paths: Vec<String> = items.iter().map(|i| i.path.clone()).collect();
-                match tr.check_remote_paths(&paths) {
-                    Ok(exists_vec) => {
-                        let missing: Vec<MissingSecret> = items
-                            .into_iter()
-                            .zip(exists_vec)
-                            .filter_map(|(item, present)| {
-                                (!present).then(|| MissingSecret {
-                                    id: item.id,
-                                    host: host.clone(),
-                                    kind: MissingSecretKind::DeliveredFile,
-                                    folder: None,
-                                    expected_paths: vec![item.path],
-                                })
-                            })
-                            .collect();
-                        if !missing.is_empty() {
-                            missing_delivered_secrets.insert(host, missing);
+        match cfg.host_role(&host) {
+            Some(HostRole::Local) => {
+                let mut missing = Vec::new();
+                for item in &items {
+                    let target = expand_tilde(&item.path);
+                    // Follow symlinks: a dangling delivered-secret link is missing, while a
+                    // permission error stays a check failure rather than a missing credential.
+                    match fs::metadata(&target) {
+                        Ok(_) => {}
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            missing.push(MissingSecret {
+                                id: item.id.clone(),
+                                host: host.clone(),
+                                kind: MissingSecretKind::DeliveredFile,
+                                folder: None,
+                                expected_paths: vec![item.path.clone()],
+                            });
+                        }
+                        Err(err) => {
+                            delivered_check_errors.insert(host.clone(), err.to_string());
                         }
                     }
-                    Err(err) => {
-                        delivered_check_errors.insert(host, err.detail());
-                    }
                 }
-            } else if local_only && let Some(cache) = &cached_remote {
-                if let Some(cached_missing) = cache.delivered_missing_secrets.get(&host)
-                    && !cached_missing.is_empty()
-                {
-                    missing_delivered_secrets.insert(host.clone(), cached_missing.clone());
-                }
-                if let Some(cached_err) = cache.delivered_check_errors.get(&host) {
-                    delivered_check_errors.insert(host, cached_err.clone());
+                if !missing.is_empty() {
+                    missing_delivered_secrets.insert(host, missing);
                 }
             }
+            Some(HostRole::Remote) => {
+                if live_remote_reachable && let Some(tr) = &transport {
+                    let paths: Vec<String> = items.iter().map(|i| i.path.clone()).collect();
+                    match tr.check_remote_paths(&paths) {
+                        Ok(exists_vec) => {
+                            let missing: Vec<MissingSecret> = items
+                                .into_iter()
+                                .zip(exists_vec)
+                                .filter_map(|(item, present)| {
+                                    (!present).then(|| MissingSecret {
+                                        id: item.id,
+                                        host: host.clone(),
+                                        kind: MissingSecretKind::DeliveredFile,
+                                        folder: None,
+                                        expected_paths: vec![item.path],
+                                    })
+                                })
+                                .collect();
+                            if !missing.is_empty() {
+                                missing_delivered_secrets.insert(host, missing);
+                            }
+                        }
+                        Err(err) => {
+                            delivered_check_errors.insert(host, err.detail());
+                        }
+                    }
+                } else if local_only && let Some(cache) = &cached_remote {
+                    // Replay only warnings that still describe a configured credential; an item
+                    // whose ID or path changed stays unchecked until the next live probe.
+                    if let Some(cached_missing) = cache.delivered_missing_secrets.get(&host) {
+                        let configured: HashSet<(&str, &str)> = items
+                            .iter()
+                            .map(|item| (item.id.as_str(), item.path.as_str()))
+                            .collect();
+                        let missing: Vec<MissingSecret> = cached_missing
+                            .iter()
+                            .filter(|secret| {
+                                secret.expected_paths.iter().any(|path| {
+                                    configured.contains(&(secret.id.as_str(), path.as_str()))
+                                })
+                            })
+                            .cloned()
+                            .collect();
+                        if !missing.is_empty() {
+                            missing_delivered_secrets.insert(host.clone(), missing);
+                        }
+                    }
+                    if let Some(cached_err) = cache.delivered_check_errors.get(&host) {
+                        delivered_check_errors.insert(host, cached_err.clone());
+                    }
+                }
+            }
+            None => {}
         }
     }
 
@@ -621,7 +649,7 @@ pub fn read_status(
             let mut cached_delivered_missing = BTreeMap::new();
             let mut cached_delivered_errors = BTreeMap::new();
             for (h, err) in &delivered_check_errors {
-                if h.as_str() == remote_host || h.as_str() == "control-center" {
+                if cfg.host_role(h) == Some(HostRole::Remote) {
                     if let Some(prev_list) = prev.delivered_missing_secrets.get(h)
                         && !prev_list.is_empty()
                     {
@@ -631,7 +659,7 @@ pub fn read_status(
                 }
             }
             for (h, list) in &missing_delivered_secrets {
-                if (h.as_str() == remote_host || h.as_str() == "control-center")
+                if cfg.host_role(h) == Some(HostRole::Remote)
                     && !cached_delivered_errors.contains_key(h)
                 {
                     cached_delivered_missing.insert(h.clone(), list.clone());
@@ -662,6 +690,7 @@ pub fn read_status(
         missing_delivered_secrets,
         delivered_check_errors,
         snapshot_errors,
+        discovery_error,
     })
 }
 
@@ -712,6 +741,9 @@ pub fn format_status_lines(report: &FoldersyncStatusReport) -> Vec<String> {
     ));
     for err in &report.snapshot_errors {
         lines.push(format!("  snapshot error: {err}"));
+    }
+    if let Some(err) = &report.discovery_error {
+        lines.push(format!("  discovery error: {err}"));
     }
     if report.folders.is_empty() {
         lines.push("No folders discovered or enrolled.".to_owned());
@@ -783,6 +815,17 @@ pub fn format_status_lines(report: &FoldersyncStatusReport) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::DeliveredSecret;
+
+    fn test_config(state_dir: &Path) -> Config {
+        Config {
+            local_host_name: "laptop".to_owned(),
+            remote_host_name: Some("control-center".to_owned()),
+            state_dir: Some(state_dir.to_path_buf()),
+            cache_dir: Some(state_dir.join("cache")),
+            ..Config::default()
+        }
+    }
 
     #[test]
     fn older_reachability_observation_never_overwrites_a_newer_one() {
@@ -864,5 +907,95 @@ plugin = "microsoft"
         let missing = missing_secrets_for_files(&m, &files, "app", "laptop");
         assert_eq!(missing.len(), 1);
         assert_eq!(missing[0].id, "app/generic");
+    }
+
+    #[test]
+    fn dangling_delivered_secret_symlink_reports_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let link = tmp.path().join("dangling-token");
+        std::os::unix::fs::symlink(tmp.path().join("missing-target"), &link).unwrap();
+
+        let mut cfg = test_config(&tmp.path().join("state"));
+        cfg.delivered_secrets.insert(
+            "laptop".to_owned(),
+            vec![DeliveredSecret {
+                id: "github".to_owned(),
+                path: link.to_string_lossy().into_owned(),
+            }],
+        );
+
+        let report = read_status(&cfg, &[], true).unwrap();
+        assert_eq!(report.missing_delivered_secrets["laptop"][0].id, "github");
+        assert!(report.delivered_check_errors.is_empty());
+    }
+
+    #[test]
+    fn cached_delivered_warnings_must_match_the_current_inventory_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let current_path = tmp.path().join("new-token");
+        let mut cfg = test_config(&state_dir);
+        cfg.delivered_secrets.insert(
+            "control-center".to_owned(),
+            vec![DeliveredSecret {
+                id: "github".to_owned(),
+                path: current_path.to_string_lossy().into_owned(),
+            }],
+        );
+
+        let cached = |path: &str| RemoteStatusCache {
+            checked_at: now_unix(),
+            remote_reachable: true,
+            delivered_missing_secrets: BTreeMap::from([(
+                "control-center".to_owned(),
+                vec![MissingSecret {
+                    id: "github".to_owned(),
+                    host: "control-center".to_owned(),
+                    kind: MissingSecretKind::DeliveredFile,
+                    folder: None,
+                    expected_paths: vec![path.to_owned()],
+                }],
+            )]),
+            ..RemoteStatusCache::default()
+        };
+
+        // A stale warning for a path that is no longer configured stays unreported.
+        cached("/old/token")
+            .save_locked(&cfg.resolved_state_dir())
+            .unwrap();
+        let report = read_status(&cfg, &[], true).unwrap();
+        assert!(report.missing_delivered_secrets.is_empty());
+
+        // The same warning is replayed while the configured path still matches.
+        cached(&current_path.to_string_lossy())
+            .save_locked(&cfg.resolved_state_dir())
+            .unwrap();
+        let report = read_status(&cfg, &[], true).unwrap();
+        assert_eq!(
+            report.missing_delivered_secrets["control-center"][0].id,
+            "github"
+        );
+    }
+
+    #[test]
+    fn discovery_errors_are_reported_for_a_fresh_setup_with_a_malformed_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let roots = tmp.path().join("roots");
+        let good = roots.join("good");
+        let bad = roots.join("bad");
+        fs::create_dir_all(&good).unwrap();
+        fs::create_dir_all(&bad).unwrap();
+        fs::write(good.join(MANIFEST_FILE), "exclude = []\n").unwrap();
+        fs::write(bad.join(MANIFEST_FILE), "not = valid = toml\n").unwrap();
+
+        let mut cfg = test_config(&tmp.path().join("state"));
+        cfg.roots = vec![roots];
+
+        let report = read_status(&cfg, &[], false).unwrap();
+        let err = report
+            .discovery_error
+            .expect("discovery error must surface");
+        assert!(err.contains(MANIFEST_FILE), "{err}");
     }
 }

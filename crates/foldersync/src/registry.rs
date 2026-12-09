@@ -201,7 +201,23 @@ impl AcceptedManifest {
                 .map_err(|e| e.to_string())
                 .and_then(|text| serde_json::from_str::<Self>(&text).map_err(|e| e.to_string()))
             {
-                Ok(parsed) => valid.push(parsed),
+                Ok(parsed) => {
+                    // Point lookups derive the filename from `folder_id`; a snapshot stored under
+                    // another name would be visible here but invisible to `load`. Reject it so
+                    // strict callers refuse and lenient callers ignore the stray file.
+                    let expected = Self::file_path(state_dir, &parsed.folder_id);
+                    if path == expected {
+                        valid.push(parsed);
+                    } else {
+                        let msg = format!(
+                            "snapshot for folder ID '{}' is stored as {} instead of {}",
+                            parsed.folder_id,
+                            path.display(),
+                            expected.display()
+                        );
+                        errors.push((path, msg));
+                    }
+                }
                 Err(msg) => errors.push((path, msg)),
             }
         }
@@ -327,6 +343,40 @@ mod tests {
         assert_eq!(all.len(), 2);
         assert!(all.iter().any(|m| m.folder_id == "renamed"));
         assert!(!all.iter().any(|m| m.folder_id == "app"));
+    }
+
+    #[test]
+    fn rejects_valid_snapshots_stored_under_a_mismatched_filename() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let folder = tmp.path().join("app");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join(MANIFEST_FILE), "exclude = []\n").unwrap();
+        let validated = ValidatedManifest::load_file(&folder.join(MANIFEST_FILE)).unwrap();
+
+        AcceptedManifest {
+            folder_id: "app".to_owned(),
+            path: folder,
+            rel_home: "app".to_owned(),
+            manifest_sha256: validated.sha256,
+            accepted_at: now_unix(),
+            manifest: validated.raw,
+        }
+        .save(&state)
+        .unwrap();
+
+        let wrong = AcceptedManifest::dir(&state).join("stray.json");
+        fs::rename(AcceptedManifest::file_path(&state, "app"), &wrong).unwrap();
+
+        let (valid, errors) = AcceptedManifest::load_all_lenient(&state).unwrap();
+        assert!(valid.is_empty());
+        assert_eq!(errors.len(), 1);
+        assert!(
+            errors[0].1.contains("stray.json"),
+            "unexpected error: {}",
+            errors[0].1
+        );
+        assert!(AcceptedManifest::load_all(&state).is_err());
     }
 
     #[test]
