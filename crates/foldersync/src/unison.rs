@@ -9,9 +9,9 @@
 //! aborts on that same process so no TOCTOU drift can occur between plan and apply.
 
 use std::ffi::OsString;
-use std::io::{Read as _, Write as _};
+use std::io::Write as _;
 use std::path::Path;
-use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Output, Stdio};
+use std::process::{ChildStderr, ChildStdin, ChildStdout, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -19,7 +19,10 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde::{Deserialize, Serialize};
 
 use crate::error::SyncError;
-use crate::process::{WaitOutcome, deadline_after, drain_until_exit, timed_out};
+use crate::process::{
+    Capture, CaptureLimit, DIAGNOSTIC_TAIL, MAX_PARSED_OUTPUT, SupervisedChild, deadline_after,
+    drain_until_exit, read_retrying,
+};
 use crate::ssh::{RemoteTransport, stderr_tail};
 
 const PLAN_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
@@ -28,7 +31,7 @@ const PLAN_OVERALL_TIMEOUT: Duration = Duration::from_secs(40 * 60);
 /// Deadline from approval (or from launch, for enrollment) until Unison exits. Unison prints
 /// nothing while copying under `-dumbtty`, so this bounds total propagation rather than idleness.
 const PROPAGATION_TIMEOUT: Duration = Duration::from_secs(4 * 60 * 60);
-const MAX_PLAN_BYTES: usize = 64 * 1024 * 1024;
+const MAX_PLAN_BYTES: usize = MAX_PARSED_OUTPUT;
 const PROMPT_IDLE_MS: i64 = 150;
 const UNEXPECTED_PROMPT_IDLE: Duration = Duration::from_secs(3);
 
@@ -218,15 +221,15 @@ where
         cmd.arg("-ignore").arg(ignore);
     }
 
-    let mut child = cmd
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+    let mut child = SupervisedChild::spawn(
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )?;
 
-    let mut stdin = child.stdin.take();
-    let mut stdout = child.stdout.take().expect("stdout piped");
-    let mut stderr = child.stderr.take().expect("stderr piped");
+    let mut stdin = child.take_stdin();
+    let mut stdout = child.take_stdout().expect("stdout piped");
+    let mut stderr = child.take_stderr().expect("stderr piped");
 
     let mut stdout_buf = Vec::new();
     let mut stderr_buf = Vec::new();
@@ -256,19 +259,15 @@ where
             drop(stdin);
             drop(stdout);
             // Stdout is closed, but stderr and the process itself stay under the plan deadline.
-            let status = match drain_until_exit(
-                &mut child,
-                None,
+            let mut out = Capture::new(None, stdout_buf, CaptureLimit::Tail(DIAGNOSTIC_TAIL));
+            let mut err = Capture::new(
                 Some(stderr),
-                &mut stdout_buf,
-                &mut stderr_buf,
-                plan_deadline,
-            )? {
-                WaitOutcome::Exited(status) => status,
-                WaitOutcome::TimedOut => {
-                    return Err(timed_out(unison_cmd, PLAN_OVERALL_TIMEOUT, false));
-                }
-            };
+                stderr_buf,
+                CaptureLimit::Tail(DIAGNOSTIC_TAIL),
+            );
+            let status = drain_until_exit(&mut child, &mut out, &mut err, plan_deadline)?
+                .into_status(unison_cmd, PLAN_OVERALL_TIMEOUT, false)?;
+            let (stdout_buf, stderr_buf) = (out.bytes, err.bytes);
             let stdout_text = String::from_utf8_lossy(&stdout_buf);
             let stderr_text = String::from_utf8_lossy(&stderr_buf);
             if stderr_text.contains("The archive file is missing on some hosts")
@@ -319,24 +318,19 @@ where
         let _ = s.write_all(b"y\n");
         let _ = s.flush();
     }
-    let status = match drain_until_exit(
-        &mut child,
-        Some(stdout),
-        Some(stderr),
-        &mut stdout_buf,
-        &mut stderr_buf,
-        deadline_after(PROPAGATION_TIMEOUT),
-    )? {
-        WaitOutcome::Exited(status) => status,
-        WaitOutcome::TimedOut => return Err(timed_out(unison_cmd, PROPAGATION_TIMEOUT, true)),
-    };
-    let summary = finalize_batch_summary(
+    let summary = finish_propagation(
         unison_cmd,
-        &Output {
-            status,
-            stdout: stdout_buf,
-            stderr: stderr_buf,
-        },
+        &mut child,
+        Capture::new(
+            Some(stdout),
+            stdout_buf,
+            CaptureLimit::Tail(DIAGNOSTIC_TAIL),
+        ),
+        Capture::new(
+            Some(stderr),
+            stderr_buf,
+            CaptureLimit::Tail(DIAGNOSTIC_TAIL),
+        ),
     )?;
     Ok(GuardedSyncResult::Applied(summary))
 }
@@ -404,7 +398,7 @@ fn read_until_prompt(
 
         if out_ready || err_ready {
             if err_ready {
-                let n = stderr.read(&mut chunk)?;
+                let n = read_retrying(stderr, &mut chunk)?;
                 if n == 0 {
                     stderr_eof = true;
                 } else {
@@ -417,7 +411,7 @@ fn read_until_prompt(
                 }
             }
             if out_ready {
-                let n = stdout.read(&mut chunk)?;
+                let n = read_retrying(stdout, &mut chunk)?;
                 if n == 0 {
                     return Ok(PlanReadOutcome::Eof);
                 }
@@ -493,7 +487,7 @@ fn abort_child(
     mut stdin: Option<ChildStdin>,
     stdout: ChildStdout,
     stderr: ChildStderr,
-    mut child: Child,
+    mut child: SupervisedChild,
 ) {
     if let Some(mut s) = stdin.take() {
         let _ = s.write_all(b"n\nq\n");
@@ -509,8 +503,7 @@ fn abort_child(
                 thread::sleep(Duration::from_millis(20));
             }
             _ => {
-                let _ = child.kill();
-                let _ = child.wait();
+                child.kill();
                 break;
             }
         }
@@ -541,30 +534,42 @@ pub fn run_enroll(
         cmd.arg("-ignore").arg(ignore);
     }
 
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
-    let (mut stdout_buf, mut stderr_buf) = (Vec::new(), Vec::new());
-    let status = match drain_until_exit(
+    let mut child = SupervisedChild::spawn(
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )?;
+    let stdout = child.take_stdout();
+    let stderr = child.take_stderr();
+    finish_propagation(
+        unison_cmd,
         &mut child,
-        stdout,
-        stderr,
-        &mut stdout_buf,
-        &mut stderr_buf,
+        Capture::new(stdout, Vec::new(), CaptureLimit::Tail(DIAGNOSTIC_TAIL)),
+        Capture::new(stderr, Vec::new(), CaptureLimit::Tail(DIAGNOSTIC_TAIL)),
+    )
+}
+
+/// Waits for a propagating Unison run to exit and parses its summary. Only the output tails are
+/// kept: the summary line comes last, and Unison may report every transferred path before it.
+fn finish_propagation(
+    unison_cmd: &str,
+    child: &mut SupervisedChild,
+    mut stdout: Capture<ChildStdout>,
+    mut stderr: Capture<ChildStderr>,
+) -> Result<ApplySummary, SyncError> {
+    let status = drain_until_exit(
+        child,
+        &mut stdout,
+        &mut stderr,
         deadline_after(PROPAGATION_TIMEOUT),
-    )? {
-        WaitOutcome::Exited(status) => status,
-        WaitOutcome::TimedOut => return Err(timed_out(unison_cmd, PROPAGATION_TIMEOUT, true)),
-    };
+    )?
+    .into_status(unison_cmd, PROPAGATION_TIMEOUT, true)?;
     finalize_batch_summary(
         unison_cmd,
         &Output {
             status,
-            stdout: stdout_buf,
-            stderr: stderr_buf,
+            stdout: stdout.bytes,
+            stderr: stderr.bytes,
         },
     )
 }

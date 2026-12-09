@@ -12,7 +12,7 @@ use walkdir::WalkDir;
 use crate::config::{Config, expand_path_buf};
 use crate::error::SyncError;
 use crate::process::{
-    WaitOutcome, deadline_after, drain_until_exit, output_with_timeout, timed_out,
+    Capture, SupervisedChild, deadline_after, drain_until_exit, output_with_timeout,
 };
 
 /// Execution deadline for the reachability probe (`ssh host true`), covering connection setup.
@@ -195,24 +195,21 @@ impl RemoteTransport {
         match self {
             Self::Local { home } => Ok(home.is_dir()),
             Self::Ssh { .. } => {
-                let mut child = self
-                    .base_ssh_command(5)
-                    .arg("true")
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()?;
-                match drain_until_exit(
+                let mut child = SupervisedChild::spawn(
+                    self.base_ssh_command(5)
+                        .arg("true")
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null()),
+                )?;
+                let status = drain_until_exit(
                     &mut child,
-                    None,
-                    None,
-                    &mut Vec::new(),
-                    &mut Vec::new(),
+                    &mut Capture::none(),
+                    &mut Capture::none(),
                     deadline_after(PROBE_TIMEOUT),
-                )? {
-                    WaitOutcome::Exited(status) => Ok(status.success()),
-                    WaitOutcome::TimedOut => Err(timed_out("ssh probe", PROBE_TIMEOUT, false)),
-                }
+                )?
+                .into_status("ssh probe", PROBE_TIMEOUT, false)?;
+                Ok(status.success())
             }
         }
     }
