@@ -367,11 +367,12 @@ pub fn list_local_files(root: &Path) -> Result<Vec<String>, SyncError> {
 
 /// Lists entries of `kinds` inside `root` as sorted folder-relative paths. Entries for which
 /// `prune` returns true are skipped together with everything below them, so a pruned directory is
-/// never read. Other directories that cannot be traversed are recorded in
-/// [`Listing::unreadable`].
+/// never read. Other directories that cannot be traversed, including any that lack read or search
+/// permission (as the remote listing's `find -readable -executable` treats them), are recorded in
+/// [`Listing::unreadable`] and not descended into.
 ///
-/// A genuinely absent `root` lists as empty. A `root` that cannot be inspected or read (for
-/// example because a parent directory is not searchable) or is not a directory is an error,
+/// A genuinely absent `root` lists as empty. A `root` that cannot be inspected, read, or searched
+/// (for example because a parent directory is not searchable) or is not a directory is an error,
 /// never an empty folder.
 pub fn list_local_tree(
     root: &Path,
@@ -379,7 +380,14 @@ pub fn list_local_tree(
     mut prune: impl FnMut(&str) -> bool,
 ) -> Result<Listing, SyncError> {
     match fs::metadata(root) {
-        Ok(meta) if meta.is_dir() => {}
+        Ok(meta) if meta.is_dir() => {
+            if let Err(err) = traversable(root) {
+                return Err(SyncError::Io(io::Error::new(
+                    err.kind(),
+                    format!("cannot read {}: {err}", root.display()),
+                )));
+            }
+        }
         Ok(_) => {
             return Err(SyncError::Io(io::Error::new(
                 io::ErrorKind::NotADirectory,
@@ -401,7 +409,7 @@ pub fn list_local_tree(
             .map(|rel| rel.to_string_lossy().into_owned())
     };
     let mut listing = Listing::default();
-    let walker = WalkDir::new(root)
+    let mut walker = WalkDir::new(root)
         .min_depth(1)
         .follow_links(false)
         .into_iter()
@@ -414,7 +422,7 @@ pub fn list_local_tree(
                     .and_then(Path::to_str)
                     .is_some_and(|rel| !rel.is_empty() && prune(rel))
         });
-    for entry_res in walker {
+    while let Some(entry_res) = walker.next() {
         let entry = match entry_res {
             Ok(entry) => entry,
             Err(err) => {
@@ -435,6 +443,18 @@ pub fn list_local_tree(
                 )));
             }
         };
+        if entry.file_type().is_dir()
+            && let Err(err) = traversable(entry.path())
+            && let Some(rel) = rel_of(entry.path())
+        {
+            listing.unreadable.push(UnreadableDir {
+                rel,
+                kind: err.kind(),
+                reason: format!("directory is not readable and searchable: {err}"),
+            });
+            walker.skip_current_dir();
+            continue;
+        }
         if kinds.wants(entry.file_type())
             && let Ok(rel) = entry.path().strip_prefix(root)
             && let Some(s) = rel.to_str()
@@ -444,6 +464,16 @@ pub fn list_local_tree(
     }
     listing.entries.sort();
     Ok(listing)
+}
+
+/// Checks that this process may both list and search `dir`. Without search permission the entries
+/// a listing shows cannot be read, so Unison could not sync them either.
+fn traversable(dir: &Path) -> io::Result<()> {
+    rustix::fs::access(
+        dir,
+        rustix::fs::Access::READ_OK | rustix::fs::Access::EXEC_OK,
+    )
+    .map_err(io::Error::from)
 }
 
 /// Parses the tagged NUL-separated records printed by [`remote_listing_script`].
@@ -698,6 +728,40 @@ mod tests {
         };
         assert!(transport.list_remote_files("f").is_err());
         assert!(parse_remote_listing(b"Xbad\0").is_err());
+    }
+
+    #[test]
+    fn local_listing_treats_unsearchable_and_unlistable_dirs_like_the_remote_find() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        for dir in ["f/no-search/sub", "f/no-read", "f/ok"] {
+            fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        fs::write(home.join("f/ok/a.txt"), "a").unwrap();
+        fs::write(home.join("f/no-search/hidden.txt"), "h").unwrap();
+        fs::write(home.join("f/no-read/hidden.txt"), "h").unwrap();
+        // Readable but not searchable: names list, yet nothing inside can be opened.
+        let Some(_no_search) = LockedDir::restrict(&home.join("f/no-search"), 0o444) else {
+            return;
+        };
+        let _no_read = LockedDir::restrict(&home.join("f/no-read"), 0o311).unwrap();
+
+        let script = run_listing_script_for(home, "f", EntryKinds::RegularFiles);
+        assert!(script.status.success(), "{script:?}");
+        let remote = parse_remote_listing(&script.stdout).unwrap();
+        let local = list_local_tree(&home.join("f"), EntryKinds::RegularFiles, |_| false).unwrap();
+        for listing in [&remote, &local] {
+            assert_eq!(listing.entries, ["ok/a.txt"]);
+            let mut unreadable: Vec<&str> =
+                listing.unreadable.iter().map(|d| d.rel.as_str()).collect();
+            unreadable.sort_unstable();
+            assert_eq!(unreadable, ["no-read", "no-search"]);
+        }
+
+        // An unsearchable root fails on both sides instead of listing names it cannot read.
+        let _root = LockedDir::restrict(&home.join("f/ok"), 0o444).unwrap();
+        assert!(!run_listing_script(home, "f/ok").status.success());
+        assert!(list_local_files(&home.join("f/ok")).is_err());
     }
 
     #[test]
