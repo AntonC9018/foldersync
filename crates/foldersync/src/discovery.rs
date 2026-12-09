@@ -2,6 +2,7 @@
 //! first manifest and treating any nested manifest or traversal error as an error.
 
 use std::collections::{BTreeMap, HashMap};
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use walkdir::WalkDir;
@@ -71,7 +72,7 @@ pub fn discover_folders_with_known<S: std::hash::BuildHasher>(
             }
             let dir = realpath_lossy(entry.path());
             let manifest_path = dir.join(MANIFEST_FILE);
-            if manifest_path.is_file() {
+            if manifest_entry_exists(&manifest_path) {
                 if let std::collections::btree_map::Entry::Vacant(slot) = found.entry(dir) {
                     let manifest = ValidatedManifest::load_file(&manifest_path)?;
                     if let Some(nested) = find_nested_manifest(slot.key(), &manifest)? {
@@ -192,12 +193,20 @@ pub fn find_nested_manifest(
         let entry = entry_res.map_err(|e| walk_err(&e))?;
         if entry.file_type().is_dir() && !entry.file_type().is_symlink() {
             let candidate = entry.path().join(MANIFEST_FILE);
-            if candidate.is_file() {
+            if manifest_entry_exists(&candidate) {
                 return Ok(Some(candidate));
             }
         }
     }
     Ok(None)
+}
+
+/// Whether anything at all sits at `path`, without following symlinks.
+///
+/// A dangling symlink or FIFO named `.sync.toml` must not be skipped as "no manifest": it is
+/// reported (and refused when loaded) so a folder never silently drops out of sync.
+fn manifest_entry_exists(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
 }
 
 fn walk_err(err: &walkdir::Error) -> SyncError {
@@ -213,8 +222,6 @@ fn walk_err(err: &walkdir::Error) -> SyncError {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-
     use super::*;
     use crate::test_support::LockedDir;
 
@@ -237,6 +244,40 @@ mod tests {
         fs::create_dir_all(&nested).unwrap();
         fs::write(nested.join(MANIFEST_FILE), "exclude = []\n").unwrap();
 
+        let err = discover_folders(&[tmp.path().to_path_buf()]).unwrap_err();
+        assert!(matches!(err, SyncError::NestedManifest { .. }), "{err}");
+    }
+
+    #[test]
+    fn non_regular_manifests_fail_discovery_instead_of_being_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tmp.path().join("app");
+        fs::create_dir_all(&app).unwrap();
+        let manifest = app.join(MANIFEST_FILE);
+
+        std::os::unix::fs::symlink(tmp.path().join("missing"), &manifest).unwrap();
+        let err = discover_folders(&[tmp.path().to_path_buf()]).unwrap_err();
+        assert!(err.to_string().contains("must be a regular file"), "{err}");
+
+        fs::remove_file(&manifest).unwrap();
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &manifest,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+            0,
+        )
+        .unwrap();
+        let err = discover_folders(&[tmp.path().to_path_buf()]).unwrap_err();
+        assert!(err.to_string().contains("must be a regular file"), "{err}");
+
+        // A dangling nested manifest still marks a nested folder.
+        fs::remove_file(&manifest).unwrap();
+        fs::write(&manifest, "exclude = []\n").unwrap();
+        let child = app.join("child");
+        fs::create_dir_all(&child).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("missing"), child.join(MANIFEST_FILE))
+            .unwrap();
         let err = discover_folders(&[tmp.path().to_path_buf()]).unwrap_err();
         assert!(matches!(err, SyncError::NestedManifest { .. }), "{err}");
     }

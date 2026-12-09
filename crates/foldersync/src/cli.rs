@@ -2,7 +2,8 @@
 
 use std::io::Write as _;
 use std::os::unix::ffi::OsStrExt as _;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -202,12 +203,7 @@ fn dispatch(cli: Cli) -> Result<i32, SyncError> {
             Ok(0)
         }
         Command::Validate { folder } => {
-            let canon = realpath_lossy(&folder);
-            let manifest_path = if canon.is_file() {
-                canon
-            } else {
-                canon.join(MANIFEST_FILE)
-            };
+            let (_, manifest_path) = resolve_manifest_arg(&folder);
             let validated = ValidatedManifest::load_file(&manifest_path)?;
             say!(
                 "Valid manifest: {} ({} exclude(s), {} secret rule(s))",
@@ -222,18 +218,7 @@ fn dispatch(cli: Cli) -> Result<i32, SyncError> {
             format,
             prefix,
         } => {
-            let canon = realpath_lossy(&folder);
-            let (folder_dir, manifest_path) = if canon.is_file() {
-                (
-                    canon
-                        .parent()
-                        .unwrap_or_else(|| std::path::Path::new("."))
-                        .to_path_buf(),
-                    canon,
-                )
-            } else {
-                (canon.clone(), canon.join(MANIFEST_FILE))
-            };
+            let (folder_dir, manifest_path) = resolve_manifest_arg(&folder);
             let validated = ValidatedManifest::load_file(&manifest_path)?;
             match format {
                 ExcludeFormat::Restic => {
@@ -392,8 +377,34 @@ fn dispatch(cli: Cli) -> Result<i32, SyncError> {
     }
 }
 
+/// Resolves a CLI argument naming a folder or its manifest file into
+/// `(folder_dir, manifest_path)`.
+///
+/// Only the directory is canonicalized. A manifest argument keeps its final component, so a
+/// symlinked `.sync.toml` reaches [`ValidatedManifest::load_file`] unresolved and is refused
+/// there instead of being silently replaced by its target.
+fn resolve_manifest_arg(arg: &Path) -> (PathBuf, PathBuf) {
+    let names_file = fs::symlink_metadata(arg).is_ok() && !arg.is_dir();
+    match arg.file_name().filter(|_| names_file) {
+        Some(name) => {
+            let parent = arg
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let dir = realpath_lossy(parent);
+            let manifest = dir.join(name);
+            (dir, manifest)
+        }
+        None => {
+            let dir = realpath_lossy(arg);
+            let manifest = dir.join(MANIFEST_FILE);
+            (dir, manifest)
+        }
+    }
+}
+
 fn show_diff_file(
-    diff_path: &std::path::Path,
+    diff_path: &Path,
     editor: Option<&str>,
     print_files: bool,
 ) -> Result<(), SyncError> {
@@ -405,8 +416,40 @@ fn show_diff_file(
     if let Some(cmd) = editor {
         open_in_editor(cmd, &[diff_path.to_path_buf()])?;
     } else {
-        let text = std::fs::read_to_string(diff_path)?;
+        let text = fs::read_to_string(diff_path)?;
         page_text(&text);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_argument_keeps_a_symlinked_manifest_unresolved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real_dir = realpath_lossy(tmp.path());
+        let target = real_dir.join("elsewhere.toml");
+        fs::write(&target, "exclude = []\n").unwrap();
+        let link = real_dir.join(MANIFEST_FILE);
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let (dir, manifest) = resolve_manifest_arg(&link);
+        assert_eq!(dir, real_dir);
+        assert_eq!(manifest, link);
+        let err = ValidatedManifest::load_file(&manifest).unwrap_err().to_string();
+        assert!(err.contains("must be a regular file"), "{err}");
+
+        // A folder argument (even through a symlinked directory) resolves to its manifest.
+        let dir_link = tmp.path().join("folder-link");
+        std::os::unix::fs::symlink(&real_dir, &dir_link).unwrap();
+        assert_eq!(resolve_manifest_arg(&dir_link), (real_dir.clone(), link.clone()));
+        // A missing path is treated as a folder, as before.
+        let missing = real_dir.join("missing");
+        assert_eq!(
+            resolve_manifest_arg(&missing),
+            (missing.clone(), missing.join(MANIFEST_FILE))
+        );
+    }
 }
