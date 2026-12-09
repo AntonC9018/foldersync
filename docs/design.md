@@ -85,8 +85,10 @@ members = ["~/.config/ScheduleLib"]
 lock = "locks/foldersync.lock"
 ```
 
-- `name` (optional): overrides the folder ID (otherwise taken from `[group].name` or the directory
-  basename). Folder IDs form the prefix of `<folder>/<name>` credential IDs.
+- `name` (optional): the preferred folder ID (otherwise taken from `[group].name` or the directory
+  basename). If two folders end up with the same ID, discovery and acceptance fall back to a
+  path-derived ID instead. The final accepted folder ID prefixes `<folder>/<name>` credential IDs,
+  so it can differ from `name` on a collision.
 - `exclude`: gitignore-style globs that are never copied or backed up. Caches are excluded by
   default: `__pycache__`, `.venv`, `.mypy_cache`, `.pytest_cache`, `.ruff_cache`, `.hypothesis`,
   `node_modules`, `target`, build outputs and `cache/`. The hosts differ in CPU (x86_64 laptop,

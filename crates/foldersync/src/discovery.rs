@@ -8,6 +8,7 @@ use walkdir::WalkDir;
 
 use crate::config::{folder_storage_key, home_dir, realpath_lossy, relative_to_home};
 use crate::error::SyncError;
+use crate::glob::DEFAULT_CACHE_EXCLUDES;
 use crate::manifest::{MANIFEST_FILE, ValidatedManifest};
 
 const SKIP_DIRS: &[&str] = &[
@@ -166,6 +167,18 @@ pub fn preferred_folder_id(path: &Path, rel_home: &str, manifest: &ValidatedMani
         .unwrap_or_else(|| rel_home.to_owned())
 }
 
+/// True for directories whose contents are always excluded from sync. A manifest inside one is
+/// not part of the synced tree, so it cannot be a nested manifest.
+///
+/// This deliberately differs from [`SKIP_DIRS`], which also skips `.direnv` for walk performance:
+/// `.direnv` contents do sync, so a manifest there must still be rejected.
+fn is_sync_excluded_dir(name: &str) -> bool {
+    DEFAULT_CACHE_EXCLUDES
+        .iter()
+        .filter_map(|pattern| pattern.strip_suffix('/'))
+        .any(|dir| dir == name)
+}
+
 /// Checks whether any subdirectory strictly inside `dir` contains a nested `.sync.toml`.
 /// Propagates directory-traversal errors so an unreadable child cannot hide a nested manifest.
 pub fn find_nested_manifest(dir: &Path) -> Result<Option<PathBuf>, SyncError> {
@@ -175,9 +188,10 @@ pub fn find_nested_manifest(dir: &Path) -> Result<Option<PathBuf>, SyncError> {
         .sort_by_file_name()
         .into_iter()
         .filter_entry(|e| {
-            e.file_name()
-                .to_str()
-                .is_none_or(|n| !SKIP_DIRS.contains(&n))
+            e.depth() == 0
+                || e.file_name()
+                    .to_str()
+                    .is_none_or(|n| !is_sync_excluded_dir(n))
         });
     for entry_res in iter {
         let entry = entry_res.map_err(|e| walk_err(&e))?;
@@ -232,6 +246,28 @@ mod tests {
     }
 
     #[test]
+    fn rejects_nested_manifest_inside_direnv_but_ignores_default_cache_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outer = tmp.path().join("outer");
+        let direnv_nested = outer.join(".direnv/project");
+        fs::create_dir_all(&direnv_nested).unwrap();
+        fs::write(outer.join(MANIFEST_FILE), "exclude = []\n").unwrap();
+        fs::write(direnv_nested.join(MANIFEST_FILE), "exclude = []\n").unwrap();
+
+        let err = discover_folders(&[tmp.path().to_path_buf()]).unwrap_err();
+        assert!(matches!(err, SyncError::NestedManifest { .. }), "{err}");
+
+        // A manifest in `node_modules` never syncs, so it is not a nested manifest.
+        fs::remove_dir_all(outer.join(".direnv")).unwrap();
+        let cache_nested = outer.join("node_modules/pkg");
+        fs::create_dir_all(&cache_nested).unwrap();
+        fs::write(cache_nested.join(MANIFEST_FILE), "exclude = []\n").unwrap();
+        let found = discover_folders(&[tmp.path().to_path_buf()]).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, "outer");
+    }
+
+    #[test]
     fn detects_nested_manifests_across_overlapping_roots() {
         let tmp = tempfile::tempdir().unwrap();
         let outer = tmp.path().join("outer");
@@ -259,10 +295,13 @@ mod tests {
         fs::write(c.join(MANIFEST_FILE), "exclude = []\n").unwrap();
 
         // When `known_ids_by_path` forces `gamma` onto the exact same ID as `alpha`'s fallback,
-        // discovery must reject the remaining duplicate ID.
+        // discovery must reject the remaining duplicate ID. Build the key from the same relative
+        // home path discovery uses, including its absolute fallback outside home.
+        let alpha_path = realpath_lossy(&a);
+        let alpha_rel_home = relative_to_home(&alpha_path)
+            .unwrap_or_else(|_| alpha_path.to_string_lossy().into_owned());
         let mut known = HashMap::new();
-        let alpha_fallback = folder_storage_key(&realpath_lossy(&a).to_string_lossy());
-        known.insert(realpath_lossy(&c), alpha_fallback);
+        known.insert(realpath_lossy(&c), folder_storage_key(&alpha_rel_home));
         let err = discover_folders_with_known(&[tmp.path().to_path_buf()], &known).unwrap_err();
         assert!(err.to_string().contains("duplicate folder ID"), "{err}");
     }
