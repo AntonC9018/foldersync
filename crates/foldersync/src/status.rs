@@ -945,7 +945,6 @@ plugin = "microsoft"
         );
 
         let cached = |path: &str| RemoteStatusCache {
-            checked_at: now_unix(),
             remote_reachable: true,
             delivered_missing_secrets: BTreeMap::from([(
                 "control-center".to_owned(),
@@ -961,16 +960,18 @@ plugin = "microsoft"
         };
 
         // A stale warning for a path that is no longer configured stays unreported.
-        cached("/old/token")
-            .save_locked(&cfg.resolved_state_dir())
-            .unwrap();
+        RemoteStatusCache::commit_observation(&state_dir, ProbeStamp::now(), |_| {
+            cached("/old/token")
+        })
+        .unwrap();
         let report = read_status(&cfg, &[], true).unwrap();
         assert!(report.missing_delivered_secrets.is_empty());
 
         // The same warning is replayed while the configured path still matches.
-        cached(&current_path.to_string_lossy())
-            .save_locked(&cfg.resolved_state_dir())
-            .unwrap();
+        RemoteStatusCache::commit_observation(&state_dir, ProbeStamp::now(), |_| {
+            cached(&current_path.to_string_lossy())
+        })
+        .unwrap();
         let report = read_status(&cfg, &[], true).unwrap();
         assert_eq!(
             report.missing_delivered_secrets["control-center"][0].id,
