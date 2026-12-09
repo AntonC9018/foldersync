@@ -1,6 +1,6 @@
 //! Parsing and validation of `.sync.toml` folder manifests.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::Path;
@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{SecretOverlapError, SyncError};
 use crate::glob::{GlobPattern, GlobSet, OverlapCheck, default_cache_excludes};
+use crate::unison::is_ignored_by_guarded_sync;
 
 pub const MANIFEST_FILE: &str = ".sync.toml";
 
@@ -348,6 +349,15 @@ impl ValidatedManifest {
         self.all_sync_excludes.matches(rel_path)
     }
 
+    /// Returns a filter deciding which folder-relative paths guarded sync never propagates.
+    #[must_use]
+    pub fn sync_path_filter(&self) -> SyncPathFilter<'_> {
+        SyncPathFilter {
+            manifest: self,
+            dirs: HashMap::new(),
+        }
+    }
+
     /// Generates Unison `-ignore` rules covering default caches, `exclude`, and `[[secret]]`.
     #[must_use]
     pub fn unison_ignores(&self) -> Vec<String> {
@@ -472,6 +482,38 @@ fn validate_plugin_name(name: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Decides which folder-relative paths guarded sync skips. Unison prunes an ignored directory
+/// together with everything below it, so a path is skipped when it or any ancestor is ignored by
+/// name ([`is_ignored_by_guarded_sync`]) or excluded by the manifest. Directory decisions are
+/// cached because every path below a directory consults them.
+pub struct SyncPathFilter<'a> {
+    manifest: &'a ValidatedManifest,
+    dirs: HashMap<String, bool>,
+}
+
+impl SyncPathFilter<'_> {
+    /// True if guarded sync never propagates `rel` or anything below it.
+    pub fn skips(&mut self, rel: &str) -> bool {
+        self.matches(rel)
+            || rel
+                .rfind('/')
+                .is_some_and(|idx| self.skips_dir(&rel[..idx]))
+    }
+
+    fn skips_dir(&mut self, dir: &str) -> bool {
+        if let Some(&skipped) = self.dirs.get(dir) {
+            return skipped;
+        }
+        let skipped = self.skips(dir);
+        self.dirs.insert(dir.to_owned(), skipped);
+        skipped
+    }
+
+    fn matches(&self, rel: &str) -> bool {
+        is_ignored_by_guarded_sync(rel) || self.manifest.is_excluded_from_sync(rel)
+    }
 }
 
 /// Reads `path` as UTF-8, refusing symlinks and anything that is not a regular file.

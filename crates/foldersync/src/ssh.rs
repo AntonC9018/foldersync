@@ -36,6 +36,54 @@ impl EntryKinds {
             Self::RegularFiles => "-type f",
         }
     }
+
+    fn wants(self, ft: fs::FileType) -> bool {
+        match self {
+            Self::FilesAndSymlinks => ft.is_file() || ft.is_symlink(),
+            Self::RegularFiles => ft.is_file(),
+        }
+    }
+}
+
+/// A replica tree listing that records unreadable directories instead of failing on them, so the
+/// caller can decide whether each one matters (for example, whether sync excludes it).
+#[derive(Debug, Default)]
+pub struct Listing {
+    /// Sorted root-relative paths of the requested entry kinds.
+    pub entries: Vec<String>,
+    /// Directories below the root whose contents could not be listed.
+    pub unreadable: Vec<UnreadableDir>,
+}
+
+/// A directory below a listing root that could not be traversed.
+#[derive(Debug)]
+pub struct UnreadableDir {
+    /// Root-relative path of the directory.
+    pub rel: String,
+    kind: io::ErrorKind,
+    reason: String,
+}
+
+impl UnreadableDir {
+    /// Converts this record into an error naming the directory under `root_label`.
+    #[must_use]
+    pub fn into_error(self, root_label: &str) -> SyncError {
+        SyncError::Io(io::Error::new(
+            self.kind,
+            format!("cannot read {root_label}/{}: {}", self.rel, self.reason),
+        ))
+    }
+}
+
+impl Listing {
+    /// Returns the entries, failing if any directory could not be traversed, so an unreadable
+    /// subtree is never silently omitted.
+    pub fn complete(self, root_label: &str) -> Result<Vec<String>, SyncError> {
+        match self.unreadable.into_iter().next() {
+            Some(dir) => Err(dir.into_error(root_label)),
+            None => Ok(self.entries),
+        }
+    }
 }
 
 /// Transport endpoint for the control center.
@@ -181,34 +229,27 @@ impl RemoteTransport {
         }
     }
 
-    /// Lists files and symlinks under `$HOME/<rel_home>` on the control center.
+    /// Lists files and symlinks under `$HOME/<rel_home>` on the control center, failing if any
+    /// directory cannot be traversed.
     pub fn list_remote_files(&self, rel_home: &str) -> Result<Vec<String>, SyncError> {
-        self.list_remote_entries(rel_home, EntryKinds::FilesAndSymlinks)
+        self.list_remote_tree(rel_home, EntryKinds::FilesAndSymlinks)?
+            .complete(&format!("~/{rel_home}"))
     }
 
-    /// Lists entries of `kinds` under `$HOME/<rel_home>` on the control center.
-    pub fn list_remote_entries(
+    /// Lists entries of `kinds` under `$HOME/<rel_home>` on the control center, recording
+    /// directories it cannot traverse. The control center cannot evaluate manifest globs, so
+    /// nothing is pruned; the caller decides which unreadable directories matter.
+    pub fn list_remote_tree(
         &self,
         rel_home: &str,
         kinds: EntryKinds,
-    ) -> Result<Vec<String>, SyncError> {
+    ) -> Result<Listing, SyncError> {
         validate_rel_home(rel_home)?;
         match self {
-            Self::Local { home } => list_local_entries(&home.join(rel_home), kinds),
+            Self::Local { home } => list_local_tree(&home.join(rel_home), kinds, |_| false),
             Self::Ssh { .. } => {
                 let script = remote_listing_script(rel_home, kinds)?;
-                let stdout = self.run_ssh_checked("ssh find", &script)?;
-                let mut files: Vec<String> = stdout
-                    .split(|&b| b == 0)
-                    .filter(|e| !e.is_empty())
-                    .map(|e| {
-                        let s = String::from_utf8_lossy(e);
-                        s.strip_prefix("./").unwrap_or(&s).to_owned()
-                    })
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                files.sort();
-                Ok(files)
+                parse_remote_listing(&self.run_ssh_checked("ssh find", &script)?)
             }
         }
     }
@@ -320,18 +361,26 @@ impl RemoteTransport {
     }
 }
 
-/// Lists all regular files and symlinks inside `root` as sorted folder-relative paths.
+/// Lists all regular files and symlinks inside `root` as sorted folder-relative paths, failing if
+/// any directory cannot be traversed.
 pub fn list_local_files(root: &Path) -> Result<Vec<String>, SyncError> {
-    list_local_entries(root, EntryKinds::FilesAndSymlinks)
+    list_local_tree(root, EntryKinds::FilesAndSymlinks, |_| false)?
+        .complete(&root.display().to_string())
 }
 
-/// Lists entries of `kinds` inside `root` as sorted folder-relative paths, propagating directory
-/// traversal errors so an unreadable subtree is never silently omitted.
+/// Lists entries of `kinds` inside `root` as sorted folder-relative paths. Entries for which
+/// `prune` returns true are skipped together with everything below them, so a pruned directory is
+/// never read. Other directories that cannot be traversed are recorded in
+/// [`Listing::unreadable`].
 ///
-/// A genuinely absent `root` lists as empty. A `root` that cannot be inspected (for example
-/// because a parent directory is not searchable) or is not a directory is an error, never an
-/// empty folder.
-pub fn list_local_entries(root: &Path, kinds: EntryKinds) -> Result<Vec<String>, SyncError> {
+/// A genuinely absent `root` lists as empty. A `root` that cannot be inspected or read (for
+/// example because a parent directory is not searchable) or is not a directory is an error,
+/// never an empty folder.
+pub fn list_local_tree(
+    root: &Path,
+    kinds: EntryKinds,
+    mut prune: impl FnMut(&str) -> bool,
+) -> Result<Listing, SyncError> {
     match fs::metadata(root) {
         Ok(meta) if meta.is_dir() => {}
         Ok(_) => {
@@ -340,7 +389,7 @@ pub fn list_local_entries(root: &Path, kinds: EntryKinds) -> Result<Vec<String>,
                 format!("cannot list {}: not a directory", root.display()),
             )));
         }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Listing::default()),
         Err(err) => {
             return Err(SyncError::Io(io::Error::new(
                 err.kind(),
@@ -348,42 +397,95 @@ pub fn list_local_entries(root: &Path, kinds: EntryKinds) -> Result<Vec<String>,
             )));
         }
     }
-    let mut files = Vec::new();
-    for entry_res in WalkDir::new(root)
+    let rel_of = |path: &Path| {
+        path.strip_prefix(root)
+            .ok()
+            .filter(|rel| !rel.as_os_str().is_empty())
+            .map(|rel| rel.to_string_lossy().into_owned())
+    };
+    let mut listing = Listing::default();
+    let walker = WalkDir::new(root)
         .min_depth(1)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|e| e.file_name() != ".git")
-    {
-        let entry = entry_res.map_err(|err| {
-            let p = err
-                .path()
-                .map_or_else(|| root.display().to_string(), |p| p.display().to_string());
-            SyncError::Io(io::Error::new(
-                err.io_error().map_or(io::ErrorKind::Other, io::Error::kind),
-                format!("cannot read {p}: {err}"),
-            ))
-        })?;
-        let ft = entry.file_type();
-        let wanted = match kinds {
-            EntryKinds::FilesAndSymlinks => ft.is_file() || ft.is_symlink(),
-            EntryKinds::RegularFiles => ft.is_file(),
+        .filter_entry(|e| {
+            e.file_name() != ".git"
+                && !e
+                    .path()
+                    .strip_prefix(root)
+                    .ok()
+                    .and_then(Path::to_str)
+                    .is_some_and(|rel| !rel.is_empty() && prune(rel))
+        });
+    for entry_res in walker {
+        let entry = match entry_res {
+            Ok(entry) => entry,
+            Err(err) => {
+                let kind = err.io_error().map(io::Error::kind);
+                // A directory below the root that could not be read is recorded, not fatal.
+                if let (Some(kind), Some(rel)) = (kind, err.path().and_then(rel_of)) {
+                    listing.unreadable.push(UnreadableDir {
+                        rel,
+                        kind,
+                        reason: err.to_string(),
+                    });
+                    continue;
+                }
+                let p = err.path().unwrap_or(root).display().to_string();
+                return Err(SyncError::Io(io::Error::new(
+                    kind.unwrap_or(io::ErrorKind::Other),
+                    format!("cannot read {p}: {err}"),
+                )));
+            }
         };
-        if wanted
+        if kinds.wants(entry.file_type())
             && let Ok(rel) = entry.path().strip_prefix(root)
             && let Some(s) = rel.to_str()
         {
-            files.push(s.to_owned());
+            listing.entries.push(s.to_owned());
         }
     }
-    files.sort();
-    Ok(files)
+    listing.entries.sort();
+    Ok(listing)
 }
 
-/// Builds the remote listing script for `$HOME/<rel_home>`, mirroring [`list_local_files`]: an
+/// Parses the tagged NUL-separated records printed by [`remote_listing_script`].
+fn parse_remote_listing(stdout: &[u8]) -> Result<Listing, SyncError> {
+    let mut listing = Listing::default();
+    for record in stdout.split(|&b| b == 0).filter(|r| !r.is_empty()) {
+        let (tag, path) = record.split_at(1);
+        let path = String::from_utf8_lossy(path).into_owned();
+        if path.is_empty() {
+            continue;
+        }
+        match tag {
+            b"F" => listing.entries.push(path),
+            b"D" => listing.unreadable.push(UnreadableDir {
+                rel: path,
+                kind: io::ErrorKind::PermissionDenied,
+                reason: "directory is not readable and searchable on the control center".to_owned(),
+            }),
+            _ => {
+                return Err(SyncError::CommandFailed {
+                    command: "ssh find".to_owned(),
+                    code: None,
+                    stderr_tail: Some("unexpected record in remote listing".to_owned()),
+                });
+            }
+        }
+    }
+    listing.entries.sort();
+    Ok(listing)
+}
+
+/// Builds the remote listing script for `$HOME/<rel_home>`, mirroring [`list_local_tree`]: an
 /// absent folder prints nothing, while an inaccessible or non-directory root fails. A missing
 /// `-d` result is attributed to absence only when the nearest existing ancestor is a searchable
 /// directory (otherwise `test` cannot tell "absent" from "permission denied").
+///
+/// `find` prints `F<path>` for each wanted entry and `D<path>` for each directory it cannot read
+/// and search, which it prunes instead of failing (GNU `-readable`/`-executable`). Any other
+/// `find` error still fails the script.
 fn remote_listing_script(rel_home: &str, kinds: EntryKinds) -> Result<String, SyncError> {
     let quoted = shell_quote(rel_home)?;
     Ok(format!(
@@ -395,7 +497,9 @@ fn remote_listing_script(rel_home: &str, kinds: EntryKinds) -> Result<String, Sy
             "if [ \"$p\" != \"$dir\" ] && [ -d \"$p\" ] && [ -x \"$p\" ]; then exit 0; fi; ",
             "echo \"cannot access $dir\" >&2; exit 1; ",
             "fi; ",
-            "cd \"$dir\" && find . -mindepth 1 {predicate} -print0",
+            "cd \"$dir\" && find . -mindepth 1 ",
+            "\\( -type d ! \\( -readable -executable \\) -printf 'D%P\\0' -prune \\) ",
+            "-o \\( {predicate} -printf 'F%P\\0' \\)",
         ),
         quoted = quoted,
         predicate = kinds.find_predicate(),
@@ -450,6 +554,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 
     use super::*;
+    use crate::test_support::LockedDir;
 
     #[test]
     fn builds_ssh_unison_root_and_args() {
@@ -502,7 +607,7 @@ mod tests {
 
         let out = run_listing_script(home, "present");
         assert!(out.status.success());
-        assert_eq!(out.stdout, b"./sub/a.txt\0");
+        assert_eq!(out.stdout, b"Fsub/a.txt\0");
         assert_eq!(
             list_local_files(&home.join("present")).unwrap(),
             ["sub/a.txt"]
@@ -519,12 +624,14 @@ mod tests {
 
         std::os::unix::fs::symlink("sub/a.txt", home.join("present/link")).unwrap();
         assert_eq!(
-            list_local_entries(&home.join("present"), EntryKinds::RegularFiles).unwrap(),
+            list_local_tree(&home.join("present"), EntryKinds::RegularFiles, |_| false)
+                .unwrap()
+                .entries,
             ["sub/a.txt"]
         );
         assert_eq!(
             run_listing_script_for(home, "present", EntryKinds::RegularFiles).stdout,
-            b"./sub/a.txt\0"
+            b"Fsub/a.txt\0"
         );
         assert_eq!(
             list_local_files(&home.join("present")).unwrap(),
@@ -550,6 +657,50 @@ mod tests {
                 "inaccessible local root must not list as empty"
             );
         }
+    }
+
+    #[test]
+    fn listings_record_unreadable_subdirectories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        fs::create_dir_all(home.join("f/locked/inner")).unwrap();
+        fs::create_dir_all(home.join("f/skipped")).unwrap();
+        fs::write(home.join("f/ok.txt"), "o").unwrap();
+        fs::write(home.join("f/locked/inner/x.txt"), "x").unwrap();
+        let Some(_locked) = LockedDir::lock(&home.join("f/locked")) else {
+            return;
+        };
+        let _skipped = LockedDir::lock(&home.join("f/skipped"));
+
+        let script = run_listing_script(home, "f");
+        assert!(script.status.success(), "{script:?}");
+        let remote = parse_remote_listing(&script.stdout).unwrap();
+        let local =
+            list_local_tree(&home.join("f"), EntryKinds::FilesAndSymlinks, |_| false).unwrap();
+        for listing in [&remote, &local] {
+            assert_eq!(listing.entries, ["ok.txt"]);
+            let mut unreadable: Vec<&str> =
+                listing.unreadable.iter().map(|d| d.rel.as_str()).collect();
+            unreadable.sort_unstable();
+            assert_eq!(unreadable, ["locked", "skipped"]);
+        }
+
+        // A pruned directory is never read, so it is not reported.
+        let pruned = list_local_tree(&home.join("f"), EntryKinds::FilesAndSymlinks, |rel| {
+            rel == "skipped"
+        })
+        .unwrap();
+        assert_eq!(pruned.unreadable.len(), 1);
+        assert_eq!(pruned.unreadable[0].rel, "locked");
+
+        // Strict listings fail on any unreadable directory.
+        let err = list_local_files(&home.join("f")).unwrap_err().to_string();
+        assert!(err.contains("locked"), "{err}");
+        let transport = RemoteTransport::Local {
+            home: home.to_path_buf(),
+        };
+        assert!(transport.list_remote_files("f").is_err());
+        assert!(parse_remote_listing(b"Xbad\0").is_err());
     }
 
     #[test]

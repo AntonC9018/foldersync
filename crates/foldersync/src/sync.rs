@@ -26,7 +26,7 @@ use crate::error::SyncError;
 use crate::manifest::{HooksConfig, MANIFEST_FILE, ValidatedManifest};
 use crate::notify::{Urgency, notify_once_per_state};
 use crate::registry::{AcceptedManifest, LenientManifestLoad, Registry, RegistryEntry, now_unix};
-use crate::ssh::{EntryKinds, RemoteTransport, list_local_entries};
+use crate::ssh::{EntryKinds, RemoteTransport, list_local_tree};
 use crate::status::{
     ConflictRecord, FolderState, MassDeleteRecord, ProbeStamp, SyncOutcome, acquire_state_lock,
     read_status, record_remote_offline,
@@ -73,7 +73,8 @@ fn prepare_acceptance(cfg: &Config, folder_path: &Path) -> Result<AcceptedManife
             canon.display()
         )));
     }
-    if let Some(nested) = find_nested_manifest(&canon)? {
+    let validated = ValidatedManifest::load_file(&manifest_path)?;
+    if let Some(nested) = find_nested_manifest(&canon, &validated)? {
         return Err(SyncError::NestedManifest {
             outer: canon,
             inner: nested,
@@ -108,7 +109,6 @@ fn prepare_acceptance(cfg: &Config, folder_path: &Path) -> Result<AcceptedManife
             });
         }
     }
-    let validated = ValidatedManifest::load_file(&manifest_path)?;
     let rel_home = relative_to_home(&canon)?;
     let folder_id = resolve_folder_id(cfg, &canon, &rel_home, &validated)?;
 
@@ -778,19 +778,35 @@ struct GuardScope<'a> {
 impl GuardScope<'_> {
     /// Lists the files on `side` that guarded sync propagates: regular files only (Unison runs
     /// with `-links false`), minus Unison's built-in ignores and the manifest's exclusions.
+    ///
+    /// Unreadable directories that sync skips are ignored, as Unison never reads them; any other
+    /// unreadable directory fails the listing so the guard never undercounts a replica.
     fn list(&self, side: GuardSide) -> Result<Vec<String>, SyncError> {
-        let files = match side {
-            GuardSide::Laptop => list_local_entries(self.local_root, EntryKinds::RegularFiles)?,
-            GuardSide::Server => self
-                .transport
-                .list_remote_entries(self.rel_home, EntryKinds::RegularFiles)?,
+        let mut filter = self.manifest.sync_path_filter();
+        let (listing, root_label) = match side {
+            GuardSide::Laptop => (
+                list_local_tree(self.local_root, EntryKinds::RegularFiles, |rel| {
+                    filter.skips(rel)
+                })?,
+                self.local_root.display().to_string(),
+            ),
+            GuardSide::Server => (
+                self.transport
+                    .list_remote_tree(self.rel_home, EntryKinds::RegularFiles)?,
+                format!("control center ~/{}", self.rel_home),
+            ),
         };
-        Ok(files
+        if let Some(dir) = listing
+            .unreadable
             .into_iter()
-            .filter(|rel| {
-                !unison::is_ignored_by_guarded_sync(rel)
-                    && !self.manifest.is_excluded_from_sync(rel)
-            })
+            .find(|dir| !filter.skips(&dir.rel))
+        {
+            return Err(dir.into_error(&root_label));
+        }
+        Ok(listing
+            .entries
+            .into_iter()
+            .filter(|rel| !filter.skips(rel))
             .collect())
     }
 }
@@ -1578,7 +1594,7 @@ fn ensure_sync_supported(
     manifest: &ValidatedManifest,
 ) -> Result<(), SyncError> {
     ensure_manifest_supported(manifest)?;
-    if contains_git_repo(folder_root)? {
+    if contains_git_repo(folder_root, manifest)? {
         return Err(SyncError::refused(format!(
             "folder '{}' contains a git repository (.git); git-aware sync is not enabled yet (tracked in #6)",
             folder_root.display()
@@ -1604,23 +1620,21 @@ fn ensure_manifest_supported(manifest: &ValidatedManifest) -> Result<(), SyncErr
     Ok(())
 }
 
-fn contains_git_repo(folder_root: &Path) -> Result<bool, SyncError> {
-    const SKIP: &[&str] = &[
-        "__pycache__",
-        ".venv",
-        "node_modules",
-        "target",
-        "build",
-        "dist",
-        "cache",
-    ];
+/// Looks for a `.git` entry anywhere sync reaches. Paths the manifest excludes are never read,
+/// since sync never touches a repository inside them.
+fn contains_git_repo(folder_root: &Path, manifest: &ValidatedManifest) -> Result<bool, SyncError> {
+    let mut filter = manifest.sync_path_filter();
     let iter = WalkDir::new(folder_root)
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
             e.depth() == 0
                 || e.file_name() == ".git"
-                || e.file_name().to_str().is_none_or(|n| !SKIP.contains(&n))
+                || e.path()
+                    .strip_prefix(folder_root)
+                    .ok()
+                    .and_then(Path::to_str)
+                    .is_none_or(|rel| !filter.skips(rel))
         });
     for entry_res in iter {
         let entry = entry_res.map_err(|e| SyncError::Io(io::Error::other(e)))?;
@@ -1726,6 +1740,7 @@ fn validate_relative_path(raw: &str) -> Result<PathBuf, SyncError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::LockedDir;
     use crate::unison::SyncDirection;
 
     fn incoming_delete(path: &str) -> PlannedAction {
@@ -1811,5 +1826,59 @@ mod tests {
             .unwrap()
             .expect("9 of 10 files deleted must stay blocked");
         assert_eq!((md.delete_count, md.total_count), (9, 10));
+    }
+
+    #[test]
+    fn guard_skips_unreadable_excluded_dirs_but_fails_on_unreadable_synced_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let laptop = tmp.path().join("laptop");
+        let remote_home = tmp.path().join("remote");
+        let server = remote_home.join("f");
+        let manifest = ValidatedManifest::parse_str(
+            "exclude = [\"private/\", \"generated\"]\n",
+            Path::new(MANIFEST_FILE),
+        )
+        .unwrap();
+        let transport = RemoteTransport::Local { home: remote_home };
+        let scope = GuardScope {
+            local_root: &laptop,
+            rel_home: "f",
+            transport: &transport,
+            manifest: &manifest,
+        };
+
+        let mut locks = Vec::new();
+        for root in [&laptop, &server] {
+            for dir in [
+                "data",
+                "node_modules/pkg",
+                "private",
+                "generated/sub",
+                "nested/.envrc",
+            ] {
+                fs::create_dir_all(root.join(dir)).unwrap();
+            }
+            fs::write(root.join("data/synced.txt"), "s").unwrap();
+            fs::write(root.join("generated/sub/out.txt"), "g").unwrap();
+            // Built-in cache exclude, user exclude, a directory under a non-directory-only
+            // exclude, and a guarded-sync ignored name: none of them may block the guard.
+            for dir in ["node_modules", "private", "generated/sub", "nested/.envrc"] {
+                let Some(lock) = LockedDir::lock(&root.join(dir)) else {
+                    return;
+                };
+                locks.push(lock);
+            }
+        }
+        assert_eq!(scope.list(GuardSide::Laptop).unwrap(), ["data/synced.txt"]);
+        assert_eq!(scope.list(GuardSide::Server).unwrap(), ["data/synced.txt"]);
+        GuardBaseline::capture(&scope).unwrap();
+
+        // An unreadable directory that sync propagates must still fail closed on either side.
+        for (side, root) in [(GuardSide::Laptop, &laptop), (GuardSide::Server, &server)] {
+            let _data = LockedDir::lock(&root.join("data")).unwrap();
+            let err = scope.list(side).unwrap_err().to_string();
+            assert!(err.contains("data"), "{err}");
+            assert!(GuardBaseline::capture(&scope).is_err());
+        }
     }
 }

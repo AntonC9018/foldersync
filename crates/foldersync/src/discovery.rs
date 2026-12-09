@@ -8,7 +8,6 @@ use walkdir::WalkDir;
 
 use crate::config::{folder_storage_key, home_dir, realpath_lossy, relative_to_home};
 use crate::error::SyncError;
-use crate::glob::DEFAULT_CACHE_EXCLUDES;
 use crate::manifest::{MANIFEST_FILE, ValidatedManifest};
 
 const SKIP_DIRS: &[&str] = &[
@@ -75,7 +74,7 @@ pub fn discover_folders_with_known<S: std::hash::BuildHasher>(
             if manifest_path.is_file() {
                 if let std::collections::btree_map::Entry::Vacant(slot) = found.entry(dir) {
                     let manifest = ValidatedManifest::load_file(&manifest_path)?;
-                    if let Some(nested) = find_nested_manifest(slot.key())? {
+                    if let Some(nested) = find_nested_manifest(slot.key(), &manifest)? {
                         return Err(SyncError::NestedManifest {
                             outer: slot.key().clone(),
                             inner: nested,
@@ -167,31 +166,27 @@ pub fn preferred_folder_id(path: &Path, rel_home: &str, manifest: &ValidatedMani
         .unwrap_or_else(|| rel_home.to_owned())
 }
 
-/// True for directories whose contents are always excluded from sync. A manifest inside one is
-/// not part of the synced tree, so it cannot be a nested manifest.
-///
-/// This deliberately differs from [`SKIP_DIRS`], which also skips `.direnv` for walk performance:
-/// `.direnv` contents do sync, so a manifest there must still be rejected.
-fn is_sync_excluded_dir(name: &str) -> bool {
-    DEFAULT_CACHE_EXCLUDES
-        .iter()
-        .filter_map(|pattern| pattern.strip_suffix('/'))
-        .any(|dir| dir == name)
-}
-
 /// Checks whether any subdirectory strictly inside `dir` contains a nested `.sync.toml`.
 /// Propagates directory-traversal errors so an unreadable child cannot hide a nested manifest.
-pub fn find_nested_manifest(dir: &Path) -> Result<Option<PathBuf>, SyncError> {
+///
+/// Directories that `manifest` (the folder's own) keeps out of sync are not part of the synced
+/// tree, so a manifest inside one is not nested and they are never read.
+pub fn find_nested_manifest(
+    dir: &Path,
+    manifest: &ValidatedManifest,
+) -> Result<Option<PathBuf>, SyncError> {
+    let mut filter = manifest.sync_path_filter();
     let iter = WalkDir::new(dir)
         .min_depth(1)
         .follow_links(false)
         .sort_by_file_name()
         .into_iter()
         .filter_entry(|e| {
-            e.depth() == 0
-                || e.file_name()
-                    .to_str()
-                    .is_none_or(|n| !is_sync_excluded_dir(n))
+            e.path()
+                .strip_prefix(dir)
+                .ok()
+                .and_then(Path::to_str)
+                .is_none_or(|rel| !filter.skips(rel))
         });
     for entry_res in iter {
         let entry = entry_res.map_err(|e| walk_err(&e))?;
@@ -221,6 +216,7 @@ mod tests {
     use std::fs;
 
     use super::*;
+    use crate::test_support::LockedDir;
 
     #[test]
     fn discovers_manifests_and_rejects_nested_manifests() {
@@ -265,6 +261,35 @@ mod tests {
         let found = discover_folders(&[tmp.path().to_path_buf()]).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].id, "outer");
+    }
+
+    #[test]
+    fn nested_manifest_check_skips_excluded_dirs_but_not_unreadable_synced_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outer = tmp.path().join("outer");
+        fs::create_dir_all(outer.join("private/inner")).unwrap();
+        fs::create_dir_all(outer.join("data")).unwrap();
+        fs::write(outer.join(MANIFEST_FILE), "exclude = [\"private/\"]\n").unwrap();
+        // A manifest the folder excludes from sync is not nested.
+        fs::write(outer.join("private/inner").join(MANIFEST_FILE), "").unwrap();
+        assert_eq!(
+            discover_folders(&[tmp.path().to_path_buf()]).unwrap().len(),
+            1
+        );
+
+        // Nor is an unreadable excluded directory a traversal error.
+        let Some(_private) = LockedDir::lock(&outer.join("private")) else {
+            return;
+        };
+        assert_eq!(
+            discover_folders(&[tmp.path().to_path_buf()]).unwrap().len(),
+            1
+        );
+
+        // An unreadable synced directory could hide a nested manifest, so it still fails.
+        let _data = LockedDir::lock(&outer.join("data")).unwrap();
+        let err = discover_folders(&[tmp.path().to_path_buf()]).unwrap_err();
+        assert!(err.to_string().contains("data"), "{err}");
     }
 
     #[test]

@@ -11,3 +11,6 @@ pub mod ssh;
 pub mod status;
 pub mod sync;
 pub mod unison;
+
+#[cfg(test)]
+mod test_support;

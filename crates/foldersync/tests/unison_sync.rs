@@ -1038,3 +1038,67 @@ fn symlinked_manifest_is_never_trusted() {
     );
     assert!(!remote_folder.join("token.txt").exists());
 }
+
+/// Makes a directory unreadable until dropped; `None` when permission bits are not enforced
+/// (for example when running as root).
+struct LockedDir(PathBuf);
+
+impl LockedDir {
+    fn lock(dir: &std::path::Path) -> Option<Self> {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o000)).unwrap();
+        let guard = Self(dir.to_path_buf());
+        fs::read_dir(dir).is_err().then_some(guard)
+    }
+}
+
+impl Drop for LockedDir {
+    fn drop(&mut self) {
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+    }
+}
+
+#[test]
+fn unreadable_excluded_dirs_do_not_block_sync_but_unreadable_synced_dirs_do() {
+    assert!(
+        unison_available(),
+        "unison must be available in PATH for foldersync integration tests"
+    );
+
+    let (tmp, laptop_home, server_home, cfg) = setup_env();
+    let cli = FoldersyncCli::new(&tmp, &laptop_home, &cfg);
+    let folder = laptop_home.join("apps/Unreadable");
+    let remote_folder = server_home.join("apps/Unreadable");
+    fs::create_dir_all(folder.join("data")).unwrap();
+    fs::write(folder.join(MANIFEST_FILE), "exclude = [\"private/\"]\n").unwrap();
+    fs::write(folder.join("data/a.txt"), "a\n").unwrap();
+    cli.run_ok(&["enroll", folder.to_str().unwrap()]);
+
+    let mut locks = Vec::new();
+    for root in [&folder, &remote_folder] {
+        for dir in ["node_modules/pkg", "private"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+            let Some(lock) = LockedDir::lock(&root.join(dir)) else {
+                return;
+            };
+            locks.push(lock);
+        }
+    }
+    // Editing the manifest makes this sync auto-accept it, which also rechecks nested manifests.
+    fs::write(
+        folder.join(MANIFEST_FILE),
+        "exclude = [\"private/\"]\n# edited\n",
+    )
+    .unwrap();
+    fs::write(folder.join("data/b.txt"), "b\n").unwrap();
+    cli.run_ok(&["sync", "--no-notify", "--json"]);
+    cli.run_ok(&["discover"]);
+    assert_eq!(
+        fs::read_to_string(remote_folder.join("data/b.txt")).unwrap(),
+        "b\n"
+    );
+
+    fs::write(folder.join("data/c.txt"), "c\n").unwrap();
+    let _data = LockedDir::lock(&remote_folder.join("data")).unwrap();
+    let text = cli.run_err(&["sync", "--no-notify", "--json"]);
+    assert!(text.contains("data"), "{text}");
+}
