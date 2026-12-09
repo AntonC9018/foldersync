@@ -1282,14 +1282,11 @@ pub fn write_held_diff(cfg: &Config, folder_id: &str, item_id: &str) -> Result<P
         })?;
     let rel = validate_relative_path(&state.held_items[idx].path)?;
     let current_path = state.path.join(&rel);
-    let staged_hash = if let Some(staged) = state.held_items[idx].staged_path.as_deref() {
-        let h = sha256_entry(staged)?;
-        state.held_items[idx].staged_sha256 = Some(h.clone());
-        state.save(&state_dir)?;
-        Some(h)
-    } else {
-        None
-    };
+    let staged_hash = state.held_items[idx]
+        .staged_path
+        .as_deref()
+        .map(sha256_entry)
+        .transpose()?;
 
     let item = &state.held_items[idx];
     let incoming = item.staged_path.as_deref().map_or_else(
@@ -1322,7 +1319,7 @@ pub fn write_held_diff(cfg: &Config, folder_id: &str, item_id: &str) -> Result<P
     if let Some(hash) = &staged_hash {
         header_lines.push(format!("staged-sha256: {hash}"));
     }
-    write_unified_review_diff(
+    let diff_path = write_unified_review_diff(
         &current_path,
         "held",
         &item.id,
@@ -1330,7 +1327,15 @@ pub fn write_held_diff(cfg: &Config, folder_id: &str, item_id: &str) -> Result<P
         &read_preview_text(&current_path),
         &incoming,
         &item.path,
-    )
+    )?;
+
+    // Record the reviewed digest only once the diff exists, so a failed write can never make an
+    // unreviewed item eligible for hashless approval.
+    if staged_hash.is_some() {
+        state.held_items[idx].staged_sha256 = staged_hash;
+        state.save(&state_dir)?;
+    }
+    Ok(diff_path)
 }
 
 /// Approves a held incoming item: verifies the staged file exists and matches the reviewed

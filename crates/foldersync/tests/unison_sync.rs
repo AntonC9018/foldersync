@@ -604,6 +604,35 @@ plugin = "report"
     assert!(!esc_res.status.success());
     assert!(!outside.join("authorized_keys").exists());
 
+    // A review whose diff cannot be written must not record the reviewed digest, so hashless
+    // approval stays refused.
+    let runtime_file = tmp.path().join("runtime-is-a-file");
+    fs::write(&runtime_file, "").unwrap();
+    let mut failed_review = Command::new(bin);
+    for (k, _) in std::env::vars_os() {
+        if k.as_encoded_bytes().starts_with(b"FOLDERSYNC_") {
+            failed_review.env_remove(k);
+        }
+    }
+    let failed_review = failed_review
+        .arg("--config")
+        .arg(&cfg_path)
+        .args(["review", "HardenedApp", "held-mut", "--print-files"])
+        .env("HOME", &laptop_home)
+        .env("UNISON", &unison_dir)
+        .env("XDG_RUNTIME_DIR", &runtime_file)
+        .output()
+        .expect("spawn foldersync");
+    assert!(!failed_review.status.success());
+    let unreviewed = run_cli(&["approve", "HardenedApp", "held-mut"]);
+    assert!(!unreviewed.status.success());
+    assert!(
+        String::from_utf8_lossy(&unreviewed.stderr).contains("has not been reviewed"),
+        "{}",
+        String::from_utf8_lossy(&unreviewed.stderr)
+    );
+    assert!(!folder.join("script.sh").exists());
+
     assert!(
         run_cli(&["review", "HardenedApp", "held-mut", "--print-files"])
             .status
