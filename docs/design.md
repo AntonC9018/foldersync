@@ -68,6 +68,7 @@ exclude = ["locks/", "remote-locks/", "*.lock"]   # caches are always excluded
 sqlite = ["private/**/*.db"]
 
 [[secret]]
+name   = "microsoft"
 paths  = ["auth/microsoft/**"]
 plugin = "microsoft"
 [secret.config]
@@ -84,6 +85,10 @@ members = ["~/.config/ScheduleLib"]
 lock = "locks/foldersync.lock"
 ```
 
+- `name` (optional): the preferred folder ID (otherwise taken from `[group].name` or the directory
+  basename). If two folders end up with the same ID, discovery and acceptance fall back to a
+  path-derived ID instead. The final accepted folder ID prefixes `<folder>/<name>` credential IDs,
+  so it can differ from `name` on a collision.
 - `exclude`: gitignore-style globs that are never copied or backed up. Caches are excluded by
   default: `__pycache__`, `.venv`, `.mypy_cache`, `.pytest_cache`, `.ruff_cache`, `.hypothesis`,
   `node_modules`, `target`, build outputs and `cache/`. The hosts differ in CPU (x86_64 laptop,
@@ -302,7 +307,8 @@ The request carries:
   `credctl revoke --retry` runs them again.
 - Every `manual` or `failed` item becomes a pending row in `status.json`. The tray shows the rows
   with a "Done" button, and `credctl pending` lists them. Lockdown counts as finished only when
-  every row is revoked or confirmed.
+  every row is revoked or confirmed. Both `credctl` and the tray take an exclusive `flock` on the
+  sibling `status.json.lock` before reading, modifying, and atomically rewriting `status.json`.
 
 ### Browser sign-ins
 

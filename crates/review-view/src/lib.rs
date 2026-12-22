@@ -113,6 +113,22 @@ pub fn sanitize_text(text: &str) -> String {
         .join("\n")
 }
 
+/// Sanitizes untrusted text and XML-escapes `&`, `<`, `>` for freedesktop notification bodies.
+#[must_use]
+pub fn escape_notification_body(text: &str) -> String {
+    let clean = sanitize_line(text, false);
+    let mut out = String::with_capacity(clean.len());
+    for ch in clean.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 /// Wraps `text` in ANSI style codes only when stdout is a terminal.
 #[must_use]
 pub fn paint(text: &str, styles: &[&str]) -> String {

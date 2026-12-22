@@ -1,0 +1,43 @@
+[package]
+name = "foldersync-tray"
+description = "Shared StatusNotifierItem tray for fetch-guard, foldersync, and lockdown"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "foldersync_tray"
+path = "src/lib.rs"
+
+[[bin]]
+name = "foldersync-tray"
+path = "src/main.rs"
+
+[features]
+default = []
+kde = []
+
+[dependencies]
+clap.workspace = true
+dirs.workspace = true
+fetch-guard.workspace = true
+foldersync.workspace = true
+ksni.workspace = true
+review-view.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+shlex.workspace = true
+signal-hook.workspace = true
+thiserror.workspace = true
+url.workspace = true
+zbus.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

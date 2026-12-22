@@ -1,0 +1,11 @@
+[Unit]
+Description=Run foldersync hourly while both hosts are online
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=2m
+Persistent=true
+Unit=foldersync.service
+
+[Install]
+WantedBy=timers.target

@@ -63,22 +63,7 @@ pub fn dbus_menu_label(text: &str) -> String {
     sanitize_line(text, false).replace('_', "__")
 }
 
-/// Sanitizes untrusted text and HTML-escapes `&`, `<`, `>` for freedesktop notification bodies
-/// (which KDE Plasma renders as rich markup).
-#[must_use]
-pub fn escape_notification_body(text: &str) -> String {
-    let clean = sanitize_line(text, false);
-    let mut out = String::with_capacity(clean.len());
-    for ch in clean.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            other => out.push(other),
-        }
-    }
-    out
-}
+pub use review_view::escape_notification_body;
 
 /// An LLM verdict on the current range that needs a person.
 #[must_use]
