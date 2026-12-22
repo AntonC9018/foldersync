@@ -19,6 +19,7 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde::{Deserialize, Serialize};
 
 use crate::error::SyncError;
+use crate::git::SyncScope;
 use crate::process::{
     Capture, CaptureLimit, DIAGNOSTIC_TAIL, MAX_PARSED_OUTPUT, SupervisedChild, deadline_after,
     drain_until_exit, read_retrying,
@@ -187,6 +188,7 @@ pub fn sync_with_guard<F>(
     local_root: &Path,
     rel_home: &str,
     transport: &RemoteTransport,
+    scope: &SyncScope,
     ignores: &[OsString],
     on_plan: F,
 ) -> Result<GuardedSyncResult, SyncError>
@@ -217,6 +219,7 @@ where
     for arg in transport.unison_transport_args()? {
         cmd.arg(arg);
     }
+    cmd.args(scope.unison_args());
     for ignore in ignores {
         cmd.arg("-ignore").arg(ignore);
     }
@@ -517,6 +520,7 @@ pub fn run_enroll(
     local_root: &Path,
     rel_home: &str,
     transport: &RemoteTransport,
+    scope: &SyncScope,
     ignores: &[OsString],
 ) -> Result<ApplySummary, SyncError> {
     let remote_root = transport.unison_root(rel_home)?;
@@ -530,6 +534,7 @@ pub fn run_enroll(
     for arg in transport.unison_transport_args()? {
         cmd.arg(arg);
     }
+    cmd.args(scope.unison_args());
     for ignore in ignores {
         cmd.arg("-ignore").arg(ignore);
     }

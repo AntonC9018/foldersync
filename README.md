@@ -6,7 +6,8 @@ laptop and a potentially compromised server. The full design is in
 
 This workspace currently provides:
 
-- `foldersync`: syncs stateful folders over OpenSSH and Unison, validates `.sync.toml` manifests,
+- `foldersync`: syncs stateful folders over OpenSSH and Unison (only gitignored files inside git
+  repositories), validates `.sync.toml` manifests,
   emits unified Unison ignores and Restic excludes, preserves losing laptop conflict copies in
   `discarded/`, guards against mass deletions, exports accepted `[[secret]]` rules via
   `foldersync secrets --json`, and ships hourly systemd user units.

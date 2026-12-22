@@ -1,0 +1,625 @@
+//! Git-aware sync: which paths of a folder sync may touch when it contains repositories, the
+//! unpushed work on each host, and the repository setup `enroll` performs.
+//!
+//! Only files git ignores are synced; tracked files, other untracked files and `.git` never are.
+//! The laptop's own ignore rules decide, because the control center is not trusted to say which
+//! files are safe to overwrite. What the control center reports can only shrink that set.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::ffi::OsString;
+use std::fs::{self, File};
+use std::io::{Seek as _, Write as _};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use crate::error::SyncError;
+use crate::ssh::{RemoteTransport, checked_stdout, shell_quote};
+use crate::status::UnpushedWorkState;
+
+pub const GIT_DIR: &str = ".git";
+const GITIGNORE: &str = ".gitignore";
+
+/// Home-relative directory on the control center holding the bare repositories `enroll` creates
+/// for folders without a remote.
+const BARE_REPOS_DIR: &str = ".local/share/foldersync/git";
+const REMOTE_NAME: &str = "origin";
+
+/// Deadline for local-only git queries (index, ignore rules, status).
+const QUERY_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// Deadline for cloning, fetching and pushing during enrollment.
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+
+/// Never created. Limiting Unison to this path makes it sync nothing, whereas giving it no path
+/// at all would make it sync the whole folder.
+const NO_PATH: &str = ".foldersync-no-such-path";
+
+/// Unison's update detection is quadratic in the number of `-path` arguments. Ignored directories
+/// count once, so only thousands of individually ignored files reach this.
+const MAX_SCOPE_PATHS: usize = 2_000;
+
+/// Files and repositories one host holds in a folder, minus what sync skips anyway.
+#[derive(Debug, Default)]
+pub struct Replica {
+    /// Folder-relative regular files.
+    pub files: Vec<String>,
+    /// Folder-relative repository roots (empty string for the folder itself).
+    pub repos: BTreeSet<String>,
+}
+
+/// The part of a folder a sync run may touch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncScope {
+    /// No repositories: the whole folder.
+    Everything,
+    /// Only these folder-relative files and directories.
+    Paths(BTreeSet<String>),
+}
+
+impl SyncScope {
+    /// True if sync may propagate the file `rel`.
+    #[must_use]
+    pub fn contains(&self, rel: &str) -> bool {
+        match self {
+            Self::Everything => true,
+            Self::Paths(paths) => {
+                paths.contains(rel)
+                    || rel
+                        .match_indices('/')
+                        .any(|(idx, _)| paths.contains(&rel[..idx]))
+            }
+        }
+    }
+
+    /// Unison arguments limiting a run to this scope.
+    #[must_use]
+    pub fn unison_args(&self) -> Vec<OsString> {
+        match self {
+            Self::Everything => Vec::new(),
+            Self::Paths(paths) => std::iter::once(NO_PATH)
+                .chain(paths.iter().map(String::as_str))
+                .flat_map(|path| ["-path".into(), path.into()])
+                .collect(),
+        }
+    }
+}
+
+/// What git means for one sync run of a folder.
+#[derive(Debug)]
+pub struct GitPlan {
+    pub scope: SyncScope,
+    /// Work that has not reached the other host through git, per repository and host.
+    pub unpushed: Vec<UnpushedWorkState>,
+}
+
+/// One folder on both hosts, as git sees it.
+#[derive(Debug, Clone, Copy)]
+pub struct GitFolder<'a> {
+    pub laptop_root: &'a Path,
+    pub laptop_name: &'a str,
+    pub rel_home: &'a str,
+    pub transport: &'a RemoteTransport,
+    pub server_name: &'a str,
+}
+
+/// Host a repository query runs on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Laptop,
+    Server,
+}
+
+impl GitFolder<'_> {
+    /// Decides which paths may sync, from both hosts' listings, and collects unpushed work.
+    ///
+    /// A repository on only one host is left alone and reported: without the other host's index
+    /// there is no telling which of its files belong to git.
+    pub fn plan(&self, laptop: &Replica, server: &Replica) -> Result<GitPlan, SyncError> {
+        if laptop.repos.is_empty() && server.repos.is_empty() {
+            return Ok(GitPlan {
+                scope: SyncScope::Everything,
+                unpushed: Vec::new(),
+            });
+        }
+        let mut unpushed = Vec::new();
+        let mut repos = BTreeMap::new();
+        for root in laptop.repos.union(&server.repos) {
+            if !laptop.repos.contains(root) || !server.repos.contains(root) {
+                let host = if laptop.repos.contains(root) {
+                    self.laptop_name
+                } else {
+                    self.server_name
+                };
+                unpushed.push(UnpushedWorkState {
+                    host: host.to_owned(),
+                    commits_ahead: 0,
+                    dirty: false,
+                    summary: format!(
+                        "{}: exists only on this host, so its files are not synced",
+                        repo_label(root)
+                    ),
+                });
+                repos.insert(root.clone(), RepoRules::Skipped);
+                continue;
+            }
+            let mut tracked = self.tracked_files(Side::Laptop, root)?;
+            tracked.extend(self.tracked_files(Side::Server, root)?);
+            repos.insert(root.clone(), RepoRules::new(tracked));
+            for (side, host) in [
+                (Side::Laptop, self.laptop_name),
+                (Side::Server, self.server_name),
+            ] {
+                unpushed.extend(self.unpushed_work(side, host, root)?);
+            }
+        }
+
+        let mut tree = Dir::default();
+        for root in repos.keys().filter(|root| !root.is_empty()) {
+            tree.dir_at(root).is_repo = true;
+        }
+        for file in laptop.files.iter().chain(&server.files) {
+            tree.add_file(file);
+        }
+        let mut queries = BTreeMap::new();
+        tree.collect_queries("", "", self.laptop_root, &mut queries);
+        for (root, rules) in &mut repos {
+            if let RepoRules::Synced { ignored, .. } = rules
+                && let Some(paths) = queries.get(root)
+            {
+                *ignored = self.ignored_paths(root, paths)?;
+            }
+        }
+        let mut paths = BTreeSet::new();
+        tree.collect_scope("", None, &repos, &mut paths);
+        if paths.len() > MAX_SCOPE_PATHS {
+            return Err(SyncError::refused(format!(
+                "git ignores {} separate files here, more than Unison can sync ({MAX_SCOPE_PATHS}); ignore their directories instead, or `exclude` them in .sync.toml",
+                paths.len()
+            )));
+        }
+        Ok(GitPlan {
+            scope: SyncScope::Paths(paths),
+            unpushed,
+        })
+    }
+
+    /// Runs a script inside the repository at `root` on one host. Git must find the repository at
+    /// that exact directory; it never falls back to one further up.
+    fn run_in_repo(
+        &self,
+        side: Side,
+        root: &str,
+        script: &str,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, SyncError> {
+        let label = format!("git in {}", repo_label(root));
+        let guarded = format!(
+            "GIT_CEILING_DIRECTORIES=$(dirname -- \"$(pwd -P)\") && export GIT_CEILING_DIRECTORIES \
+             && export GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0 && {script}"
+        );
+        match side {
+            Side::Laptop => checked_stdout(
+                laptop_command("sh")
+                    .current_dir(self.laptop_root.join(root))
+                    .args(["-c", &guarded]),
+                Stdio::null(),
+                &label,
+                timeout,
+            ),
+            Side::Server => {
+                let dir = shell_quote(&join_rel(self.rel_home, root))?;
+                self.transport.run_script(
+                    &format!("{label} on {}", self.server_name),
+                    &format!("cd \"$HOME/\"{dir} && {guarded}"),
+                    timeout,
+                )
+            }
+        }
+    }
+
+    /// Files in the index of the repository at `root`, as folder-relative paths.
+    fn tracked_files(&self, side: Side, root: &str) -> Result<HashSet<String>, SyncError> {
+        let out = self.run_in_repo(side, root, "git ls-files -z", QUERY_TIMEOUT)?;
+        Ok(nul_separated(&out)
+            .map(|path| join_rel(root, &path))
+            .collect())
+    }
+
+    /// Commits on no remote branch and uncommitted changes to tracked files, if any.
+    fn unpushed_work(
+        &self,
+        side: Side,
+        host: &str,
+        root: &str,
+    ) -> Result<Option<UnpushedWorkState>, SyncError> {
+        let out = self.run_in_repo(
+            side,
+            root,
+            "if git rev-parse -q --verify HEAD >/dev/null; \
+             then git rev-list --count HEAD --not --remotes; else echo 0; fi \
+             && git status --porcelain --untracked-files=no",
+            QUERY_TIMEOUT,
+        )?;
+        let text = String::from_utf8_lossy(&out);
+        let mut lines = text.lines();
+        let commits_ahead: usize = lines
+            .next()
+            .and_then(|count| count.trim().parse().ok())
+            .ok_or_else(|| {
+                SyncError::refused(format!(
+                    "unexpected output from git in {} on {host}",
+                    repo_label(root)
+                ))
+            })?;
+        let changes = lines.count();
+        let parts: Vec<String> = [
+            (commits_ahead, "unpushed commit"),
+            (changes, "uncommitted change"),
+        ]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, what)| format!("{n} {what}{}", if n == 1 { "" } else { "s" }))
+        .collect();
+        Ok((!parts.is_empty()).then(|| UnpushedWorkState {
+            host: host.to_owned(),
+            commits_ahead,
+            dirty: changes > 0,
+            summary: format!(
+                "{}: {}; the hosts may run different code",
+                repo_label(root),
+                parts.join(", ")
+            ),
+        }))
+    }
+
+    /// Asks the laptop's git which of `paths` (folder-relative; directories end with `/`) the
+    /// repository at `root` ignores. Tracked files never count as ignored.
+    fn ignored_paths(&self, root: &str, paths: &[String]) -> Result<HashSet<String>, SyncError> {
+        let mut input = tempfile::tempfile()?;
+        for path in paths {
+            let rel = path
+                .strip_prefix(root)
+                .map_or(path.as_str(), |rest| rest.trim_start_matches('/'));
+            // `./` keeps a leading `:` or `-` from being read as pathspec magic or an option.
+            write!(input, "./{rel}\0")?;
+        }
+        input.rewind()?;
+        let repo = self.laptop_root.join(root);
+        let out = check_ignore(&repo, input, &format!("git in {}", repo_label(root)))?;
+        Ok(nul_separated(&out)
+            .filter_map(|path| path.strip_prefix("./").map(|rel| join_rel(root, rel)))
+            .collect())
+    }
+
+    /// Makes sure the control center has the folder's own repository, so tracked files travel
+    /// through git and the first push can stick to ignored files. A repository without a remote
+    /// gets a bare one on the control center first.
+    pub fn prepare_enrollment(&self, folder_id: &str) -> Result<(), SyncError> {
+        let url = self.laptop_remote_url()?;
+        let bare = match &url {
+            Some(url) => self.managed_repo(url)?,
+            None => Some(format!("{BARE_REPOS_DIR}/{folder_id}.git")),
+        };
+        let (clone_from, branch) = match (bare, url) {
+            (Some(bare), url) => {
+                let branch = self.publish_to_bare_repo(&bare, url.is_none())?;
+                (format!("\"$HOME/\"{}", shell_quote(&bare)?), Some(branch))
+            }
+            (None, Some(url)) if !holds_password(&url) => (shell_quote(&url)?, None),
+            (None, _) => {
+                return Err(SyncError::refused(format!(
+                    "the git remote of {} has a password in its URL, which cloning would send to {}; move it to a credential helper",
+                    self.laptop_root.display(),
+                    self.server_name
+                )));
+            }
+        };
+        let branch_arg = branch
+            .map(|b| shell_quote(&b).map(|b| format!("--branch {b} ")))
+            .transpose()?
+            .unwrap_or_default();
+        self.transport.run_script(
+            &format!("git clone on {}", self.server_name),
+            &format!(
+                "dir=\"$HOME/\"{dir}; from={clone_from}; export GIT_TERMINAL_PROMPT=0; \
+                 if [ -e \"$dir/{GIT_DIR}\" ]; then exit 0; fi; \
+                 if [ -d \"$dir\" ] && [ -n \"$(ls -A -- \"$dir\")\" ]; then \
+                 echo \"~/\"{dir}\" has files but is not a git repository; move it aside first\" >&2; exit 1; fi; \
+                 mkdir -p -- \"$(dirname -- \"$dir\")\" && git clone -q {branch_arg}-- \"$from\" \"$dir\"",
+                dir = shell_quote(self.rel_home)?,
+            ),
+            TRANSFER_TIMEOUT,
+        )?;
+        Ok(())
+    }
+
+    /// URL of the current branch's remote, or of `origin`, or of the first remote.
+    fn laptop_remote_url(&self) -> Result<Option<String>, SyncError> {
+        let out = self.run_in_repo(
+            Side::Laptop,
+            "",
+            "branch=$(git symbolic-ref -q --short HEAD || true); \
+             name=$(git config --get \"branch.$branch.remote\" || true); \
+             if [ -z \"$name\" ] || [ \"$name\" = . ]; then \
+             name=$(git remote | grep -x origin || git remote | head -n 1); fi; \
+             if [ -n \"$name\" ]; then git remote get-url -- \"$name\"; fi",
+            QUERY_TIMEOUT,
+        )?;
+        let url = String::from_utf8_lossy(&out).trim().to_owned();
+        Ok((!url.is_empty()).then_some(url))
+    }
+
+    /// Home-relative path of the bare repository `url` names, if foldersync manages it.
+    fn managed_repo(&self, url: &str) -> Result<Option<String>, SyncError> {
+        let prefix = self.transport.git_url(BARE_REPOS_DIR)?;
+        Ok(url
+            .strip_prefix(&prefix)
+            .filter(|rest| rest.starts_with('/'))
+            .map(|rest| format!("{BARE_REPOS_DIR}{rest}")))
+    }
+
+    /// Creates the bare repository if needed, pushes the laptop's branches and tags while it is
+    /// empty, and with `add_remote` makes it the laptop's `origin`. Returns the current branch.
+    fn publish_to_bare_repo(&self, bare: &str, add_remote: bool) -> Result<String, SyncError> {
+        let head = self.run_in_repo(
+            Side::Laptop,
+            "",
+            "git symbolic-ref -q --short HEAD && git rev-parse -q --verify HEAD >/dev/null",
+            QUERY_TIMEOUT,
+        );
+        let branch = match head {
+            Ok(out) => String::from_utf8_lossy(&out).trim().to_owned(),
+            Err(SyncError::CommandFailed { .. }) => {
+                return Err(SyncError::refused(format!(
+                    "{} has no remote, and no branch with a commit is checked out; commit first, so the control center can get the code",
+                    self.laptop_root.display()
+                )));
+            }
+            Err(err) => return Err(err),
+        };
+        let quoted_branch = shell_quote(&branch)?;
+        let created = self.transport.run_script(
+            &format!("git init on {}", self.server_name),
+            &format!(
+                "bare=\"$HOME/\"{bare}; \
+                 if [ ! -e \"$bare/HEAD\" ]; then \
+                 mkdir -p -- \"$(dirname -- \"$bare\")\" \
+                 && git init -q --bare --initial-branch={quoted_branch} -- \"$bare\" || exit 1; fi; \
+                 git --git-dir=\"$bare\" for-each-ref --count=1",
+                bare = shell_quote(bare)?,
+            ),
+            QUERY_TIMEOUT,
+        )?;
+
+        let url = shell_quote(&self.transport.git_url(bare)?)?;
+        let ssh = self
+            .transport
+            .git_ssh_command()
+            .map(|command| shell_quote(&command))
+            .transpose()?;
+        let mut steps = Vec::new();
+        if let Some(ssh) = &ssh {
+            steps.push(format!("export GIT_SSH_COMMAND={ssh}"));
+        }
+        if created.is_empty() {
+            steps.push(format!(
+                "git push -q {url} 'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'"
+            ));
+        }
+        if add_remote {
+            // Only after the push, so a failed enrollment leaves the repository as it was.
+            steps.push(format!("git remote add {REMOTE_NAME} {url}"));
+            if let Some(ssh) = &ssh {
+                steps.push(format!("git config core.sshCommand {ssh}"));
+            }
+        }
+        steps.push(format!("git fetch -q {REMOTE_NAME}"));
+        if add_remote {
+            steps.push(format!(
+                "git branch -q --set-upstream-to={REMOTE_NAME}/{quoted_branch} {quoted_branch}"
+            ));
+        }
+        self.run_in_repo(Side::Laptop, "", &steps.join(" && "), TRANSFER_TIMEOUT)?;
+        Ok(branch)
+    }
+}
+
+/// How sync treats the files of one repository.
+#[derive(Debug)]
+enum RepoRules {
+    /// On one host only.
+    Skipped,
+    Synced {
+        /// Paths the laptop's git ignores; directories end with `/`.
+        ignored: HashSet<String>,
+        /// Files in either host's index.
+        tracked: HashSet<String>,
+        /// Every directory above a tracked file.
+        tracked_dirs: HashSet<String>,
+    },
+}
+
+impl RepoRules {
+    fn new(tracked: HashSet<String>) -> Self {
+        let tracked_dirs = tracked
+            .iter()
+            .flat_map(|path| {
+                path.match_indices('/')
+                    .map(|(idx, _)| path[..idx].to_owned())
+            })
+            .collect();
+        Self::Synced {
+            ignored: HashSet::new(),
+            tracked,
+            tracked_dirs,
+        }
+    }
+}
+
+/// Both hosts' files of a folder as one tree.
+#[derive(Debug, Default)]
+struct Dir {
+    is_repo: bool,
+    /// A symlink on the laptop: sync ignores symlinks, so nothing below it is reachable.
+    is_link: bool,
+    dirs: BTreeMap<String, Dir>,
+    files: BTreeSet<String>,
+}
+
+impl Dir {
+    fn dir_at(&mut self, path: &str) -> &mut Self {
+        path.split('/').fold(self, |dir, name| {
+            dir.dirs.entry(name.to_owned()).or_default()
+        })
+    }
+
+    fn add_file(&mut self, path: &str) {
+        let (dir, name) = match path.rsplit_once('/') {
+            Some((parent, name)) => (self.dir_at(parent), name),
+            None => (self, path),
+        };
+        dir.files.insert(name.to_owned());
+    }
+
+    fn holds_repo(&self) -> bool {
+        self.is_repo || self.dirs.values().any(Self::holds_repo)
+    }
+
+    /// Groups every path below `path` by the repository it belongs to, marking symlinked
+    /// directories, which git refuses to look through.
+    fn collect_queries(
+        &mut self,
+        path: &str,
+        repo: &str,
+        laptop_root: &Path,
+        queries: &mut BTreeMap<String, Vec<String>>,
+    ) {
+        let group = queries.entry(repo.to_owned()).or_default();
+        group.extend(self.files.iter().map(|name| join_rel(path, name)));
+        for (name, dir) in &mut self.dirs {
+            let child = join_rel(path, name);
+            dir.is_link = fs::symlink_metadata(laptop_root.join(&child))
+                .is_ok_and(|meta| meta.file_type().is_symlink());
+            if dir.is_link {
+                continue;
+            }
+            if dir.is_repo {
+                dir.collect_queries(&child, &child, laptop_root, queries);
+            } else {
+                queries
+                    .entry(repo.to_owned())
+                    .or_default()
+                    .push(format!("{child}/"));
+                dir.collect_queries(&child, repo, laptop_root, queries);
+            }
+        }
+    }
+
+    /// Adds the paths below `path` that sync may touch, naming whole directories where possible.
+    /// `rules` belong to the closest repository above, if there is one.
+    fn collect_scope(
+        &self,
+        path: &str,
+        rules: Option<&RepoRules>,
+        repos: &BTreeMap<String, RepoRules>,
+        scope: &mut BTreeSet<String>,
+    ) {
+        let rules = repos.get(path).or(rules);
+        if matches!(rules, Some(RepoRules::Skipped)) {
+            // Repositories nested in a skipped one are as unknown as the rest of it.
+            return;
+        }
+        for name in &self.files {
+            let file = join_rel(path, name);
+            let syncs = match rules {
+                // Ignore rules belong to git even where they are themselves ignored: a synced
+                // one would let the control center change what the laptop's git ignores.
+                Some(RepoRules::Synced {
+                    ignored, tracked, ..
+                }) => name != GITIGNORE && ignored.contains(&file) && !tracked.contains(&file),
+                Some(RepoRules::Skipped) => false,
+                None => true,
+            };
+            if syncs {
+                scope.insert(file);
+            }
+        }
+        for (name, dir) in &self.dirs {
+            let child = join_rel(path, name);
+            if dir.is_link {
+                continue;
+            }
+            // Git cannot re-include anything below an ignored directory, so all of it may sync
+            // unless a file there was tracked anyway or a nested repository has its own rules.
+            let whole = !dir.holds_repo()
+                && match rules {
+                    Some(RepoRules::Synced {
+                        ignored,
+                        tracked_dirs,
+                        ..
+                    }) => ignored.contains(&format!("{child}/")) && !tracked_dirs.contains(&child),
+                    Some(RepoRules::Skipped) => false,
+                    None => true,
+                };
+            if whole {
+                scope.insert(child);
+            } else {
+                dir.collect_scope(&child, rules, repos, scope);
+            }
+        }
+    }
+}
+
+/// Runs `git check-ignore` in `repo` over the NUL-separated paths in `input`.
+fn check_ignore(repo: &Path, input: File, label: &str) -> Result<Vec<u8>, SyncError> {
+    let mut cmd = laptop_command("sh");
+    if let Some(parent) = repo.parent() {
+        cmd.env("GIT_CEILING_DIRECTORIES", parent);
+    }
+    // Exit status 1 only means that nothing is ignored.
+    cmd.current_dir(repo)
+        .args(["-c", "git check-ignore --stdin -z || [ $? -eq 1 ]"]);
+    checked_stdout(&mut cmd, Stdio::from(input), label, QUERY_TIMEOUT)
+}
+
+/// A command free of `GIT_*` variables, which would point git at another repository.
+fn laptop_command(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("GIT_") {
+            cmd.env_remove(&key);
+        }
+    }
+    cmd
+}
+
+/// True for an HTTP(S) URL with credentials before the host name.
+fn holds_password(url: &str) -> bool {
+    url.strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .and_then(|rest| rest.split('/').next())
+        .is_some_and(|authority| authority.contains('@'))
+}
+
+fn nul_separated(bytes: &[u8]) -> impl Iterator<Item = String> {
+    bytes
+        .split(|&b| b == 0)
+        .filter(|item| !item.is_empty())
+        .map(|item| String::from_utf8_lossy(item).into_owned())
+}
+
+fn join_rel(dir: &str, name: &str) -> String {
+    match (dir, name) {
+        ("", _) => name.to_owned(),
+        (_, "") => dir.to_owned(),
+        _ => format!("{dir}/{name}"),
+    }
+}
+
+fn repo_label(root: &str) -> String {
+    if root.is_empty() {
+        "repository".to_owned()
+    } else {
+        format!("repository {root}")
+    }
+}

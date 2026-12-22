@@ -1,0 +1,340 @@
+//! End-to-end tests for folders that are, or contain, git repositories.
+
+mod common;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use common::{FoldersyncCli, scrub_foldersync_env, setup_env};
+use foldersync::config::Config;
+use foldersync::manifest::MANIFEST_FILE;
+
+struct Hosts {
+    _tmp: tempfile::TempDir,
+    cli: FoldersyncCli,
+    laptop: PathBuf,
+    server: PathBuf,
+    server_home: PathBuf,
+}
+
+/// A folder `apps/Repo` on the laptop, with the given manifest and nothing on the server.
+fn hosts(manifest: &str) -> Hosts {
+    let (tmp, laptop_home, server_home, cfg) = setup_env();
+    let cli = FoldersyncCli::new(
+        &tmp,
+        &laptop_home,
+        &Config {
+            mass_delete_min_files: 100,
+            ..cfg
+        },
+    );
+    let laptop = laptop_home.join("apps/Repo");
+    fs::create_dir_all(&laptop).unwrap();
+    fs::write(laptop.join(MANIFEST_FILE), manifest).unwrap();
+    Hosts {
+        _tmp: tmp,
+        cli,
+        laptop,
+        server: server_home.join("apps/Repo"),
+        server_home,
+    }
+}
+
+impl Hosts {
+    fn enroll(&self) {
+        self.cli.run_ok(&["enroll", self.laptop.to_str().unwrap()]);
+    }
+
+    fn sync(&self) {
+        self.cli.run_ok(&["sync", "--no-notify", "--json"]);
+    }
+
+    /// `host: summary` for each unpushed-work entry of the folder.
+    fn unpushed(&self) -> Vec<String> {
+        let out = self.cli.run_ok(&["status", "--local-only", "--json"]);
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        report["folders"][0]["unpushed_work"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|work| {
+                format!(
+                    "{}: {}",
+                    work["host"].as_str().unwrap(),
+                    work["summary"].as_str().unwrap()
+                )
+            })
+            .collect()
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let mut cmd = Command::new("git");
+    scrub_foldersync_env(&mut cmd);
+    let out = cmd
+        .current_dir(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .expect("spawn git");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+fn write(root: &Path, rel: &str, text: &str) {
+    let path = root.join(rel);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+
+fn read(root: &Path, rel: &str) -> String {
+    fs::read_to_string(root.join(rel)).unwrap()
+}
+
+fn commit_all(dir: &Path, message: &str) {
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-q", "-m", message]);
+}
+
+/// A repository with ignored state in a directory, a flat pattern, and a force-added file.
+fn init_repo(dir: &Path) {
+    git(dir, &["init", "-q", "-b", "trunk"]);
+    write(dir, ".gitignore", "state/\n*.db\n!keep.db\n");
+    write(dir, "src/main.rs", "v1\n");
+    write(dir, "state/forced.txt", "tracked anyway\n");
+    write(dir, "keep.db", "tracked\n");
+    git(dir, &["add", "-f", "state/forced.txt"]);
+    commit_all(dir, "first");
+}
+
+#[test]
+fn repo_without_remote_gets_one_and_syncs_only_ignored_files() {
+    let hosts =
+        hosts("[[secret]]\nname = \"tok\"\npaths = [\"state/token\"]\nplugin = \"report\"\n");
+    let (laptop, server) = (&hosts.laptop, &hosts.server);
+    init_repo(laptop);
+    write(laptop, "state/deep/run.json", "laptop state\n");
+    write(laptop, "state/token", "SECRET\n");
+    write(laptop, "data/x.db", "db\n");
+    write(laptop, "draft.txt", "untracked, not ignored\n");
+    hosts.enroll();
+
+    // The code arrived through the new bare repository, the ignored state through Unison.
+    let bare = hosts
+        .server_home
+        .join(".local/share/foldersync/git/Repo.git");
+    let head = git(laptop, &["rev-parse", "HEAD"]);
+    for (dir, rev) in [(&bare, "trunk"), (server, "HEAD"), (laptop, "origin/trunk")] {
+        assert_eq!(git(dir, &["rev-parse", rev]), head, "{}", dir.display());
+    }
+    assert_eq!(
+        git(laptop, &["rev-parse", "--abbrev-ref", "@{upstream}"]),
+        "origin/trunk"
+    );
+    assert_eq!(git(server, &["branch", "--show-current"]), "trunk");
+    assert_eq!(read(server, "state/deep/run.json"), "laptop state\n");
+    assert_eq!(read(server, "data/x.db"), "db\n");
+    assert!(!server.join("state/token").exists());
+    assert!(!server.join("draft.txt").exists());
+    assert_eq!(hosts.unpushed(), Vec::<String>::new());
+
+    // Ignored changes travel both ways, including deletions and files in new directories.
+    write(server, "state/deep/run.json", "server state\n");
+    write(server, "state/new/deeper/a", "a\n");
+    write(server, "other/y.db", "y\n");
+    fs::remove_file(laptop.join("data/x.db")).unwrap();
+    // Everything else stays put, whatever the control center does with it.
+    write(server, "src/main.rs", "evil\n");
+    write(server, "state/forced.txt", "evil\n");
+    write(server, "keep.db", "evil\n");
+    write(server, "src/build.rs", "evil\n");
+    write(server, ".gitignore", "*\n");
+    write(server, ".git/info/exclude", "*\n");
+    write(server, ".git/hooks/post-checkout", "evil\n");
+    hosts.sync();
+    assert_eq!(read(laptop, "state/deep/run.json"), "server state\n");
+    assert_eq!(read(laptop, "state/new/deeper/a"), "a\n");
+    assert_eq!(read(laptop, "other/y.db"), "y\n");
+    assert!(!server.join("data/x.db").exists());
+    assert!(!laptop.join("src/build.rs").exists());
+    assert!(!laptop.join(".git/hooks/post-checkout").exists());
+    assert_eq!(git(laptop, &["status", "--porcelain"]), "?? draft.txt");
+    assert_eq!(read(laptop, "state/forced.txt"), "tracked anyway\n");
+    assert_eq!(
+        hosts.unpushed(),
+        ["control-center: repository: 4 uncommitted changes; the hosts may run different code"]
+    );
+
+    // Committing and pushing on each host clears the state on the next sync.
+    git(server, &["checkout", "-q", "."]);
+    fs::remove_file(server.join("src/build.rs")).unwrap();
+    write(laptop, "src/main.rs", "v2\n");
+    git(laptop, &["commit", "-q", "-am", "second"]);
+    hosts.sync();
+    assert_eq!(read(server, "src/main.rs"), "v1\n");
+    assert_eq!(
+        hosts.unpushed(),
+        ["laptop: repository: 1 unpushed commit; the hosts may run different code"]
+    );
+    git(laptop, &["push", "-q"]);
+    hosts.sync();
+    assert_eq!(hosts.unpushed(), Vec::<String>::new());
+    git(server, &["pull", "-q"]);
+    assert_eq!(read(server, "src/main.rs"), "v2\n");
+}
+
+#[test]
+fn a_file_that_becomes_tracked_stops_syncing_without_being_deleted() {
+    let hosts = hosts("");
+    let (laptop, server) = (&hosts.laptop, &hosts.server);
+    init_repo(laptop);
+    write(laptop, "a.db", "one\n");
+    hosts.enroll();
+    assert_eq!(read(server, "a.db"), "one\n");
+
+    // Tracked on the control center only: its index protects it from the laptop's copy.
+    git(server, &["add", "-f", "a.db"]);
+    write(laptop, "a.db", "two\n");
+    hosts.sync();
+    assert_eq!(read(server, "a.db"), "one\n");
+    git(server, &["rm", "-q", "--cached", "a.db"]);
+
+    // Tracked on the laptop only, then deleted on the control center.
+    git(laptop, &["add", "-f", "a.db"]);
+    fs::remove_file(server.join("a.db")).unwrap();
+    hosts.sync();
+    assert_eq!(read(laptop, "a.db"), "two\n");
+    assert!(!server.join("a.db").exists());
+}
+
+#[test]
+fn repo_with_a_remote_is_cloned_from_it_and_re_enrolls_after_a_reinstall() {
+    let hosts = hosts("");
+    let (laptop, server) = (&hosts.laptop, &hosts.server);
+    let upstream = hosts.server_home.join("upstream.git");
+    git(
+        &hosts.server_home,
+        &["init", "-q", "--bare", "-b", "trunk", "upstream.git"],
+    );
+    init_repo(laptop);
+    let url = upstream.to_str().unwrap();
+    git(laptop, &["remote", "add", "gh", url]);
+    git(laptop, &["push", "-q", "-u", "gh", "trunk"]);
+    write(laptop, "state/s", "s\n");
+
+    // Existing files that are not a repository are never cloned over.
+    write(server, "leftover", "x\n");
+    let text = hosts.cli.run_err(&["enroll", laptop.to_str().unwrap()]);
+    assert!(text.contains("not a git repository"), "{text}");
+    fs::remove_dir_all(server).unwrap();
+
+    hosts.enroll();
+    assert_eq!(git(server, &["remote", "get-url", "origin"]), url);
+    assert_eq!(read(server, "state/s"), "s\n");
+    assert!(!hosts.server_home.join(".local/share/foldersync").exists());
+
+    fs::remove_dir_all(server).unwrap();
+    hosts
+        .cli
+        .run_ok(&["enroll", "--re-enroll", laptop.to_str().unwrap()]);
+    assert_eq!(read(server, "src/main.rs"), "v1\n");
+    assert_eq!(read(server, "state/s"), "s\n");
+
+    // Reinstalling loses a bare repository too; re-enrolling a managed folder recreates it.
+    git(laptop, &["remote", "remove", "gh"]);
+    fs::remove_dir_all(server).unwrap();
+    let re_enroll = ["enroll", "--re-enroll", laptop.to_str().unwrap()];
+    hosts.cli.run_ok(&re_enroll);
+    fs::remove_dir_all(server).unwrap();
+    fs::remove_dir_all(hosts.server_home.join(".local")).unwrap();
+    hosts.cli.run_ok(&re_enroll);
+    assert_eq!(read(server, "src/main.rs"), "v1\n");
+}
+
+#[test]
+fn enroll_refuses_remotes_with_passwords_and_repos_without_commits() {
+    let hosts = hosts("");
+    let folder = hosts.laptop.to_str().unwrap();
+    git(&hosts.laptop, &["init", "-q", "-b", "trunk"]);
+    let text = hosts.cli.run_err(&["enroll", folder]);
+    assert!(text.contains("commit first"), "{text}");
+    assert_eq!(git(&hosts.laptop, &["remote"]), "");
+
+    git(
+        &hosts.laptop,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://u:hunter2@example.invalid/r",
+        ],
+    );
+    let text = hosts.cli.run_err(&["enroll", folder]);
+    assert!(text.contains("password in its URL"), "{text}");
+    assert!(!text.contains("hunter2"), "{text}");
+}
+
+#[test]
+fn nested_repos_follow_their_own_rules() {
+    let hosts = hosts("");
+    let (laptop, server) = (&hosts.laptop, &hosts.server);
+    write(laptop, "plain/notes.md", "n\n");
+    for root in [laptop, server] {
+        init_repo(&{
+            fs::create_dir_all(root.join("repos/both")).unwrap();
+            root.join("repos/both")
+        });
+    }
+    write(laptop, "repos/both/state/s", "s\n");
+    write(laptop, "repos/both/untracked", "u\n");
+    write(laptop, "repos/loose/file", "f\n");
+    fs::create_dir_all(laptop.join("repos/only")).unwrap();
+    init_repo(&laptop.join("repos/only"));
+    write(laptop, "repos/only/state/s", "s\n");
+    hosts.enroll();
+
+    assert_eq!(read(server, "plain/notes.md"), "n\n");
+    assert_eq!(read(server, "repos/loose/file"), "f\n");
+    assert_eq!(read(server, "repos/both/state/s"), "s\n");
+    assert!(!server.join("repos/both/untracked").exists());
+    assert!(!server.join("repos/only").exists());
+    let unpushed = hosts.unpushed();
+    assert!(
+        unpushed.iter().any(|w| w
+            == "laptop: repository repos/only: exists only on this host, so its files are not synced"),
+        "{unpushed:?}"
+    );
+
+    // A repository the control center plants around synced files only stops them from syncing.
+    git(&server.join("plain"), &["init", "-q"]);
+    write(server, "plain/notes.md", "evil\n");
+    hosts.sync();
+    assert_eq!(read(laptop, "plain/notes.md"), "n\n");
+    assert!(!laptop.join("plain/.git").exists());
+}
+
+#[test]
+fn odd_names_and_symlinked_dirs_do_not_confuse_git() {
+    let hosts = hosts("");
+    let (laptop, server) = (&hosts.laptop, &hosts.server);
+    init_repo(laptop);
+    for name in [":(top)a.db", "-b.db", "sp ace.db", "жук.db", "q\"uote*.db"] {
+        write(laptop, name, "x\n");
+    }
+    write(laptop, "real/in.db", "x\n");
+    std::os::unix::fs::symlink("real", laptop.join("link")).unwrap();
+    hosts.enroll();
+    for name in [":(top)a.db", "-b.db", "sp ace.db", "жук.db", "q\"uote*.db"] {
+        assert_eq!(read(server, name), "x\n", "{name}");
+    }
+
+    write(server, "link/evil.db", "x\n");
+    hosts.sync();
+    assert!(!laptop.join("real/evil.db").exists());
+}

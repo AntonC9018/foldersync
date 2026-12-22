@@ -203,16 +203,25 @@ pub fn deadline_after(timeout: Duration) -> Instant {
     now.checked_add(timeout).unwrap_or(now)
 }
 
-/// Spawns `cmd` with stdin closed and piped output, then collects its output under `timeout`.
-/// Stdout is kept in full up to [`MAX_PARSED_OUTPUT`] (more fails the command); stderr keeps a
-/// diagnostic tail.
+/// Runs `cmd` with stdin closed; see [`output_with_stdin`].
 pub fn output_with_timeout(
     cmd: &mut Command,
     label: &str,
     timeout: Duration,
 ) -> Result<Output, SyncError> {
+    output_with_stdin(cmd, Stdio::null(), label, timeout)
+}
+
+/// Spawns `cmd` reading `stdin`, then collects its output under `timeout`. Stdout is kept in full
+/// up to [`MAX_PARSED_OUTPUT`] (more fails the command); stderr keeps a diagnostic tail.
+pub fn output_with_stdin(
+    cmd: &mut Command,
+    stdin: Stdio,
+    label: &str,
+    timeout: Duration,
+) -> Result<Output, SyncError> {
     let mut child = SupervisedChild::spawn(
-        cmd.stdin(Stdio::null())
+        cmd.stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped()),
     )?;

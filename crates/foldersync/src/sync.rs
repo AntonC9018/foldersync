@@ -23,13 +23,14 @@ use crate::discovery::{
     DiscoveredFolder, discover_folders_with_known, find_nested_manifest, preferred_folder_id,
 };
 use crate::error::SyncError;
-use crate::manifest::{HooksConfig, MANIFEST_FILE, ValidatedManifest};
+use crate::git::{GitFolder, GitPlan, Replica, SyncScope};
+use crate::manifest::{HooksConfig, MANIFEST_FILE, SyncPathFilter, ValidatedManifest};
 use crate::notify::{Urgency, notify_once_per_state};
 use crate::registry::{AcceptedManifest, LenientManifestLoad, Registry, RegistryEntry, now_unix};
 use crate::ssh::{EntryKinds, RemoteTransport, list_local_tree};
 use crate::status::{
-    ConflictRecord, FolderState, MassDeleteRecord, ProbeStamp, SyncOutcome, acquire_state_lock,
-    read_status, record_remote_offline,
+    ConflictRecord, FolderState, MassDeleteRecord, ProbeStamp, SyncOutcome, UnpushedWorkState,
+    acquire_state_lock, read_status, record_remote_offline,
 };
 use crate::unison::{self, ApplySummary, GuardedSyncResult, PlannedAction, SyncDirection};
 
@@ -319,20 +320,36 @@ pub fn enroll_folder(
     };
 
     let validated = accepted.to_validated()?;
-    ensure_sync_supported(&accepted.path, &validated)?;
+    ensure_manifest_supported(&validated)?;
     let transport = RemoteTransport::from_config(cfg)?;
     let probed_at = ProbeStamp::now();
     if !transport.is_online()? {
         record_remote_offline(&state_dir, probed_at);
         return Err(SyncError::HostOffline(cfg.remote_display_name()));
     }
-    transport.ensure_remote_dir(&accepted.rel_home)?;
+    let replicas = ReplicaScope {
+        local_root: &accepted.path,
+        rel_home: &accepted.rel_home,
+        transport: &transport,
+        manifest: &validated,
+        pass: SyncPass::Enroll,
+    };
+    let git_folder = git_folder(cfg, &accepted, &transport);
+    let laptop = replicas.list(ReplicaSide::Laptop)?;
+    if laptop.repos.contains("") {
+        git_folder.prepare_enrollment(&accepted.folder_id)?;
+    } else {
+        transport.ensure_remote_dir(&accepted.rel_home)?;
+    }
+    let server = replicas.list(ReplicaSide::Server)?;
+    let GitPlan { scope, unpushed } = git_folder.plan(&laptop, &server)?;
 
     let summary = unison::run_enroll(
         &cfg.unison_command,
         &accepted.path,
         &accepted.rel_home,
         &transport,
+        &scope,
         &validated.unison_ignores_os(),
     )?;
 
@@ -358,6 +375,7 @@ pub fn enroll_folder(
     state.last_failed = summary.failed;
     state.conflicts.clear();
     state.mass_delete = None;
+    state.unpushed_work = unpushed;
     state.error = incomplete;
     state.save(&state_dir)?;
     Ok((accepted, summary))
@@ -475,6 +493,7 @@ struct SyncStateUpdate {
     last_failed: usize,
     conflicts: Vec<ConflictRecord>,
     mass_delete: Option<MassDeleteRecord>,
+    unpushed_work: Vec<UnpushedWorkState>,
     error: Option<String>,
 }
 
@@ -497,6 +516,7 @@ fn save_sync_state_locked(
     latest.last_failed = update.last_failed;
     latest.conflicts.clone_from(&update.conflicts);
     latest.mass_delete.clone_from(&update.mass_delete);
+    latest.unpushed_work.clone_from(&update.unpushed_work);
     latest.error.clone_from(&update.error);
     latest.save(state_dir)
 }
@@ -574,6 +594,7 @@ fn sync_one_folder(
         last_failed: initial_state.last_failed,
         conflicts: initial_state.conflicts,
         mass_delete: initial_state.mass_delete,
+        unpushed_work: initial_state.unpushed_work,
         error: initial_state.error,
     };
 
@@ -632,8 +653,7 @@ fn accept_local_manifest_edit(
     update: &mut SyncStateUpdate,
 ) -> Result<ValidatedManifest, SyncError> {
     let on_disk = ValidatedManifest::load_file(&accepted.path.join(MANIFEST_FILE))?;
-    // Walk the folder for git repositories before taking `.state.lock`.
-    ensure_sync_supported(&accepted.path, &on_disk)?;
+    ensure_manifest_supported(&on_disk)?;
     if on_disk.sha256 == accepted.manifest_sha256 {
         return Ok(on_disk);
     }
@@ -643,12 +663,7 @@ fn accept_local_manifest_edit(
     // an exclusion as accepted that the running transfer does not apply.
     let refreshed = prepare_acceptance(cfg, &accepted.path)?;
     let validated = refreshed.to_validated()?;
-    if refreshed.manifest_sha256 == on_disk.sha256 {
-        ensure_manifest_supported(&validated)?;
-    } else {
-        // Its exclusions differ from the walked snapshot's, so walk again (rare: a racing save).
-        ensure_sync_supported(&accepted.path, &validated)?;
-    }
+    ensure_manifest_supported(&validated)?;
     commit_acceptance(cfg, &refreshed)?;
     let renamed = refreshed.folder_id != accepted.folder_id;
     // Follow the committed snapshot at once, so a later failure records state under the new ID
@@ -681,27 +696,34 @@ fn sync_one_inner(
 
     let ignores = validated.unison_ignores_os();
     let now = now_unix();
-    let guard_scope = GuardScope {
+    let replicas = ReplicaScope {
         local_root: &accepted.path,
         rel_home: &accepted.rel_home,
         transport,
         manifest: &validated,
+        pass: SyncPass::Guarded,
     };
-    let guard_baseline = if opts.allow_mass_delete {
-        None
-    } else {
-        Some(GuardBaseline::capture(&guard_scope)?)
-    };
+    let laptop = replicas.list(ReplicaSide::Laptop)?;
+    let server = replicas.list(ReplicaSide::Server)?;
+    let GitPlan { scope, unpushed } =
+        git_folder(cfg, accepted, transport).plan(&laptop, &server)?;
+    update.unpushed_work = unpushed;
+    let guard = (!opts.allow_mass_delete).then(|| MassDeleteGuard {
+        replicas,
+        scope: &scope,
+        baseline: GuardBaseline::new(laptop, server),
+    });
 
     let result = unison::sync_with_guard(
         &cfg.unison_command,
         &accepted.path,
         &accepted.rel_home,
         transport,
+        &scope,
         &ignores,
         |actions| {
-            if let Some(baseline) = &guard_baseline
-                && let Some(md) = check_mass_deletions(cfg, &guard_scope, baseline, actions)?
+            if let Some(guard) = &guard
+                && let Some(md) = guard.check(cfg, actions)?
             {
                 update.mass_delete = Some(md.clone());
                 return Err(SyncError::MassDeleteBlocked {
@@ -775,14 +797,28 @@ fn sync_one_inner(
     }
 }
 
-/// A replica checked by the mass-deletion guard.
+fn git_folder<'a>(
+    cfg: &'a Config,
+    accepted: &'a AcceptedManifest,
+    transport: &'a RemoteTransport,
+) -> GitFolder<'a> {
+    GitFolder {
+        laptop_root: &accepted.path,
+        laptop_name: &cfg.local_host_name,
+        rel_home: &accepted.rel_home,
+        transport,
+        server_name: cfg.remote_name(),
+    }
+}
+
+/// One host's copy of a folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GuardSide {
+enum ReplicaSide {
     Laptop,
     Server,
 }
 
-impl GuardSide {
+impl ReplicaSide {
     /// Direction in which Unison propagates changes onto this side.
     const fn incoming(self) -> SyncDirection {
         match self {
@@ -799,30 +835,46 @@ impl GuardSide {
     }
 }
 
-/// Where the guard lists replica files and which of them Unison would propagate.
-struct GuardScope<'a> {
+/// Which kind of Unison run a listing is for; enrollment skips fewer names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncPass {
+    Enroll,
+    Guarded,
+}
+
+/// Where the replicas are and which of their files Unison would propagate.
+#[derive(Clone, Copy)]
+struct ReplicaScope<'a> {
     local_root: &'a Path,
     rel_home: &'a str,
     transport: &'a RemoteTransport,
     manifest: &'a ValidatedManifest,
+    pass: SyncPass,
 }
 
-impl GuardScope<'_> {
-    /// Lists the files on `side` that guarded sync propagates: regular files only (Unison runs
-    /// with `-links false`), minus Unison's built-in ignores and the manifest's exclusions.
+impl ReplicaScope<'_> {
+    fn filter(&self) -> SyncPathFilter<'_> {
+        match self.pass {
+            SyncPass::Enroll => self.manifest.enroll_path_filter(),
+            SyncPass::Guarded => self.manifest.sync_path_filter(),
+        }
+    }
+
+    /// Lists the repositories and files on `side` that sync reaches: regular files only (Unison
+    /// runs with `-links false`), minus Unison's built-in ignores and the manifest's exclusions.
     ///
     /// Unreadable directories that sync skips are ignored, as Unison never reads them; any other
     /// unreadable directory fails the listing so the guard never undercounts a replica.
-    fn list(&self, side: GuardSide) -> Result<Vec<String>, SyncError> {
-        let mut filter = self.manifest.sync_path_filter();
+    fn list(&self, side: ReplicaSide) -> Result<Replica, SyncError> {
+        let mut filter = self.filter();
         let (listing, root_label) = match side {
-            GuardSide::Laptop => (
+            ReplicaSide::Laptop => (
                 list_local_tree(self.local_root, EntryKinds::RegularFiles, |rel| {
                     filter.skips(rel)
                 })?,
                 self.local_root.display().to_string(),
             ),
-            GuardSide::Server => (
+            ReplicaSide::Server => (
                 self.transport
                     .list_remote_tree(self.rel_home, EntryKinds::RegularFiles)?,
                 format!("control center ~/{}", self.rel_home),
@@ -835,15 +887,22 @@ impl GuardScope<'_> {
         {
             return Err(dir.into_error(&root_label));
         }
-        Ok(listing
-            .entries
-            .into_iter()
-            .filter(|rel| !filter.skips(rel))
-            .collect())
+        Ok(Replica {
+            files: listing
+                .entries
+                .into_iter()
+                .filter(|rel| !filter.skips(rel))
+                .collect(),
+            repos: listing
+                .repos
+                .into_iter()
+                .filter(|rel| rel.is_empty() || !filter.skips(rel))
+                .collect(),
+        })
     }
 }
 
-/// Guarded files on both replicas, listed before Unison's update detection starts.
+/// Files on both replicas, listed before Unison's update detection starts.
 ///
 /// The guard's denominator must describe the replica state the plan was computed from. A listing
 /// taken only after detection counts files that appeared during detection; one taken only before
@@ -855,17 +914,17 @@ struct GuardBaseline {
 }
 
 impl GuardBaseline {
-    fn capture(scope: &GuardScope<'_>) -> Result<Self, SyncError> {
-        Ok(Self {
-            laptop: scope.list(GuardSide::Laptop)?.into_iter().collect(),
-            server: scope.list(GuardSide::Server)?.into_iter().collect(),
-        })
+    fn new(laptop: Replica, server: Replica) -> Self {
+        Self {
+            laptop: laptop.files.into_iter().collect(),
+            server: server.files.into_iter().collect(),
+        }
     }
 
-    const fn files(&self, side: GuardSide) -> &HashSet<String> {
+    const fn files(&self, side: ReplicaSide) -> &HashSet<String> {
         match side {
-            GuardSide::Laptop => &self.laptop,
-            GuardSide::Server => &self.server,
+            ReplicaSide::Laptop => &self.laptop,
+            ReplicaSide::Server => &self.server,
         }
     }
 }
@@ -885,7 +944,7 @@ struct DestructiveTargets<'a> {
 }
 
 impl<'a> DestructiveTargets<'a> {
-    fn for_side(side: GuardSide, actions: &'a [PlannedAction]) -> Self {
+    fn for_side(side: ReplicaSide, actions: &'a [PlannedAction]) -> Self {
         let direction = side.incoming();
         let mut targets = Self::default();
         for action in actions {
@@ -943,48 +1002,59 @@ fn strict_ancestors(path: &str) -> impl Iterator<Item = &str> {
     path.match_indices('/').map(move |(idx, _)| &path[..idx])
 }
 
-fn check_mass_deletions(
-    cfg: &Config,
-    scope: &GuardScope<'_>,
-    baseline: &GuardBaseline,
-    actions: &[PlannedAction],
-) -> Result<Option<MassDeleteRecord>, SyncError> {
-    for side in [GuardSide::Laptop, GuardSide::Server] {
-        let targets = DestructiveTargets::for_side(side, actions);
-        if targets.is_empty() {
-            continue;
-        }
-        let before = baseline.files(side);
-        let stable: Vec<String> = scope
-            .list(side)?
-            .into_iter()
-            .filter(|rel| before.contains(rel))
-            .collect();
-        let (delete_count, destroyers) = targets.affected(&stable);
-        if exceeds_mass_delete(
-            delete_count,
-            stable.len(),
-            cfg.mass_delete_threshold_percent,
-            cfg.mass_delete_min_files,
-        ) {
-            // Sample only planned paths that destroy counted files, in plan order.
-            let sample_paths: Vec<String> = actions
-                .iter()
-                .map(|a| a.path.as_str())
-                .filter(|path| destroyers.contains(path))
-                .take(5)
-                .map(ToOwned::to_owned)
+/// Stops a plan that would destroy most of either replica.
+struct MassDeleteGuard<'a> {
+    replicas: ReplicaScope<'a>,
+    /// Files outside it never sync, so they must not dilute the deleted share.
+    scope: &'a SyncScope,
+    baseline: GuardBaseline,
+}
+
+impl MassDeleteGuard<'_> {
+    fn check(
+        &self,
+        cfg: &Config,
+        actions: &[PlannedAction],
+    ) -> Result<Option<MassDeleteRecord>, SyncError> {
+        for side in [ReplicaSide::Laptop, ReplicaSide::Server] {
+            let targets = DestructiveTargets::for_side(side, actions);
+            if targets.is_empty() {
+                continue;
+            }
+            let before = self.baseline.files(side);
+            let stable: Vec<String> = self
+                .replicas
+                .list(side)?
+                .files
+                .into_iter()
+                .filter(|rel| before.contains(rel) && self.scope.contains(rel))
                 .collect();
-            return Ok(Some(MassDeleteRecord {
-                side: side.display_name(cfg),
+            let (delete_count, destroyers) = targets.affected(&stable);
+            if exceeds_mass_delete(
                 delete_count,
-                total_count: stable.len(),
-                sample_paths,
-                at: now_unix(),
-            }));
+                stable.len(),
+                cfg.mass_delete_threshold_percent,
+                cfg.mass_delete_min_files,
+            ) {
+                // Sample only planned paths that destroy counted files, in plan order.
+                let sample_paths: Vec<String> = actions
+                    .iter()
+                    .map(|a| a.path.as_str())
+                    .filter(|path| destroyers.contains(path))
+                    .take(5)
+                    .map(ToOwned::to_owned)
+                    .collect();
+                return Ok(Some(MassDeleteRecord {
+                    side: side.display_name(cfg),
+                    delete_count,
+                    total_count: stable.len(),
+                    sample_paths,
+                    at: now_unix(),
+                }));
+            }
         }
+        Ok(None)
     }
-    Ok(None)
 }
 
 const fn exceeds_mass_delete(deletes: usize, total: usize, pct: u8, min_files: usize) -> bool {
@@ -1669,23 +1739,6 @@ fn resolve_sync_targets(
     Ok((chosen, damaged))
 }
 
-/// Fails closed on git repositories (until #6) and on manifests requiring locks, app hooks,
-/// groups, or `SQLite` checkpointing (until #7), preventing tracked-code overwrites and unsafe
-/// copies of live databases.
-fn ensure_sync_supported(
-    folder_root: &Path,
-    manifest: &ValidatedManifest,
-) -> Result<(), SyncError> {
-    ensure_manifest_supported(manifest)?;
-    if contains_git_repo(folder_root, manifest)? {
-        return Err(SyncError::refused(format!(
-            "folder '{}' contains a git repository (.git); git-aware sync is not enabled yet (tracked in #6)",
-            folder_root.display()
-        )));
-    }
-    Ok(())
-}
-
 /// Fails closed on manifest features whose sync support is not implemented yet (#7).
 fn ensure_manifest_supported(manifest: &ValidatedManifest) -> Result<(), SyncError> {
     if !manifest.raw.databases.sqlite.is_empty()
@@ -1701,31 +1754,6 @@ fn ensure_manifest_supported(manifest: &ValidatedManifest) -> Result<(), SyncErr
         ));
     }
     Ok(())
-}
-
-/// Looks for a `.git` entry anywhere sync reaches. Paths the manifest excludes are never read,
-/// since sync never touches a repository inside them.
-fn contains_git_repo(folder_root: &Path, manifest: &ValidatedManifest) -> Result<bool, SyncError> {
-    let mut filter = manifest.sync_path_filter();
-    let iter = WalkDir::new(folder_root)
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(|e| {
-            e.depth() == 0
-                || e.file_name() == ".git"
-                || e.path()
-                    .strip_prefix(folder_root)
-                    .ok()
-                    .and_then(Path::to_str)
-                    .is_none_or(|rel| !filter.skips(rel))
-        });
-    for entry_res in iter {
-        let entry = entry_res.map_err(|e| SyncError::Io(io::Error::other(e)))?;
-        if entry.depth() > 0 && entry.file_name() == ".git" {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 /// Resolves folder ID using the same identity policy as discovery:
@@ -1839,12 +1867,23 @@ mod tests {
         incoming("deleted", path)
     }
 
+    fn mass_delete_guard(replicas: ReplicaScope<'_>) -> MassDeleteGuard<'_> {
+        MassDeleteGuard {
+            replicas,
+            scope: &SyncScope::Everything,
+            baseline: GuardBaseline::new(
+                replicas.list(ReplicaSide::Laptop).unwrap(),
+                replicas.list(ReplicaSide::Server).unwrap(),
+            ),
+        }
+    }
+
     fn files(names: &[&str]) -> Vec<String> {
         names.iter().map(|n| (*n).to_owned()).collect()
     }
 
     fn affected_count(actions: &[PlannedAction], side_files: &[String]) -> usize {
-        DestructiveTargets::for_side(GuardSide::Laptop, actions)
+        DestructiveTargets::for_side(ReplicaSide::Laptop, actions)
             .affected(side_files)
             .0
     }
@@ -1892,19 +1931,21 @@ mod tests {
         }
         let manifest = ValidatedManifest::parse_str("", Path::new(MANIFEST_FILE)).unwrap();
         let transport = RemoteTransport::Local { home: remote_home };
-        let scope = GuardScope {
+        let replicas = ReplicaScope {
             local_root: &root,
             rel_home: "f",
             transport: &transport,
             manifest: &manifest,
+            pass: SyncPass::Guarded,
         };
         let cfg = Config::default();
-        let baseline = GuardBaseline::capture(&scope).unwrap();
+        let guard = mass_delete_guard(replicas);
 
         // Ordinary updates come first in the plan but must not crowd out the destructive paths.
         let mut plan = vec![incoming("changed", "f0.txt"), incoming("changed", "f1.txt")];
         plan.extend((2..6).map(|i| incoming("new dir", &format!("f{i}.txt"))));
-        let md = check_mass_deletions(&cfg, &scope, &baseline, &plan)
+        let md = guard
+            .check(&cfg, &plan)
             .unwrap()
             .expect("replacing 4 of 6 files with directories must be blocked");
         assert_eq!((md.delete_count, md.total_count), (4, 6));
@@ -1929,19 +1970,24 @@ mod tests {
             ValidatedManifest::parse_str("exclude = [\"*.log\"]\n", Path::new(MANIFEST_FILE))
                 .unwrap();
         let transport = RemoteTransport::Local { home: remote_home };
-        let scope = GuardScope {
+        let replicas = ReplicaScope {
             local_root: &root,
             rel_home: "f",
             transport: &transport,
             manifest: &manifest,
+            pass: SyncPass::Guarded,
         };
         let cfg = Config::default();
 
         // One synced file plus ignored `.envrc`, manifest, excluded and symlink entries: deleting
         // the synced file deletes everything Unison propagates, so the guard must block it.
-        assert_eq!(scope.list(GuardSide::Laptop).unwrap(), ["synced.txt"]);
-        let baseline = GuardBaseline::capture(&scope).unwrap();
-        let md = check_mass_deletions(&cfg, &scope, &baseline, &[incoming_delete("synced.txt")])
+        assert_eq!(
+            replicas.list(ReplicaSide::Laptop).unwrap().files,
+            ["synced.txt"]
+        );
+        let guard = mass_delete_guard(replicas);
+        let md = guard
+            .check(&cfg, &[incoming_delete("synced.txt")])
             .unwrap()
             .expect("deleting the only synced file must be blocked");
         assert_eq!((md.delete_count, md.total_count), (1, 1));
@@ -1950,14 +1996,15 @@ mod tests {
         for i in 0..9 {
             fs::write(root.join(format!("old{i}.txt")), "o").unwrap();
         }
-        let baseline = GuardBaseline::capture(&scope).unwrap();
+        let guard = mass_delete_guard(replicas);
         for i in 0..11 {
             fs::write(root.join(format!("late{i}.txt")), "n").unwrap();
         }
         let plan: Vec<PlannedAction> = (0..9)
             .map(|i| incoming_delete(&format!("old{i}.txt")))
             .collect();
-        let md = check_mass_deletions(&cfg, &scope, &baseline, &plan)
+        let md = guard
+            .check(&cfg, &plan)
             .unwrap()
             .expect("9 of 10 files deleted must stay blocked");
         assert_eq!((md.delete_count, md.total_count), (9, 10));
@@ -1975,11 +2022,12 @@ mod tests {
         )
         .unwrap();
         let transport = RemoteTransport::Local { home: remote_home };
-        let scope = GuardScope {
+        let replicas = ReplicaScope {
             local_root: &laptop,
             rel_home: "f",
             transport: &transport,
             manifest: &manifest,
+            pass: SyncPass::Guarded,
         };
 
         let mut locks = Vec::new();
@@ -2004,16 +2052,23 @@ mod tests {
                 locks.push(lock);
             }
         }
-        assert_eq!(scope.list(GuardSide::Laptop).unwrap(), ["data/synced.txt"]);
-        assert_eq!(scope.list(GuardSide::Server).unwrap(), ["data/synced.txt"]);
-        GuardBaseline::capture(&scope).unwrap();
+        assert_eq!(
+            replicas.list(ReplicaSide::Laptop).unwrap().files,
+            ["data/synced.txt"]
+        );
+        assert_eq!(
+            replicas.list(ReplicaSide::Server).unwrap().files,
+            ["data/synced.txt"]
+        );
 
         // An unreadable directory that sync propagates must still fail closed on either side.
-        for (side, root) in [(GuardSide::Laptop, &laptop), (GuardSide::Server, &server)] {
+        for (side, root) in [
+            (ReplicaSide::Laptop, &laptop),
+            (ReplicaSide::Server, &server),
+        ] {
             let _data = LockedDir::lock(&root.join("data")).unwrap();
-            let err = scope.list(side).unwrap_err().to_string();
+            let err = replicas.list(side).unwrap_err().to_string();
             assert!(err.contains("data"), "{err}");
-            assert!(GuardBaseline::capture(&scope).is_err());
         }
     }
 }
