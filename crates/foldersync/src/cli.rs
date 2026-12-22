@@ -320,6 +320,9 @@ fn dispatch(cli: Cli) -> Result<i32, SyncError> {
                     if let Some(err) = &f.error {
                         warn!("  {}: {err}", f.folder_id);
                     }
+                    if let Some(warning) = &f.warning {
+                        warn!("  {}: {warning}", f.folder_id);
+                    }
                 }
             }
             let any_problem = report.folders.iter().any(|f| {

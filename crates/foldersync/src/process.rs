@@ -249,6 +249,28 @@ pub fn output_with_stdin(
     })
 }
 
+/// Waits until `pipe` delivers output, discarding it. Returns `false` if it closes first.
+pub fn wait_for_output(
+    pipe: &mut ChildStdout,
+    label: &str,
+    timeout: Duration,
+) -> Result<bool, SyncError> {
+    let deadline = deadline_after(timeout);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(SyncError::CommandTimedOut {
+                command: label.to_owned(),
+                seconds: timeout.as_secs(),
+                may_have_applied_changes: false,
+            });
+        }
+        if poll_ready(Some(pipe), None, left.min(POLL_STEP))?.0 {
+            return Ok(read_retrying(pipe, &mut [0u8; 64])? > 0);
+        }
+    }
+}
+
 /// Captures everything `child` writes to `stdout` / `stderr` and waits for it to exit, all before
 /// `deadline`. Once the child has exited, its status is returned even if a descendant holding a
 /// pipe open keeps draining past the deadline (for at most [`EXIT_DRAIN_GRACE`]).

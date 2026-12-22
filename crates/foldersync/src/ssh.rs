@@ -141,7 +141,12 @@ impl RemoteTransport {
         }
     }
 
-    pub fn unison_transport_args(&self) -> Result<Vec<String>, SyncError> {
+    /// Unison arguments for connecting. `server_wrapper` holds shell words the control center puts
+    /// before the Unison server command.
+    pub fn unison_transport_args(
+        &self,
+        server_wrapper: Option<&str>,
+    ) -> Result<Vec<String>, SyncError> {
         let Self::Ssh {
             ssh_command,
             ssh_key,
@@ -150,6 +155,11 @@ impl RemoteTransport {
             ..
         } = self
         else {
+            if server_wrapper.is_some() {
+                return Err(SyncError::refused(
+                    "hooks need a control center reached over SSH, not `local_remote_home`",
+                ));
+            }
             return Ok(Vec::new());
         };
         let mut args = Vec::new();
@@ -186,8 +196,16 @@ impl RemoteTransport {
             ssh_args.extend(["-o".to_owned(), opt.clone()]);
         }
         args.extend(["-sshargs".to_owned(), ssh_args.join(" ")]);
-        if let Some(server_cmd) = remote_unison_command {
-            args.extend(["-servercmd".to_owned(), server_cmd.clone()]);
+        let server_command = match (server_wrapper, remote_unison_command) {
+            (None, command) => command.clone(),
+            (Some(wrapper), command) => Some(format!(
+                "{} {}",
+                escape_server_command(wrapper),
+                command.as_deref().unwrap_or("unison")
+            )),
+        };
+        if let Some(command) = server_command {
+            args.extend(["-servercmd".to_owned(), command]);
         }
         Ok(args)
     }
@@ -398,6 +416,12 @@ impl RemoteTransport {
         cmd.arg("--").arg(host);
         cmd
     }
+}
+
+/// Escapes shell words so that they survive Unison, which splits `-servercmd` at spaces without
+/// regard to quotes and takes a backslash as the escape character.
+fn escape_server_command(words: &str) -> String {
+    words.replace('\\', "\\\\").replace(' ', "\\ ")
 }
 
 /// Runs `cmd` to completion and returns its stdout, failing on a non-zero exit.
@@ -681,7 +705,7 @@ mod tests {
             transport.unison_root(".local/share/ScheduleLib").unwrap(),
             "ssh://anton@control-center/.local/share/ScheduleLib"
         );
-        let args = transport.unison_transport_args().unwrap();
+        let args = transport.unison_transport_args(None).unwrap();
         assert!(
             args.iter()
                 .any(|a| a.contains("BatchMode=yes") && a.contains("IdentitiesOnly=yes"))

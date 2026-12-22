@@ -70,6 +70,10 @@ pub enum SyncError {
         total_count: usize,
     },
 
+    /// The folder's app is using it, so the folder waits for a later sync.
+    #[error("skipped because the folder is in use on {host}: {reason}")]
+    FolderBusy { host: String, reason: String },
+
     /// Remote host is unreachable.
     #[error("remote host unreachable: {0}")]
     HostOffline(String),

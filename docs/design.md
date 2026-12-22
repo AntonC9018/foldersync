@@ -141,16 +141,20 @@ One of three mechanisms keeps the app and the sync apart:
 - **`lock`:** a file the app holds with a *shared* `flock` while it runs. foldersync takes it
   *exclusively* on both hosts for the whole run. On the control center the lock is held through
   unison's server command (`flock -n <lock> unison …`), so it cannot drop halfway through.
+  - The lock is a path inside the folder. It never syncs, and foldersync creates it if it is
+    missing.
   - If either side is busy, foldersync skips the folder until the next hour.
   - An app that starts during a sync waits.
   - After 6 skipped hours in a row, foldersync notifies.
 - **`stop` / `start`:** shell commands run on both hosts. If `stop` fails, the folder is skipped.
-  On the control center they run under a guard, so `start` still runs if the laptop disconnects.
+  They run under a guard on each host, so `start` still runs if foldersync dies or the laptop
+  disconnects. The control center's sshd needs `ClientAliveInterval`, or it takes hours to notice
+  a lost laptop. A failed `start` there is only logged to its journal.
 - **`check-running`:** a command that exits 0 while the app runs. If it does, the
   folder is skipped. foldersync runs it before and after the sync and warns if the app started in
   between. The race in that gap is documented. It is meant for apps that start rarely.
 
-A folder with `[databases]` must declare one of the three.
+Hooks run with `sh` in the folder. A folder with `[databases]` must declare one of the three.
 
 ### Groups
 
@@ -167,10 +171,11 @@ Folders that belong to one app sync together, for example ScheduleLib's
 This works with either journal mode and imposes no structure on the app.
 
 1. With the lock or `stop` in effect, foldersync runs `PRAGMA wal_checkpoint(TRUNCATE)` on each
-   host. This is a no-op in rollback-journal mode. `x.db` alone now holds the whole database.
+   host, using the `sqlite3` command. This is a no-op in rollback-journal mode. `x.db` alone now
+   holds the whole database. A database that something still has open skips the folder.
 2. unison copies `x.db` like any other file. It writes a temporary file and renames it into place.
-3. `-journal`, `-wal` and `-shm` are never copied. The receiving side deletes stale ones, so
-   SQLite never applies an old write-ahead log to a new file.
+3. `-journal`, `-wal` and `-shm` are never copied. Before the copy, each side deletes the ones
+   whose database is missing, so SQLite never applies an old write-ahead log to a new file.
 
 The control center's Restic job takes a `VACUUM INTO` copy without the lock and backs that copy
 up.

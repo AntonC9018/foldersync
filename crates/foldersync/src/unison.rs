@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde::{Deserialize, Serialize};
 
+use crate::app_guard;
 use crate::error::SyncError;
 use crate::git::SyncScope;
 use crate::process::{
@@ -177,6 +178,35 @@ enum PlanReadOutcome {
     Eof,
 }
 
+/// One folder's roots and rules, shared by every Unison run over it.
+#[derive(Debug, Clone, Copy)]
+pub struct UnisonRun<'a> {
+    pub unison_cmd: &'a str,
+    pub local_root: &'a Path,
+    pub rel_home: &'a str,
+    pub transport: &'a RemoteTransport,
+    pub server_name: &'a str,
+    pub scope: &'a SyncScope,
+    pub ignores: &'a [OsString],
+    /// Shell words guarding the control center's side for as long as its Unison server runs.
+    pub server_wrapper: Option<&'a str>,
+}
+
+impl UnisonRun<'_> {
+    fn command(&self) -> Result<Command, SyncError> {
+        let mut cmd = Command::new(self.unison_cmd);
+        cmd.arg(self.local_root)
+            .arg(self.transport.unison_root(self.rel_home)?)
+            .args(["-ui", "text", "-dumbtty", "-confirmbigdel=false"])
+            .args(self.transport.unison_transport_args(self.server_wrapper)?)
+            .args(self.scope.unison_args());
+        for ignore in self.ignores {
+            cmd.arg("-ignore").arg(ignore);
+        }
+        Ok(cmd)
+    }
+}
+
 /// Runs a single Unison process with `-batch=false -auto -prefer <remote> -confirmbigdel=false
 /// -dumbtty`, reads its reconciliation plan up to the final propagation prompt, invokes
 /// `on_plan(&actions)`, and writes `y\n` if `on_plan` succeeds or aborts if `on_plan` fails. A plan
@@ -184,45 +214,21 @@ enum PlanReadOutcome {
 ///
 /// `.sync.toml` is ignored during normal bidirectional sync so a compromised control center can
 /// never overwrite the laptop's manifest without explicit review (`enroll` still pushes it).
-pub fn sync_with_guard<F>(
-    unison_cmd: &str,
-    local_root: &Path,
-    rel_home: &str,
-    transport: &RemoteTransport,
-    scope: &SyncScope,
-    ignores: &[OsString],
-    on_plan: F,
-) -> Result<GuardedSyncResult, SyncError>
+pub fn sync_with_guard<F>(run: &UnisonRun<'_>, on_plan: F) -> Result<GuardedSyncResult, SyncError>
 where
     F: FnOnce(&[PlannedAction]) -> Result<(), SyncError>,
 {
-    let remote_root = transport.unison_root(rel_home)?;
-    let mut cmd = Command::new(unison_cmd);
-    cmd.arg(local_root)
-        .arg(&remote_root)
-        .args([
-            "-ui",
-            "text",
-            "-auto",
-            "-batch=false",
-            "-confirmbigdel=false",
-            "-dumbtty",
-        ])
+    let unison_cmd = run.unison_cmd;
+    let mut cmd = run.command()?;
+    cmd.args(["-auto", "-batch=false"])
         .arg("-prefer")
-        .arg(&remote_root)
+        .arg(run.transport.unison_root(run.rel_home)?)
         // Interim trust-boundary protections until #9 incoming-review staging lands:
         // never propagate execute bits or symlinks (`-links false` ignores them during update
         // detection), and never overwrite `GUARDED_SYNC_IGNORED_NAMES`.
         .args(["-perms", "0", "-links", "false"]);
     for name in GUARDED_SYNC_IGNORED_NAMES {
         cmd.arg("-ignore").arg(format!("Name {name}"));
-    }
-    for arg in transport.unison_transport_args()? {
-        cmd.arg(arg);
-    }
-    cmd.args(scope.unison_args());
-    for ignore in ignores {
-        cmd.arg("-ignore").arg(ignore);
     }
 
     let mut child = SupervisedChild::spawn(
@@ -293,11 +299,7 @@ where
             if status.success() {
                 return Ok(GuardedSyncResult::UpToDate);
             }
-            return Err(SyncError::CommandFailed {
-                command: unison_cmd.to_owned(),
-                code: status.code(),
-                stderr_tail: stderr_tail(&stderr_buf).or_else(|| stderr_tail(&stdout_buf)),
-            });
+            return Err(run_failure(run, status.code(), &stderr_buf, &stdout_buf));
         }
         PlanReadOutcome::PromptReached => {}
     }
@@ -323,7 +325,7 @@ where
         let _ = s.flush();
     }
     let summary = finish_propagation(
-        unison_cmd,
+        run,
         &mut child,
         Capture::new(
             Some(stdout),
@@ -516,29 +518,11 @@ fn abort_child(
 
 /// Enrolls or re-enrolls a folder by forcing the laptop's copy onto the control center and
 /// initializing fresh archives.
-pub fn run_enroll(
-    unison_cmd: &str,
-    local_root: &Path,
-    rel_home: &str,
-    transport: &RemoteTransport,
-    scope: &SyncScope,
-    ignores: &[OsString],
-) -> Result<ApplySummary, SyncError> {
-    let remote_root = transport.unison_root(rel_home)?;
-    let mut cmd = Command::new(unison_cmd);
-    cmd.arg(local_root)
-        .arg(&remote_root)
-        .args(["-ui", "text", "-batch", "-ignorearchives", "-dumbtty"])
+pub fn run_enroll(run: &UnisonRun<'_>) -> Result<ApplySummary, SyncError> {
+    let mut cmd = run.command()?;
+    cmd.args(["-batch", "-ignorearchives"])
         .arg("-force")
-        .arg(local_root)
-        .arg("-confirmbigdel=false");
-    for arg in transport.unison_transport_args()? {
-        cmd.arg(arg);
-    }
-    cmd.args(scope.unison_args());
-    for ignore in ignores {
-        cmd.arg("-ignore").arg(ignore);
-    }
+        .arg(run.local_root);
 
     let mut child = SupervisedChild::spawn(
         cmd.stdin(Stdio::null())
@@ -548,7 +532,7 @@ pub fn run_enroll(
     let stdout = child.take_stdout();
     let stderr = child.take_stderr();
     finish_propagation(
-        unison_cmd,
+        run,
         &mut child,
         Capture::new(stdout, Vec::new(), CaptureLimit::Tail(DIAGNOSTIC_TAIL)),
         Capture::new(stderr, Vec::new(), CaptureLimit::Tail(DIAGNOSTIC_TAIL)),
@@ -558,7 +542,7 @@ pub fn run_enroll(
 /// Waits for a propagating Unison run to exit and parses its summary. Only the output tails are
 /// kept: the summary line comes last, and Unison may report every transferred path before it.
 fn finish_propagation(
-    unison_cmd: &str,
+    run: &UnisonRun<'_>,
     child: &mut SupervisedChild,
     mut stdout: Capture<ChildStdout>,
     mut stderr: Capture<ChildStderr>,
@@ -569,9 +553,9 @@ fn finish_propagation(
         &mut stderr,
         deadline_after(PROPAGATION_TIMEOUT),
     )?
-    .into_status(unison_cmd, PROPAGATION_TIMEOUT, true)?;
+    .into_status(run.unison_cmd, PROPAGATION_TIMEOUT, true)?;
     finalize_batch_summary(
-        unison_cmd,
+        run,
         &Output {
             status,
             stdout: stdout.bytes,
@@ -580,7 +564,18 @@ fn finish_propagation(
     )
 }
 
-fn finalize_batch_summary(unison_cmd: &str, output: &Output) -> Result<ApplySummary, SyncError> {
+/// Explains a Unison run that ended before it could plan or propagate anything.
+fn run_failure(run: &UnisonRun<'_>, code: Option<i32>, stderr: &[u8], stdout: &[u8]) -> SyncError {
+    app_guard::reported_failure(stderr, run.server_name).unwrap_or_else(|| {
+        SyncError::CommandFailed {
+            command: run.unison_cmd.to_owned(),
+            code,
+            stderr_tail: stderr_tail(stderr).or_else(|| stderr_tail(stdout)),
+        }
+    })
+}
+
+fn finalize_batch_summary(run: &UnisonRun<'_>, output: &Output) -> Result<ApplySummary, SyncError> {
     let exit_code = output.status.code().unwrap_or(3);
     let mut summary = parse_apply_output(
         &String::from_utf8_lossy(&output.stdout),
@@ -588,11 +583,12 @@ fn finalize_batch_summary(unison_cmd: &str, output: &Output) -> Result<ApplySumm
         exit_code,
     );
     if exit_code >= 3 && summary.raw_summary.is_none() {
-        return Err(SyncError::CommandFailed {
-            command: unison_cmd.to_owned(),
-            code: output.status.code(),
-            stderr_tail: stderr_tail(&output.stderr).or_else(|| stderr_tail(&output.stdout)),
-        });
+        return Err(run_failure(
+            run,
+            output.status.code(),
+            &output.stderr,
+            &output.stdout,
+        ));
     }
     if exit_code >= 2 && summary.failed == 0 {
         summary.failed = 1;

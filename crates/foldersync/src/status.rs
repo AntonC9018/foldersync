@@ -17,6 +17,9 @@ use crate::registry::{AcceptedManifest, Registry};
 use crate::ssh::{RemoteTransport, list_local_files};
 
 /// Outcome of the most recent sync attempt for a folder.
+/// Hourly syncs in a row that may skip a folder because its app is running before the user is told.
+pub const LOCK_SKIP_ALERT: u32 = 6;
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SyncOutcome {
@@ -212,7 +215,7 @@ impl FolderStatus {
             || !self.conflicts.is_empty()
             || self.mass_delete.is_some()
             || !self.unpushed_work.is_empty()
-            || self.consecutive_lock_skips >= 6
+            || self.consecutive_lock_skips >= LOCK_SKIP_ALERT
             || self.manifest_changed
             || self.manifest_error.is_some()
             || self.missing_secrets.values().any(|v| !v.is_empty())

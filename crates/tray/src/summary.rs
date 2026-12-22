@@ -4,7 +4,7 @@ use fetch_guard::tray::format::{
     BadgeColor, MAX_LINE_WIDTH, clip, llm_problem, needs_attention as fg_needs_attention, plural,
     repo_lines,
 };
-use foldersync::status::{FolderStatus, SyncOutcome};
+use foldersync::status::{FolderStatus, LOCK_SKIP_ALERT, SyncOutcome};
 
 use crate::lockdown::LockdownItem;
 use crate::sources::TraySnapshot;
@@ -70,7 +70,7 @@ pub fn summarize_tray(snapshot: &TraySnapshot, initialized: bool) -> TraySummary
                 if folder.error.is_some()
                     || folder.manifest_error.is_some()
                     || folder.outcome == SyncOutcome::Error
-                    || folder.consecutive_lock_skips >= 6
+                    || folder.consecutive_lock_skips >= LOCK_SKIP_ALERT
                     || folder.missing_secrets.values().any(|v| !v.is_empty())
                     || !folder.secret_check_errors.is_empty()
                 {
@@ -203,7 +203,7 @@ fn folder_attention_weight(folder: &FolderStatus) -> usize {
     let missing: usize = folder.missing_secrets.values().map(Vec::len).sum();
     let extra = usize::from(folder.mass_delete.is_some())
         + usize::from(!folder.unpushed_work.is_empty())
-        + usize::from(folder.consecutive_lock_skips >= 6)
+        + usize::from(folder.consecutive_lock_skips >= LOCK_SKIP_ALERT)
         + usize::from(folder.manifest_changed)
         + usize::from(folder.manifest_error.is_some())
         + usize::from(!folder.secret_check_errors.is_empty())
@@ -244,7 +244,7 @@ pub fn folder_status_lines(folder: &FolderStatus) -> Vec<String> {
             unpushed.host, unpushed.summary
         ));
     }
-    if folder.consecutive_lock_skips >= 6 {
+    if folder.consecutive_lock_skips >= LOCK_SKIP_ALERT {
         lines.push(format!(
             "Skipped {} hours in a row (lock busy)",
             folder.consecutive_lock_skips

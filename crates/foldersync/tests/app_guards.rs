@@ -1,0 +1,349 @@
+//! End-to-end tests for app hooks and `SQLite` databases, over a stand-in for `ssh` that runs the
+//! remote command in the control center's home on this machine.
+
+mod common;
+
+use std::fs;
+use std::io::Write as _;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use common::{FoldersyncCli, setup_env};
+use foldersync::config::Config;
+use foldersync::manifest::MANIFEST_FILE;
+use rustix::fs::{FlockOperation, flock};
+
+struct Hosts {
+    tmp: tempfile::TempDir,
+    cli: FoldersyncCli,
+    laptop: PathBuf,
+    server: PathBuf,
+}
+
+/// A folder `apps/App` on the laptop with the given manifest and one file.
+fn hosts(manifest: &str) -> Hosts {
+    let (tmp, laptop_home, server_home, cfg) = setup_env();
+    let ssh = tmp.path().join("fake-ssh");
+    // Like sshd, runs the command line after the host with a shell in the home directory, and
+    // leaves it running when the connection ends.
+    fs::write(
+        &ssh,
+        format!(
+            "#!/bin/sh\nwhile [ \"$1\" != control-center ]; do shift; done\nshift\n\
+             while :; do case $1 in -*) shift 2;; *) break;; esac; done\nexport HOME='{home}' UNISON='{unison}'\ncd \"$HOME\"\n\
+             exec setsid -f -w sh -c \"$*\"\n",
+            home = server_home.display(),
+            unison = tmp.path().join("unison_server").display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
+    let cli = FoldersyncCli::new(
+        &tmp,
+        &laptop_home,
+        &Config {
+            host: Some("control-center".to_owned()),
+            ssh_command: ssh.to_str().unwrap().to_owned(),
+            local_remote_home: None,
+            mass_delete_min_files: 100,
+            ..cfg
+        },
+    );
+    let laptop = laptop_home.join("apps/App");
+    fs::create_dir_all(&laptop).unwrap();
+    fs::write(laptop.join(MANIFEST_FILE), manifest).unwrap();
+    fs::write(laptop.join("file"), "v1\n").unwrap();
+    Hosts {
+        server: server_home.join("apps/App"),
+        tmp,
+        cli,
+        laptop,
+    }
+}
+
+impl Hosts {
+    fn enroll_args(&self) -> [&str; 2] {
+        ["enroll", self.laptop.to_str().unwrap()]
+    }
+
+    /// Syncs successfully and returns the folder's report.
+    fn sync(&self) -> serde_json::Value {
+        let out = self.cli.run_ok(&["sync", "--no-notify", "--json"]);
+        report_of(&out.stdout)
+    }
+
+    fn skips(&self) -> u64 {
+        let out = self.cli.run_ok(&["status", "--local-only", "--json"]);
+        report_of(&out.stdout)["consecutive_lock_skips"]
+            .as_u64()
+            .unwrap()
+    }
+
+    fn sides(&self) -> [&Path; 2] {
+        [&self.laptop, &self.server]
+    }
+}
+
+fn report_of(stdout: &[u8]) -> serde_json::Value {
+    let report: serde_json::Value = serde_json::from_slice(stdout).unwrap();
+    report["folders"][0].clone()
+}
+
+fn sql(db: &Path, statements: &str) -> String {
+    let out = Command::new("sqlite3")
+        .arg(db)
+        .arg(statements)
+        .output()
+        .expect("spawn sqlite3");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+/// Starts an app that runs `statements` on `db` and keeps it open until its stdin closes.
+fn open_app(db: &Path, statements: &str) -> Child {
+    let mut app = Command::new("sqlite3")
+        .arg(db)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .expect("spawn sqlite3");
+    app.stdin
+        .as_mut()
+        .unwrap()
+        .write_all(statements.as_bytes())
+        .unwrap();
+    app
+}
+
+/// Leaves `db` as an app killed right after writing `value` would: the row is only in the log.
+fn crash_after_insert(db: &Path, value: &str) {
+    let copy = db.with_extension("copy");
+    let wal = |path: &Path| PathBuf::from(format!("{}-wal", path.display()));
+    let mut app = open_app(
+        db,
+        &format!(
+            "PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; \
+             CREATE TABLE IF NOT EXISTS t(v); INSERT INTO t VALUES ('{value}');\n\
+             .shell cp '{db}' '{copy}' && cp '{db}-wal' '{copy}-wal'\n",
+            db = db.display(),
+            copy = copy.display()
+        ),
+    );
+    drop(app.stdin.take());
+    assert!(app.wait().unwrap().success());
+    fs::rename(&copy, db).unwrap();
+    fs::rename(wal(&copy), wal(db)).unwrap();
+}
+
+const LOCK: &str = "[hooks]\nlock = \"locks/app.lock\"\n[databases]\nsqlite = [\"*.db\"]\n";
+
+#[test]
+fn a_held_lock_on_either_host_skips_the_folder() {
+    let hosts = hosts(LOCK);
+    hosts.cli.run_ok(&hosts.enroll_args());
+    assert_eq!(
+        fs::read_to_string(hosts.server.join("file")).unwrap(),
+        "v1\n"
+    );
+
+    fs::write(hosts.laptop.join("file"), "v2\n").unwrap();
+    for (skips, side) in (1..).zip(hosts.sides()) {
+        let lock = fs::File::open(side.join("locks/app.lock")).unwrap();
+        flock(&lock, FlockOperation::LockShared).unwrap();
+        let report = hosts.sync();
+        assert_eq!(report["outcome"], "lock_skipped", "{report}");
+        let warning = report["warning"].as_str().unwrap();
+        assert!(
+            warning.contains("the app holds locks/app.lock"),
+            "{warning}"
+        );
+        assert_eq!(report["error"], serde_json::Value::Null);
+        assert_eq!(hosts.skips(), skips);
+        assert_eq!(
+            fs::read_to_string(hosts.server.join("file")).unwrap(),
+            "v1\n"
+        );
+    }
+
+    // The locks went with the handles, and neither the lock file nor its replacement crosses.
+    fs::write(hosts.laptop.join("locks/app.lock"), "pid\n").unwrap();
+    assert_eq!(hosts.sync()["outcome"], "ok");
+    assert_eq!(hosts.skips(), 0);
+    assert_eq!(
+        fs::read_to_string(hosts.server.join("file")).unwrap(),
+        "v2\n"
+    );
+    assert_eq!(fs::read(hosts.server.join("locks/app.lock")).unwrap(), b"");
+}
+
+#[test]
+fn databases_are_checkpointed_and_stale_logs_never_meet_a_new_database() {
+    let hosts = hosts(LOCK);
+    let db = |side: &Path| side.join("x.db");
+    crash_after_insert(&db(&hosts.laptop), "one");
+    assert!(hosts.laptop.join("x.db-wal").exists());
+    // Left over from an older copy on the control center.
+    fs::create_dir_all(&hosts.server).unwrap();
+    fs::write(hosts.server.join("x.db-wal"), "stale").unwrap();
+    hosts.cli.run_ok(&hosts.enroll_args());
+    assert!(!hosts.server.join("x.db-wal").exists());
+    assert_eq!(sql(&db(&hosts.server), "SELECT v FROM t"), "one");
+
+    crash_after_insert(&db(&hosts.server), "two");
+    assert_eq!(hosts.sync()["outcome"], "ok");
+    assert_eq!(sql(&db(&hosts.laptop), "SELECT v FROM t"), "one\ntwo");
+
+    // Rollback-journal databases work the same way.
+    sql(
+        &db(&hosts.laptop),
+        "PRAGMA journal_mode = DELETE; INSERT INTO t VALUES ('three')",
+    );
+    hosts.sync();
+    assert_eq!(sql(&db(&hosts.server), "SELECT count(*) FROM t"), "3");
+
+    // A file that is not a database stops the folder instead of being copied blindly.
+    fs::write(
+        hosts.server.join("y.db"),
+        "not a database, whatever its name says\n",
+    )
+    .unwrap();
+    let text = hosts.cli.run_err(&["sync", "--no-notify"]);
+    assert!(text.contains("cannot checkpoint database y.db"), "{text}");
+    assert!(!hosts.laptop.join("y.db").exists());
+}
+
+#[test]
+fn an_open_database_skips_the_folder() {
+    let hosts = hosts("[hooks]\ncheck-running = \"false\"\n[databases]\nsqlite = [\"*.db\"]\n");
+    let db = hosts.laptop.join("x.db");
+    sql(&db, "PRAGMA journal_mode = WAL; CREATE TABLE t(v)");
+    hosts.cli.run_ok(&hosts.enroll_args());
+    let mut app = open_app(&db, "INSERT INTO t VALUES ('open');\n");
+    wait_until(|| {
+        hosts
+            .laptop
+            .join("x.db-wal")
+            .metadata()
+            .is_ok_and(|m| m.len() > 0)
+    });
+    let report = hosts.sync();
+    assert_eq!(report["outcome"], "lock_skipped", "{report}");
+    drop(app.stdin.take());
+    app.wait().unwrap();
+    assert_eq!(hosts.sync()["outcome"], "ok");
+    assert_eq!(sql(&hosts.server.join("x.db"), "SELECT v FROM t"), "open");
+}
+
+const STOP_START: &str = "[hooks]\n\
+     stop = \"test ! -e refuse && echo stop >>$HOME/log && echo noise\"\n\
+     start = \"echo start >>$HOME/log\"\n";
+
+#[test]
+fn stop_and_start_surround_the_sync_on_both_hosts() {
+    let hosts = hosts(STOP_START);
+    let logs = hosts
+        .sides()
+        .map(|side| side.ancestors().nth(2).unwrap().join("log"));
+    hosts.cli.run_ok(&hosts.enroll_args());
+    fs::write(hosts.server.join("file"), "v2\n").unwrap();
+    hosts.sync();
+    assert_eq!(
+        fs::read_to_string(hosts.laptop.join("file")).unwrap(),
+        "v2\n"
+    );
+    for log in &logs {
+        wait_for_log(log, "stop\nstart\nstop\nstart\n");
+    }
+
+    // A failed `stop` skips the folder; the laptop's app is started again.
+    fs::write(hosts.server.join("refuse"), "").unwrap();
+    fs::write(hosts.laptop.join("file"), "v3\n").unwrap();
+    let text = hosts.cli.run_err(&["sync", "--no-notify"]);
+    assert!(
+        text.contains("the stop command failed on control-center"),
+        "{text}"
+    );
+    assert_eq!(
+        fs::read_to_string(hosts.server.join("file")).unwrap(),
+        "v2\n"
+    );
+    let [laptop_log, server_log] = logs.map(|log| fs::read_to_string(log).unwrap());
+    assert_eq!(laptop_log.lines().count(), 6);
+    assert_eq!(server_log.lines().count(), 4);
+}
+
+#[test]
+fn start_runs_on_both_hosts_when_foldersync_is_killed() {
+    let hosts = hosts(STOP_START);
+    hosts.cli.run_ok(&hosts.enroll_args());
+    // Holds the control center's side after `stop`, where `foldersync` waits for it.
+    let paused = hosts.tmp.path().join("paused");
+    fs::write(
+        hosts.laptop.join(MANIFEST_FILE),
+        format!(
+            "[hooks]\nstop = \"echo stop >>$HOME/log; case $HOME in *server*) touch '{}'; sleep 1;; esac\"\n\
+             start = \"echo start >>$HOME/log\"\n",
+            paused.display()
+        ),
+    )
+    .unwrap();
+    let mut sync = hosts.cli.command(&["sync", "--no-notify"]).spawn().unwrap();
+    wait_until(|| paused.exists());
+    sync.kill().unwrap();
+    sync.wait().unwrap();
+    for side in hosts.sides() {
+        let log = side.ancestors().nth(2).unwrap().join("log");
+        wait_for_log(&log, "stop\nstart\nstop\nstart\n");
+    }
+}
+
+#[test]
+fn check_running_skips_and_warns_when_the_app_starts_meanwhile() {
+    // Runs once `$HOME/running` exists; `$HOME/later` makes it start right after the first check.
+    let hosts = hosts(
+        "[hooks]\ncheck-running = '''test -e $HOME/running || \
+         { test -e $HOME/later && mv $HOME/later $HOME/running; false; }'''\n",
+    );
+    hosts.cli.run_ok(&hosts.enroll_args());
+    let server_home = hosts.server.ancestors().nth(2).unwrap();
+    fs::write(server_home.join("later"), "").unwrap();
+    let report = hosts.sync();
+    assert_eq!(report["outcome"], "ok");
+    let warning = report["warning"].as_str().unwrap();
+    assert!(
+        warning.contains("started on control-center during the sync"),
+        "{warning}"
+    );
+    assert_eq!(hosts.sync()["outcome"], "lock_skipped");
+}
+
+/// Waits until the hooks of one host have written exactly `expected` to its log.
+fn wait_for_log(log: &Path, expected: &str) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let text = fs::read_to_string(log).unwrap();
+        if text == expected {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{} holds {text:?}",
+            log.display()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn wait_until(mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
