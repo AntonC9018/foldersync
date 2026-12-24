@@ -52,7 +52,8 @@ leave() {
   fi
   exit "$code"
 }
-# Leaves the whole database in one file. Fails with 5 (SQLITE_BUSY) while anything has it open.
+# Leaves the whole database in one file. Fails with 5 (SQLITE_BUSY) while anything has it open, and
+# with 11 (SQLITE_CORRUPT) if it is damaged.
 settle_database() (
   cd -- "$folder" || exit
   if [ ! -e "./$1" ]; then
@@ -60,6 +61,18 @@ settle_database() (
     rm -f -- "./$1-wal" "./$1-shm" "./$1-journal"
     exit
   fi
+  # Checked without merging the write-ahead log, which may be what damages it. Status 1 means that
+  # SQLite cannot check a schema that needs the app's own functions or collations.
+  checked=$(sqlite3 -batch -init /dev/null "./$1" ".dbconfig no_ckpt_on_close on" \
+    "PRAGMA trusted_schema = OFF; PRAGMA quick_check(1);" </dev/null)
+  case $? in
+    0)
+      [ "${checked##*
+}" = ok ] || exit 11
+      ;;
+    1) ;;
+    *) exit ;;
+  esac
   # Reading first rolls back a transaction that a crash left in the rollback journal.
   result=$(sqlite3 -batch -init /dev/null "./$1" "PRAGMA trusted_schema = OFF;
     SELECT 'objects', count(*) FROM sqlite_master; PRAGMA wal_checkpoint(TRUNCATE);" </dev/null) || exit
@@ -72,6 +85,7 @@ bring_to_rest() {
   case $? in
     0) ;;
     5) stop_with busy "database $1 is in use" ;;
+    11) stop_with failed "database $1 is damaged" ;;
     *) stop_with failed "cannot checkpoint database $1" ;;
   esac
 }

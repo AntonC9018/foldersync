@@ -261,6 +261,54 @@ fn databases_are_checkpointed_and_stale_logs_never_meet_a_new_database() {
 }
 
 #[test]
+fn a_damaged_database_does_not_sync() {
+    let hosts = hosts(LOCK);
+    let db = hosts.laptop.join("x.db");
+    sql(
+        &db,
+        "PRAGMA page_size = 4096; CREATE TABLE t(v); \
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 999) \
+         INSERT INTO t SELECT hex(randomblob(50)) FROM n",
+    );
+    hosts.cli.run_ok(&hosts.enroll_args());
+    let intact = fs::read(&db).unwrap();
+    let mut damaged = intact.clone();
+    damaged[4 * 4096..6 * 4096].fill(0xff);
+    for (side, host) in hosts.sides().into_iter().zip(["laptop", "control-center"]) {
+        fs::write(side.join("x.db"), &damaged).unwrap();
+        let text = hosts.cli.run_err(&["sync", "--no-notify"]);
+        let expected = format!("database x.db is damaged on {host}");
+        assert!(text.contains(&expected), "{text}");
+        fs::write(side.join("x.db"), &intact).unwrap();
+    }
+    assert_eq!(hosts.sync()["outcome"], "ok");
+    assert_eq!(fs::read(&db).unwrap(), intact);
+}
+
+#[test]
+fn a_database_that_needs_its_app_to_be_checked_still_syncs() {
+    let hosts = hosts(LOCK);
+    let db = hosts.laptop.join("x.db");
+    sql(
+        &db,
+        "CREATE TABLE t(v); CREATE INDEX i ON t(v); INSERT INTO t VALUES ('one')",
+    );
+    let edit = "PRAGMA writable_schema = ON; \
+                UPDATE sqlite_master SET sql = 'CREATE TABLE t(v COLLATE apps_own)' WHERE name = 't'";
+    let edited = Command::new("sqlite3")
+        .arg(&db)
+        .args([".dbconfig defensive off", edit])
+        .status()
+        .unwrap();
+    assert!(edited.success());
+    hosts.cli.run_ok(&hosts.enroll_args());
+    assert_eq!(
+        sql(&hosts.server.join("x.db"), "SELECT v FROM t NOT INDEXED"),
+        "one"
+    );
+}
+
+#[test]
 fn an_open_database_skips_the_folder() {
     let hosts = hosts("[hooks]\ncheck-running = \"false\"\n[databases]\nsqlite = [\"*.db\"]\n");
     let db = hosts.laptop.join("x.db");

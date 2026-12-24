@@ -183,7 +183,11 @@ This works with either journal mode and imposes no structure on the app.
 
 1. With the lock or `stop` in effect, foldersync runs `PRAGMA wal_checkpoint(TRUNCATE)` on each
    host, using the `sqlite3` command. This is a no-op in rollback-journal mode. `x.db` alone now
-   holds the whole database. A database that something still has open skips the folder.
+   holds the whole database.
+   - A database that something still has open skips the folder.
+   - One that fails `PRAGMA quick_check` fails the sync, so that the damage does not spread. A
+     database whose schema needs the app's own functions or collations cannot be checked, and syncs
+     unchecked.
 2. unison copies `x.db` like any other file. It writes a temporary file and renames it into place.
 3. `-journal`, `-wal` and `-shm` are never copied. Before the copy, each side deletes the ones
    whose database is missing, so SQLite never applies an old write-ahead log to a new file.
