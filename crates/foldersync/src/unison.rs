@@ -314,7 +314,11 @@ where
         }
     };
 
-    if let Err(err) = scope.check_plan(&actions).and_then(|()| on_plan(&actions)) {
+    if let Err(err) = run
+        .scope
+        .check_plan(&actions)
+        .and_then(|()| on_plan(&actions))
+    {
         abort_child(stdin, stdout, stderr, child);
         return Err(err);
     }
