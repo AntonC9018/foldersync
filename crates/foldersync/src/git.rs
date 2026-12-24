@@ -594,7 +594,7 @@ impl Dir {
         };
         for name in &self.files {
             let file = join_rel(path, name);
-            if !file_syncs(name, &file) {
+            if self.dirs.contains_key(name) || !file_syncs(name, &file) {
                 continue;
             }
             if name == UNISON_WILDCARD {
@@ -620,7 +620,16 @@ impl Dir {
                     Some(RepoRules::Skipped) => false,
                     None => true,
                 };
-            if dir.is_link {
+            // A submodule's directory is tracked by the repository around it.
+            let tracked = !dir.is_repo
+                && matches!(rules, Some(RepoRules::Synced { tracked, .. }) if tracked.contains(&child));
+            let replaces_file = self.files.contains(name) && !(whole && file_syncs(name, &child));
+            if tracked || replaces_file {
+                selection.skipped.insert(
+                    format!("{child}/"),
+                    "a directory here but not in git or on the other host",
+                );
+            } else if dir.is_link {
                 // Nothing below it is reachable.
             } else if whole {
                 selection.paths.insert(child);

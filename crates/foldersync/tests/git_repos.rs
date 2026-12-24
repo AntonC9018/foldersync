@@ -381,6 +381,47 @@ fn a_plan_outside_the_scope_is_aborted() {
 }
 
 #[test]
+fn a_file_on_one_host_that_is_a_directory_on_the_other_is_skipped_and_reported() {
+    let hosts = hosts("");
+    let (laptop, server) = (&hosts.laptop, &hosts.server);
+    init_repo(laptop);
+    write(laptop, ".gitignore", "report/\nforced\n*.db\n");
+    write(laptop, "report", "script\n");
+    write(laptop, "forced", "tracked\n");
+    git(laptop, &["add", "-f", "forced"]);
+    commit_all(laptop, "second");
+    write(laptop, "a.db", "one\n");
+    write(laptop, "swap.db", "state\n");
+    hosts.enroll();
+
+    for name in ["report", "forced", "src/main.rs"] {
+        fs::remove_file(server.join(name)).unwrap();
+        write(server, &format!("{name}/evil.db"), "evil\n");
+    }
+    // Neither tracked nor ignored, so it stays although the same name as a directory is ignored.
+    git(laptop, &["rm", "-q", "--cached", "report"]);
+    git(server, &["rm", "-q", "--cached", "report"]);
+    // Ignored both as a file and as a directory, but code of the control center's is in there.
+    fs::remove_file(server.join("swap.db")).unwrap();
+    write(server, "swap.db/code", "code\n");
+    git(server, &["add", "-f", "swap.db/code"]);
+    write(server, "a.db", "two\n");
+    hosts.sync();
+    assert_eq!(read(laptop, "a.db"), "two\n");
+    assert_eq!(read(laptop, "report"), "script\n");
+    assert_eq!(read(laptop, "forced"), "tracked\n");
+    assert_eq!(read(laptop, "src/main.rs"), "v1\n");
+    assert_eq!(read(laptop, "swap.db"), "state\n");
+    let unpushed = hosts.unpushed();
+    for name in ["report", "forced", "src/main.rs", "swap.db"] {
+        let line = format!(
+            "control-center: {name}/: a directory here but not in git or on the other host, so it is not synced"
+        );
+        assert!(unpushed.contains(&line), "{name}: {unpushed:?}");
+    }
+}
+
+#[test]
 fn a_wildcard_beside_a_nested_repo_does_not_reach_into_it() {
     let hosts = hosts("");
     let (laptop, server) = (&hosts.laptop, &hosts.server);
