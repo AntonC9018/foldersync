@@ -136,13 +136,17 @@ impl<'a> FolderGuard<'a> {
             &self.server_command("check-after")?,
             HOOK_TIMEOUT,
         )?;
-        Ok(
-            [(on_laptop, self.laptop_name), (on_server, self.server_name)]
-                .into_iter()
-                .filter(|(out, _)| !out.is_empty())
-                .map(|(_, host)| host)
-                .collect(),
-        )
+        let mut running = Vec::new();
+        for (out, host) in [(on_laptop, self.laptop_name), (on_server, self.server_name)] {
+            match reported(&out) {
+                None => {}
+                Some((kind, _)) if kind == "running" => running.push(host),
+                Some((_, reason)) => {
+                    return Err(SyncError::refused(format!("{reason} on {host}")));
+                }
+            }
+        }
+        Ok(running)
     }
 }
 
@@ -245,18 +249,24 @@ fn hidden_from_argv(script: &str) -> String {
 /// start the app again.
 #[must_use]
 pub fn reported_failure(stderr: &[u8], host: &str) -> Option<SyncError> {
-    let text = String::from_utf8_lossy(stderr);
+    let (kind, reason) = reported(stderr)?;
+    Some(if kind == "busy" {
+        SyncError::FolderBusy {
+            host: host.to_owned(),
+            reason,
+        }
+    } else {
+        SyncError::refused(format!("{reason} on {host}"))
+    })
+}
+
+/// The kind and text of the last report a guard script printed.
+fn reported(output: &[u8]) -> Option<(String, String)> {
+    let text = String::from_utf8_lossy(output);
     let (kind, reason) = text
         .lines()
         .rev()
         .find_map(|line| line.trim().strip_prefix(REPORT_PREFIX))?
         .split_once(": ")?;
-    Some(if kind == "busy" {
-        SyncError::FolderBusy {
-            host: host.to_owned(),
-            reason: reason.to_owned(),
-        }
-    } else {
-        SyncError::refused(format!("{reason} on {host}"))
-    })
+    Some((kind.to_owned(), reason.to_owned()))
 }

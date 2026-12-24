@@ -17,10 +17,22 @@ stop_with() {
 # Hooks must not touch stdin and stdout, which carry Unison's protocol. Their text stays out of
 # every command line, where a hook such as `pgrep -f app` would find itself.
 run_hook() (
-  cd -- "$folder" || exit
+  cd -- "$folder" || exit 126
   export FOLDERSYNC_HOOK="$1"
   exec sh -c 'hook=$FOLDERSYNC_HOOK; unset FOLDERSYNC_HOOK; eval "$hook"' </dev/null >&2
 )
+# Prints whether the app runs, or `unknown` if the check itself could not run or was killed.
+app_running() {
+  run_hook "$first"
+  code=$?
+  if [ "$code" -eq 0 ]; then
+    echo yes
+  elif [ "$code" -lt 126 ]; then
+    echo no
+  else
+    echo unknown
+  fi
+}
 start_app() {
   code=$?
   # The connection may be gone, so the app must not inherit its pipes.
@@ -56,8 +68,12 @@ bring_to_rest() {
 }
 
 if [ "$action" = check-after ]; then
-  ! run_hook "$first" || report running "$folder"
-  exit 0
+  case $(app_running) in
+    no) ;;
+    yes) report running "the app started" ;;
+    *) report failed "the check-running command failed after the sync" ;;
+  esac
+  exit
 fi
 
 # Caught rather than ignored, so that commands started here still react to them.
@@ -81,7 +97,11 @@ case $kind in
     trap start_app EXIT
     ;;
   check-running)
-    ! run_hook "$first" || stop_with busy "the app is running"
+    case $(app_running) in
+      no) ;;
+      yes) stop_with busy "the app is running" ;;
+      *) stop_with failed "the check-running command failed" ;;
+    esac
     ;;
   *) stop_with failed "unknown guard kind $kind" ;;
 esac

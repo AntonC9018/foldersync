@@ -147,12 +147,14 @@ One of three mechanisms keeps the app and the sync apart:
   - An app that starts during a sync waits.
   - After 6 skipped hours in a row, foldersync notifies.
 - **`stop` / `start`:** shell commands run on both hosts. If `stop` fails, the folder is skipped.
-  They run under a guard on each host, so `start` still runs if foldersync dies or the laptop
-  disconnects. The control center's sshd needs `ClientAliveInterval`, or it takes hours to notice
-  a lost laptop. A failed `start` there is only logged to its journal.
-- **`check-running`:** a command that exits 0 while the app runs. If it does, the
-  folder is skipped. foldersync runs it before and after the sync and warns if the app started in
-  between. The race in that gap is documented. It is meant for apps that start rarely.
+  They run under a guard on each host, so `start` still runs if foldersync dies or the laptop disconnects. The control center's
+  sshd needs `ClientAliveInterval`, or it takes hours to notice a lost laptop. A failed `start`
+  there is only logged to its journal.
+- **`check-running`:** a command that exits 0 while the app runs. If it does, the folder is
+  skipped. If the command cannot run or is killed (status 126 or higher), the sync fails. Any other
+  status means that the app is not running. foldersync runs it before and after the sync and warns
+  if the app started in between. The race in that gap is documented. It is meant for apps that
+  start rarely.
 
 Hooks run with `sh` in the folder. Their text never shows in a command line, so
 `check-running = "pgrep -f app"` does not find itself. It would find the folder's path in

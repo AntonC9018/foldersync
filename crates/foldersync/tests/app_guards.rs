@@ -294,9 +294,9 @@ fn stop_and_start_surround_the_sync_on_both_hosts() {
         fs::read_to_string(hosts.server.join("file")).unwrap(),
         "v2\n"
     );
-    let [laptop_log, server_log] = logs.map(|log| fs::read_to_string(log).unwrap());
-    assert_eq!(laptop_log.lines().count(), 6);
-    assert_eq!(server_log.lines().count(), 4);
+    let [laptop_log, server_log] = &logs;
+    wait_for_log(laptop_log, "stop\nstart\nstop\nstart\nstop\nstart\n");
+    wait_for_log(server_log, "stop\nstart\nstop\nstart\n");
 }
 
 #[test]
@@ -364,6 +364,56 @@ fn check_running_does_not_find_itself_in_a_command_line() {
     assert_eq!(hosts.sync()["outcome"], "lock_skipped");
     drop(running.stdin.take());
     running.wait().unwrap();
+}
+
+#[test]
+fn a_check_that_fails_refuses_the_sync() {
+    // `$HOME/how` says what the check does, and defaults to reporting that the app is not running.
+    let hosts = hosts(
+        "[hooks]\ncheck-running = \"eval \\\"$(cat $HOME/how 2>/dev/null || echo false)\\\"\"\n",
+    );
+    hosts.cli.run_ok(&hosts.enroll_args());
+    fs::write(hosts.laptop.join("file"), "v2\n").unwrap();
+    for (side, host) in hosts.sides().into_iter().zip(["laptop", "control-center"]) {
+        let how = side.ancestors().nth(2).unwrap().join("how");
+        for failure in ["no-such-command-here", "exit 126", "kill -KILL $$"] {
+            fs::write(&how, failure).unwrap();
+            let text = hosts.cli.run_err(&["sync", "--no-notify"]);
+            let expected = format!("the check-running command failed on {host}");
+            assert!(text.contains(&expected), "{failure}: {text}");
+        }
+        fs::remove_file(&how).unwrap();
+    }
+    // Without the folder, the check has nowhere to run.
+    let elsewhere = hosts.server.with_extension("moved");
+    fs::rename(&hosts.server, &elsewhere).unwrap();
+    let text = hosts.cli.run_err(&["sync", "--no-notify"]);
+    assert!(
+        text.contains("the check-running command failed on control-center"),
+        "{text}"
+    );
+    fs::rename(&elsewhere, &hosts.server).unwrap();
+    assert_eq!(
+        fs::read_to_string(hosts.server.join("file")).unwrap(),
+        "v1\n"
+    );
+
+    // Any other status says that the app is not running.
+    let how = hosts.laptop.ancestors().nth(2).unwrap().join("how");
+    fs::write(&how, "exit 3").unwrap();
+    assert_eq!(hosts.sync()["outcome"], "ok");
+
+    // A check that only fails afterwards leaves it unknown whether the app started.
+    fs::write(
+        &how,
+        "test -e $HOME/checked && exit 127; touch $HOME/checked; false",
+    )
+    .unwrap();
+    let text = hosts.cli.run_err(&["sync", "--no-notify"]);
+    assert!(
+        text.contains("the check-running command failed after the sync on laptop"),
+        "{text}"
+    );
 }
 
 /// Waits until the hooks of one host have written exactly `expected` to its log.
