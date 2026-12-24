@@ -573,6 +573,35 @@ fn enroll_does_not_adopt_a_leftover_bare_repo_with_other_history() {
 }
 
 #[test]
+fn enroll_gives_an_existing_clone_its_origin_and_refuses_another_one() {
+    let hosts = hosts("");
+    let (laptop, server) = (&hosts.laptop, &hosts.server);
+    init_repo(laptop);
+    git(laptop, &["clone", "-q", ".", server.to_str().unwrap()]);
+    git(
+        server,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://u:hunter2@example.invalid/r",
+        ],
+    );
+    let text = hosts.enroll_err();
+    assert!(text.contains("origin"), "{text}");
+    assert!(text.contains("Repo.git"), "{text}");
+    assert!(!text.contains("hunter2"), "{text}");
+
+    git(server, &["remote", "remove", "origin"]);
+    hosts.enroll();
+    assert_eq!(
+        git(server, &["remote", "get-url", "origin"]),
+        hosts.bare().to_str().unwrap()
+    );
+    assert_eq!(hosts.unpushed(), Vec::<String>::new());
+}
+
+#[test]
 fn a_wildcard_beside_a_nested_repo_does_not_reach_into_it() {
     let hosts = hosts("");
     let (laptop, server) = (&hosts.laptop, &hosts.server);

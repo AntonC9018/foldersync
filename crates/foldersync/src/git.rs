@@ -348,7 +348,8 @@ impl GitFolder<'_> {
 
     /// Makes sure the control center has the folder's own repository, so tracked files travel
     /// through git and the first push can stick to ignored files. A repository without a remote
-    /// gets a bare one on the control center first.
+    /// gets a bare one on the control center first. A repository already there must have the same
+    /// `origin` a clone would get, or none, which is then added.
     pub fn prepare_enrollment(
         &self,
         folder_id: &str,
@@ -382,7 +383,15 @@ impl GitFolder<'_> {
             &format!("git clone on {}", self.server_name),
             &format!(
                 "dir=\"$HOME/\"{dir}; from={clone_from}; export GIT_TERMINAL_PROMPT=0; \
-                 if [ -e \"$dir/{GIT_DIR}\" ]; then exit 0; fi; \
+                 if [ -e \"$dir/{GIT_DIR}\" ]; then \
+                 repo() {{ git --git-dir=\"$dir/{GIT_DIR}\" \"$@\"; }}; \
+                 url=$(repo config --get remote.{REMOTE_NAME}.url || true); \
+                 if [ \"$url\" = \"$from\" ]; then exit 0; fi; \
+                 if [ -n \"$url\" ]; then \
+                 echo \"the remote {REMOTE_NAME} of ~/\"{dir}\" is not $from; correct or remove it first\" >&2; exit 1; fi; \
+                 repo remote add {REMOTE_NAME} \"$from\" || exit 1; \
+                 repo fetch -q {REMOTE_NAME} && exit 0; \
+                 repo remote remove {REMOTE_NAME}; exit 1; fi; \
                  if [ -d \"$dir\" ] && [ -n \"$(ls -A -- \"$dir\")\" ]; then \
                  echo \"~/\"{dir}\" has files but is not a git repository; move it aside first\" >&2; exit 1; fi; \
                  mkdir -p -- \"$(dirname -- \"$dir\")\" && git clone -q {branch_arg}-- \"$from\" \"$dir\"",
