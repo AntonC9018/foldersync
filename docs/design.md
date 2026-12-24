@@ -147,16 +147,21 @@ One of three mechanisms keeps the app and the sync apart:
   - An app that starts during a sync waits.
   - After 6 skipped hours in a row, foldersync notifies.
 - **`stop` / `start`:** shell commands run on both hosts. If `stop` fails, the sync fails, and
-  `start` runs anyway, as the app may have been stopped halfway. They run under a guard on each
-  host that lasts until Unison has exited there, so `start` still runs, and never too early, if
-  foldersync dies or the laptop disconnects. The control center's
-  sshd needs `ClientAliveInterval`, or it takes hours to notice a lost laptop. A failed `start`
-  there is only logged to its journal.
+  `start` runs anyway, as the app may have been stopped halfway.
+  - They run under a guard on each host that lasts until Unison has exited there. `start` still
+    runs, and never too early, if foldersync dies or the laptop disconnects. The control center's
+    sshd needs `ClientAliveInterval`, or it takes hours to notice a lost laptop.
+  - A failed `start` fails the sync, which names the folder and the host. If the laptop is gone by
+    then, the control center only logs it to its journal.
 - **`check-running`:** a command that exits 0 while the app runs. If it does, the folder is
   skipped. If the command cannot run or is killed (status 126 or higher), the sync fails. Any other
   status means that the app is not running. foldersync runs it before and after the sync and warns
   if the app started in between. The race in that gap is documented. It is meant for apps that
   start rarely.
+
+Each guard also holds `~/.local/state/foldersync/.app-<folder>.lock` on its host until `start` has
+finished. A second sync of the folder that comes too early is skipped as busy, so it cannot start or
+stop the app under the first one. The laptop's file is in its configured state directory.
 
 Hooks run with `sh` in the folder. Their text never shows in a command line, so
 `check-running = "pgrep -f app"` does not find itself. It would find the folder's path in

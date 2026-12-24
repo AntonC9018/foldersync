@@ -3,9 +3,12 @@
 # command that waits for foldersync itself on the laptop. Whatever ends that command, a crash or a
 # lost connection included, the lock is released and the app is started again.
 #
-# foldersync puts the assignments of $action, $folder, $kind, $first and $second in front, and
-# `each_database`, which calls "$1" with each database.
+# foldersync puts these in front: $action; $folder; $state, its state directory; $key, which names
+# the folder there; $run, which names this sync; $patience in seconds; $kind, $first and $second of
+# the hooks; and `each_database`, which calls "$1" with each database.
 unset CDPATH
+lock_file=$state/.app-$key.lock
+results=$state/.app-$key.log
 
 report() {
   printf 'foldersync-guard: %s: %s\n' "$1" "$2"
@@ -14,11 +17,18 @@ stop_with() {
   report "$1" "$2" >&2 || :
   exit 75
 }
+# For what goes wrong after the command, when nobody may be listening any more: `finish` prints it.
+report_later() {
+  report "$1" "$2" >>"$results"
+  logger -t foldersync "$folder: $2" 2>/dev/null || :
+}
 # Hooks must not touch stdin and stdout, which carry Unison's protocol. Their text stays out of
 # every command line, where a hook such as `pgrep -f app` would find itself.
 run_hook() (
   cd -- "$folder" || exit 126
   export FOLDERSYNC_HOOK="$1"
+  # An app that `start` leaves running must not keep the lock.
+  exec 8>&-
   exec sh -c 'hook=$FOLDERSYNC_HOOK; unset FOLDERSYNC_HOOK; eval "$hook"' </dev/null >&2
 )
 # Prints whether the app runs, or `unknown` if the check itself could not run or was killed.
@@ -33,13 +43,12 @@ app_running() {
     echo unknown
   fi
 }
-start_app() {
+leave() {
   code=$?
-  # The connection may be gone, so the app must not inherit its pipes.
-  if ! run_hook "$second" >/dev/null 2>&1; then
-    report failed "the start command failed" >&2
-    logger -t foldersync "the start command of $folder failed" 2>/dev/null
-    [ "$code" -ne 0 ] || code=75
+  if [ "$kind" = stop-start ]; then
+    # The connection may be gone, so the app must not inherit its pipes.
+    run_hook "$second" >/dev/null 2>&1 \
+      || report_later failed "the start command failed, so the app may still be stopped"
   fi
   exit "$code"
 }
@@ -67,21 +76,56 @@ bring_to_rest() {
   esac
 }
 
-if [ "$action" = check-after ]; then
+# Waits until this sync's guard has ended here, if it began, and prints what went wrong in it.
+finish() {
+  [ "$(cat -- "$lock_file" 2>/dev/null)" = "$run" ] || return 0
+  exec 8<"$lock_file"
+  if ! flock -x -w "$patience" 8; then
+    report failed "the app guard is still running"
+    return
+  fi
+  cat -- "$results"
+  : >"$results"
+  exec 8<&-
+}
+check_after() {
+  [ "$kind" = check-running ] || return 0
   case $(app_running) in
     no) ;;
     yes) report running "the app started" ;;
     *) report failed "the check-running command failed after the sync" ;;
   esac
-  exit
-fi
+}
+
+case $action in
+  finish) finish; exit ;;
+  finish-synced) finish; check_after; exit ;;
+esac
 
 # Caught rather than ignored, so that commands started here still react to them.
 trap : HUP INT TERM PIPE
 
+(umask 077 && mkdir -p -- "$state") || stop_with failed "cannot create $state"
+root=$(cd -- "$folder" 2>/dev/null && pwd -P) \
+  && case $(cd -- "$state" && pwd -P)/ in
+    "$root"/*) stop_with failed "foldersync's own state directory is inside the folder" ;;
+  esac
+# `true`, because a failed redirection of the special built-in `:` ends the shell.
+true >>"$lock_file" || stop_with failed "cannot create $lock_file"
+exec 8<>"$lock_file"
+flock -n -x -E 5 8
+case $? in
+  0) ;;
+  5) stop_with busy "another sync of it has not ended" ;;
+  *) stop_with failed "cannot lock $lock_file" ;;
+esac
+{ printf '%s\n' "$run" >"$lock_file" && true >"$results"; } \
+  || stop_with failed "cannot write to $state"
+# Set before `stop` runs, as one that fails or is interrupted may already have stopped the app.
+trap leave EXIT
+
 case $kind in
   lock)
-    # `true`, because a failed redirection of the special built-in `:` ends the shell.
     { mkdir -p -- "$(dirname -- "$folder/$first")" && true >>"$folder/$first"; } \
       || stop_with failed "cannot create the lock file $first"
     exec 9<>"$folder/$first"
@@ -93,8 +137,6 @@ case $kind in
     esac
     ;;
   stop-start)
-    # Set first, as a `stop` that fails or is interrupted may already have stopped the app.
-    trap start_app EXIT
     run_hook "$first" || stop_with failed "the stop command failed"
     ;;
   check-running)

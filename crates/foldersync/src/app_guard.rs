@@ -10,14 +10,16 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, Read as _, Seek as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
 use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use review_view::sanitize_line;
 use rustix::io::{FdFlags, fcntl_setfd};
 
+use crate::config::folder_storage_key;
 use crate::error::SyncError;
 use crate::manifest::AppGuard;
 use crate::process::{Capture, SupervisedChild, deadline_after, drain_until_exit, wait_for_output};
@@ -25,11 +27,13 @@ use crate::ssh::{RemoteTransport, checked_stdout, shell_quote, stderr_tail};
 
 const SCRIPT: &str = include_str!("app_guard.sh");
 const REPORT_PREFIX: &str = "foldersync-guard: ";
+/// Shell word for foldersync's state directory on the control center.
+const SERVER_STATE_DIR: &str = "\"$HOME/.local/state/foldersync\"";
 /// Longest a hook, or settling all databases, may take on the laptop.
 const HOOK_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// What to guard during one sync run of a folder, and where.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct FolderGuard<'a> {
     pub app: &'a AppGuard,
     pub laptop_root: &'a Path,
@@ -39,30 +43,96 @@ pub struct FolderGuard<'a> {
     pub server_name: &'a str,
     /// Folder-relative databases of either host.
     pub databases: &'a BTreeSet<String>,
+    /// foldersync's state directory on the laptop.
+    pub state_dir: PathBuf,
+    /// Names this run, uniquely for the folder.
+    pub run: String,
+}
+
+/// The two hosts a guard runs on.
+#[derive(Debug, Clone, Copy)]
+enum Host {
+    Laptop,
+    Server,
+}
+
+/// What the guards of one run found besides the sync's own result.
+#[derive(Debug, Default)]
+pub struct GuardReport {
+    /// Problems the user must hear of even if the sync itself went well.
+    pub problems: Vec<String>,
+    /// Hosts on which the app started during the sync, for `check-running`.
+    pub started_on: Vec<String>,
+}
+
+impl GuardReport {
+    /// All problems as one text, or `None` if there are none.
+    #[must_use]
+    pub fn problem(&self) -> Option<String> {
+        (!self.problems.is_empty()).then(|| self.problems.join("; "))
+    }
+
+    #[must_use]
+    pub fn warning(&self) -> Option<String> {
+        (!self.started_on.is_empty()).then(|| {
+            format!(
+                "the app started on {} during the sync, so it may have read half-replaced files; restart it",
+                self.started_on.join(" and ")
+            )
+        })
+    }
 }
 
 impl<'a> FolderGuard<'a> {
     /// Guards the laptop's side from now on. The control center's side starts with the Unison
     /// server that [`ActiveGuard::server_wrapper`] wraps.
-    pub fn start(self) -> Result<ActiveGuard<'a>, SyncError> {
-        Ok(ActiveGuard {
-            server_wrapper: self.server_command("guard")?,
-            laptop: self.hold_on_laptop()?,
-            folder: self,
-        })
+    pub fn start(self, report: &mut GuardReport) -> Result<ActiveGuard<'a>, SyncError> {
+        let server_wrapper = self.server_command("guard")?;
+        match self.hold_on_laptop() {
+            Ok(laptop) => Ok(ActiveGuard {
+                server_wrapper,
+                laptop,
+                folder: self,
+            }),
+            Err(err) => {
+                self.collect(Host::Laptop, "finish", report);
+                Err(err)
+            }
+        }
     }
 
-    /// Shell code that runs the guard script's `action` for the folder at `folder`.
-    fn script(&self, action: &str, folder: &str) -> Result<String, SyncError> {
+    const fn host_name(&self, host: Host) -> &'a str {
+        match host {
+            Host::Laptop => self.laptop_name,
+            Host::Server => self.server_name,
+        }
+    }
+
+    /// Shell code that runs the guard script's `action` on `host`.
+    fn script(&self, action: &str, host: Host) -> Result<String, SyncError> {
+        let (folder, state) = match host {
+            Host::Laptop => (
+                shell_quote(&self.laptop_root.to_string_lossy())?,
+                shell_quote(&self.state_dir.to_string_lossy())?,
+            ),
+            // Commands sent over SSH start in the home directory.
+            Host::Server => (
+                shell_quote(&format!("./{}", self.rel_home))?,
+                SERVER_STATE_DIR.to_owned(),
+            ),
+        };
         let (kind, first, second) = match self.app {
             AppGuard::Lock(path) => ("lock", path.as_str(), ""),
             AppGuard::StopStart { stop, start } => ("stop-start", stop.as_str(), start.as_str()),
             AppGuard::CheckRunning(command) => ("check-running", command.as_str(), ""),
         };
         let mut script = String::new();
+        let _ = writeln!(script, "folder={folder} state={state}");
         for (name, value) in [
             ("action", action),
-            ("folder", folder),
+            ("key", &folder_storage_key(self.rel_home)),
+            ("run", &self.run),
+            ("patience", &HOOK_TIMEOUT.as_secs().to_string()),
             ("kind", kind),
             ("first", first),
             ("second", second),
@@ -78,14 +148,9 @@ impl<'a> FolderGuard<'a> {
         Ok(hidden_from_argv(&script))
     }
 
-    fn laptop_script(&self, action: &str) -> Result<String, SyncError> {
-        self.script(action, &self.laptop_root.to_string_lossy())
-    }
-
     /// Shell words that run `action` on the control center.
     fn server_command(&self, action: &str) -> Result<String, SyncError> {
-        // Commands sent over SSH start in the home directory.
-        let script = self.script(action, &format!("./{}", self.rel_home))?;
+        let script = self.script(action, Host::Server)?;
         Ok(format!("sh -c {} foldersync-guard", shell_quote(&script)?))
     }
 
@@ -94,7 +159,11 @@ impl<'a> FolderGuard<'a> {
         let stderr = tempfile::tempfile()?;
         let mut child = SupervisedChild::spawn(
             Command::new("sh")
-                .args(["-c", &self.laptop_script("guard")?, "foldersync-guard"])
+                .args([
+                    "-c",
+                    &self.script("guard", Host::Laptop)?,
+                    "foldersync-guard",
+                ])
                 .args(["sh", "-c", "echo ready && exec cat >/dev/null"])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -108,10 +177,16 @@ impl<'a> FolderGuard<'a> {
             stderr,
             laptop_name: self.laptop_name.to_owned(),
         };
-        if let Some(mut stdout) = stdout
-            && wait_for_output(&mut stdout, "app guard", HOOK_TIMEOUT)?
-        {
-            return Ok(guard);
+        let mut stdout = stdout.expect("stdout piped");
+        match wait_for_output(&mut stdout, "app guard", HOOK_TIMEOUT) {
+            Ok(true) => return Ok(guard),
+            Ok(false) => {}
+            Err(err) => {
+                // Ends the hook that hangs, not the script, which then starts the app again.
+                guard.child.terminate();
+                let _ = guard.stop();
+                return Err(err);
+            }
         }
         guard.stop()?;
         Err(SyncError::refused(format!(
@@ -120,38 +195,44 @@ impl<'a> FolderGuard<'a> {
         )))
     }
 
-    /// Hosts on which the app is running although the sync just ended, for `check-running`: it
-    /// may have started while files were being replaced.
-    fn started_meanwhile(&self) -> Result<Vec<&str>, SyncError> {
-        if !matches!(self.app, AppGuard::CheckRunning(_)) {
-            return Ok(Vec::new());
-        }
-        let on_laptop = checked_stdout(
-            Command::new("sh").args(["-c", &self.laptop_script("check-after")?]),
-            Stdio::null(),
-            "check-running",
-            HOOK_TIMEOUT,
-        )?;
-        let on_server = self.transport.run_script(
-            "ssh check-running",
-            &self.server_command("check-after")?,
-            HOOK_TIMEOUT,
-        )?;
-        let mut running = Vec::new();
-        for (out, host) in [(on_laptop, self.laptop_name), (on_server, self.server_name)] {
-            match reported(&out) {
-                None => {}
-                Some((kind, _)) if kind == "running" => running.push(host),
-                Some((_, reason)) => {
-                    return Err(SyncError::refused(format!("{reason} on {host}")));
+    /// Runs `action` on `host` and adds what it prints to `report`.
+    fn collect(&self, host: Host, action: &str, report: &mut GuardReport) {
+        let name = self.host_name(host);
+        // The guard may take this long to end, and so may a check after it.
+        let timeout = HOOK_TIMEOUT * 2 + Duration::from_secs(60);
+        let output = match host {
+            Host::Laptop => self.script(action, host).and_then(|script| {
+                checked_stdout(
+                    Command::new("sh").args(["-c", &script]),
+                    Stdio::null(),
+                    "app guard",
+                    timeout,
+                )
+            }),
+            Host::Server => self.server_command(action).and_then(|command| {
+                self.transport
+                    .run_script("ssh app guard", &command, timeout)
+            }),
+        };
+        match output {
+            Ok(output) => {
+                for (kind, reason) in reports(&output) {
+                    let reason = sanitize_line(&reason, false);
+                    match kind.as_str() {
+                        "running" => report.started_on.push(name.to_owned()),
+                        _ => report.problems.push(format!("{reason} on {name}")),
+                    }
                 }
             }
+            Err(err) => report.problems.push(format!(
+                "cannot tell how the app guard ended on {name}: {}",
+                err.detail()
+            )),
         }
-        Ok(running)
     }
 }
 
-/// A guard in effect. Dropping it lets the laptop's app run again, ignoring any failure.
+/// A guard in effect. Dropping it instead of finishing it ignores any failure.
 #[derive(Debug)]
 pub struct ActiveGuard<'a> {
     folder: FolderGuard<'a>,
@@ -182,17 +263,15 @@ impl ActiveGuard<'_> {
         child
     }
 
-    /// Lets the app run again once the sync is over. Fails if it could not be started, and
-    /// returns a warning if it was already running.
-    pub fn finish(self) -> Result<Option<String>, SyncError> {
-        self.laptop.finish()?;
-        let hosts = self.folder.started_meanwhile()?;
-        Ok((!hosts.is_empty()).then(|| {
-            format!(
-                "the app started on {} during the sync, so it may have read half-replaced files; restart it",
-                hosts.join(" and ")
-            )
-        }))
+    /// Lets the app run again now that Unison has exited, waits until it may on both hosts, and
+    /// adds what went wrong to `report`. `synced` says whether Unison ran to its end.
+    pub fn finish(mut self, synced: bool, report: &mut GuardReport) {
+        if let Err(err) = self.laptop.stop() {
+            report.problems.push(err.detail());
+        }
+        let action = if synced { "finish-synced" } else { "finish" };
+        self.folder.collect(Host::Laptop, action, report);
+        self.folder.collect(Host::Server, action, report);
     }
 }
 
@@ -206,11 +285,7 @@ struct LaptopGuard {
 }
 
 impl LaptopGuard {
-    /// Ends the guard and waits until the app may run again, failing if its `start` command does.
-    fn finish(mut self) -> Result<(), SyncError> {
-        self.stop()
-    }
-
+    /// Ends the guard and waits until the app may run again. Fails if the guard refused to run.
     fn stop(&mut self) -> Result<(), SyncError> {
         let Some(stdin) = self.stdin.take() else {
             return Ok(());
@@ -262,11 +337,10 @@ fn hidden_from_argv(script: &str) -> String {
     format!("script=$(printf %s '{separated}' | tr -d _ | base64 -d) && eval \"$script\"")
 }
 
-/// The reason a guard script gave on `stderr` for not running its command, or for failing to
-/// start the app again.
+/// The reason a guard script gave on `stderr` for not running its command.
 #[must_use]
 pub fn reported_failure(stderr: &[u8], host: &str) -> Option<SyncError> {
-    let (kind, reason) = reported(stderr)?;
+    let (kind, reason) = reports(stderr).pop()?;
     Some(if kind == "busy" {
         SyncError::FolderBusy {
             host: host.to_owned(),
@@ -277,13 +351,11 @@ pub fn reported_failure(stderr: &[u8], host: &str) -> Option<SyncError> {
     })
 }
 
-/// The kind and text of the last report a guard script printed.
-fn reported(output: &[u8]) -> Option<(String, String)> {
-    let text = String::from_utf8_lossy(output);
-    let (kind, reason) = text
+/// The kind and text of everything a guard script reported in its `output`.
+fn reports(output: &[u8]) -> Vec<(String, String)> {
+    String::from_utf8_lossy(output)
         .lines()
-        .rev()
-        .find_map(|line| line.trim().strip_prefix(REPORT_PREFIX))?
-        .split_once(": ")?;
-    Some((kind.to_owned(), reason.to_owned()))
+        .filter_map(|line| line.trim().strip_prefix(REPORT_PREFIX)?.split_once(": "))
+        .map(|(kind, reason)| (kind.to_owned(), reason.to_owned()))
+        .collect()
 }

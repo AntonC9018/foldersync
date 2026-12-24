@@ -373,6 +373,126 @@ fn start_waits_for_unison_when_foldersync_is_killed() {
 }
 
 #[test]
+fn a_failed_start_is_reported_with_its_host() {
+    let hosts = hosts("[hooks]\nstop = \"true\"\nstart = \"test ! -e $HOME/broken\"\n");
+    hosts.cli.run_ok(&hosts.enroll_args());
+    for (version, (side, host)) in
+        (2..).zip(hosts.sides().into_iter().zip(["laptop", "control-center"]))
+    {
+        let broken = home(side).join("broken");
+        fs::write(&broken, "").unwrap();
+        let text = format!("v{version}\n");
+        fs::write(hosts.laptop.join("file"), &text).unwrap();
+
+        let out = hosts.cli.run(&["sync", "--no-notify", "--json"]);
+        assert!(!out.status.success());
+        let run: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let expected =
+            format!("the start command failed, so the app may still be stopped on {host}");
+        assert_eq!(run["folders"][0]["error"], *expected, "{run}");
+        let summary = run["notification_summary"].as_str().unwrap();
+        assert!(summary.contains("App: "), "{summary}");
+        assert!(summary.contains(&expected), "{summary}");
+        assert_eq!(hosts.status()["error"], *expected);
+        // The files still went across.
+        assert_eq!(fs::read_to_string(hosts.server.join("file")).unwrap(), text);
+
+        fs::remove_file(&broken).unwrap();
+        assert_eq!(hosts.sync()["outcome"], "ok");
+    }
+
+    fs::write(home(&hosts.laptop).join("broken"), "").unwrap();
+    let text = hosts
+        .cli
+        .run_err(&["enroll", "--re-enroll", hosts.enroll_args()[1]]);
+    assert!(text.contains("the start command failed"), "{text}");
+}
+
+#[test]
+fn a_failed_start_is_reported_beside_the_error_of_the_sync() {
+    let mut hosts = hosts("[hooks]\nstop = \"true\"\nstart = \"false\"\n");
+    hosts.replace_laptop_unison("echo no unison today >&2; exit 3");
+    let text = hosts.cli.run_err(&hosts.enroll_args());
+    assert!(text.contains("no unison today"), "{text}");
+    assert!(text.contains("the start command failed"), "{text}");
+}
+
+#[test]
+fn overlapping_syncs_do_not_start_each_others_app() {
+    let mut hosts = hosts(STOP_START);
+    hosts.cli.run_ok(&hosts.enroll_args());
+    let unison = std::mem::take(&mut hosts.cfg.unison_command);
+    let running = hosts.tmp.path().join("running");
+    let finish = hosts.tmp.path().join("finish");
+    hosts.replace_laptop_unison(&format!(
+        "touch '{}'; while [ ! -e '{}' ]; do sleep 0.05; done; echo unison >>$HOME/log",
+        running.display(),
+        finish.display()
+    ));
+    // The first sync dies, but its Unison goes on.
+    let mut first = hosts.cli.command(&["sync", "--no-notify"]).spawn().unwrap();
+    wait_until(|| running.exists());
+    first.kill().unwrap();
+    first.wait().unwrap();
+
+    hosts.cfg.unison_command = unison;
+    hosts.reload_config();
+    let report = hosts.sync();
+    assert_eq!(report["outcome"], "lock_skipped", "{report}");
+    let warning = report["warning"].as_str().unwrap();
+    assert!(
+        warning.contains("on laptop: another sync of it has not ended"),
+        "{warning}"
+    );
+    let log = home(&hosts.laptop).join("log");
+    assert_eq!(fs::read_to_string(&log).unwrap(), "stop\nstart\nstop\n");
+    fs::write(&finish, "").unwrap();
+    wait_for_log(&log, "stop\nstart\nstop\nunison\nstart\n");
+
+    // The control center refuses just the same.
+    let state = home(&hosts.server).join(".local/state/foldersync");
+    let lock = fs::read_dir(state)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "lock"))
+        .unwrap();
+    let held = fs::File::open(lock).unwrap();
+    flock(&held, FlockOperation::LockExclusive).unwrap();
+    let server_log = home(&hosts.server).join("log");
+    let before = fs::read_to_string(&server_log).unwrap();
+    let report = hosts.sync();
+    assert_eq!(report["outcome"], "lock_skipped", "{report}");
+    let warning = report["warning"].as_str().unwrap();
+    assert!(
+        warning.contains("on control-center: another sync"),
+        "{warning}"
+    );
+    assert_eq!(fs::read_to_string(&server_log).unwrap(), before);
+    drop(held);
+    assert_eq!(hosts.sync()["outcome"], "ok");
+}
+
+#[test]
+fn an_app_left_running_by_start_does_not_keep_the_lock() {
+    let hosts = hosts(
+        "[hooks]\nstop = \"true\"\n\
+         start = \"case $HOME in *laptop*) sleep 30 & echo $! >>$HOME/apps.pid;; esac\"\n",
+    );
+    let started = Instant::now();
+    hosts.cli.run_ok(&hosts.enroll_args());
+    let outcome = hosts.sync()["outcome"].clone();
+    let elapsed = started.elapsed();
+    for pid in fs::read_to_string(home(&hosts.laptop).join("apps.pid"))
+        .unwrap()
+        .lines()
+    {
+        assert!(Command::new("kill").arg(pid).status().unwrap().success());
+    }
+    assert_eq!(outcome, "ok");
+    assert!(elapsed < Duration::from_secs(20), "waited {elapsed:?}");
+}
+
+#[test]
 fn check_running_skips_and_warns_when_the_app_starts_meanwhile() {
     // Runs once `$HOME/running` exists; `$HOME/later` makes it start right after the first check.
     let hosts = hosts(

@@ -70,18 +70,29 @@ impl SupervisedChild {
         Ok(status)
     }
 
+    /// Asks the child's whole process group to terminate (a no-op once reaped).
+    pub fn terminate(&self) {
+        if !self.reaped {
+            self.signal_group(Signal::TERM);
+        }
+    }
+
     /// Kills the child's whole process group and reaps the child (a no-op once reaped).
     pub fn kill(&mut self) {
         if self.reaped {
             return;
         }
-        // The unreaped child keeps its PID, and with it the process group ID, from being reused.
-        if let Some(pgid) = i32::try_from(self.child.id()).ok().and_then(Pid::from_raw) {
-            let _ = kill_process_group(pgid, Signal::KILL);
-        }
+        self.signal_group(Signal::KILL);
         let _ = self.child.kill();
         let _ = self.child.wait();
         self.reaped = true;
+    }
+
+    /// The unreaped child keeps its PID, and with it the process group ID, from being reused.
+    fn signal_group(&self, signal: Signal) {
+        if let Some(pgid) = i32::try_from(self.child.id()).ok().and_then(Pid::from_raw) {
+            let _ = kill_process_group(pgid, signal);
+        }
     }
 }
 
