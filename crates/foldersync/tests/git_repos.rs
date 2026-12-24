@@ -496,6 +496,44 @@ fn files_in_an_uninitialised_submodule_do_not_stop_the_sync() {
 }
 
 #[test]
+fn enroll_refuses_to_push_committed_secrets() {
+    let hosts = hosts("[[secret]]\nname = \"tok\"\npaths = [\"conf\"]\nplugin = \"report\"\n");
+    let laptop = &hosts.laptop;
+    init_repo(laptop);
+    git(laptop, &["checkout", "-q", "-b", "side"]);
+    write(laptop, "conf/token", "SECRET\n");
+    commit_all(laptop, "leak");
+    let text = hosts.enroll_err();
+    assert!(text.contains("conf/token"), "{text}");
+
+    // Later commits and other branches still carry it.
+    git(laptop, &["rm", "-q", "conf/token"]);
+    git(laptop, &["commit", "-q", "-m", "remove"]);
+    git(laptop, &["checkout", "-q", "trunk"]);
+    let text = hosts.enroll_err();
+    assert!(text.contains("conf/token"), "{text}");
+    git(laptop, &["branch", "-q", "-D", "side"]);
+
+    // So does a merge that added it.
+    git(laptop, &["checkout", "-q", "-b", "topic"]);
+    write(laptop, "topic", "t\n");
+    commit_all(laptop, "topic");
+    git(laptop, &["checkout", "-q", "trunk"]);
+    git(laptop, &["merge", "-q", "--no-ff", "--no-commit", "topic"]);
+    write(laptop, "conf/token", "SECRET\n");
+    commit_all(laptop, "merge");
+    let text = hosts.enroll_err();
+    assert!(text.contains("conf/token"), "{text}");
+    assert!(!hosts.bare().exists());
+    assert_eq!(git(laptop, &["remote"]), "");
+
+    git(laptop, &["reset", "-q", "--hard", "HEAD^"]);
+    write(laptop, "conf/token", "SECRET\n");
+    hosts.enroll();
+    assert!(!hosts.server.join("conf/token").exists());
+}
+
+#[test]
 fn a_wildcard_beside_a_nested_repo_does_not_reach_into_it() {
     let hosts = hosts("");
     let (laptop, server) = (&hosts.laptop, &hosts.server);

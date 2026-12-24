@@ -337,7 +337,7 @@ pub fn enroll_folder(
     let git_folder = git_folder(cfg, &accepted, &transport);
     let laptop = replicas.list(ReplicaSide::Laptop)?;
     if laptop.repos.contains("") {
-        git_folder.prepare_enrollment(&accepted.folder_id)?;
+        git_folder.prepare_enrollment(&accepted.folder_id, &validated)?;
     } else {
         transport.ensure_remote_dir(&accepted.rel_home)?;
     }

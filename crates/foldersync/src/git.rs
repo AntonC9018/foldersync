@@ -14,6 +14,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use crate::error::SyncError;
+use crate::manifest::{MANIFEST_FILE, ValidatedManifest};
 use crate::ssh::{RemoteTransport, checked_stdout, shell_quote};
 use crate::status::UnpushedWorkState;
 use crate::unison::PlannedAction;
@@ -348,7 +349,11 @@ impl GitFolder<'_> {
     /// Makes sure the control center has the folder's own repository, so tracked files travel
     /// through git and the first push can stick to ignored files. A repository without a remote
     /// gets a bare one on the control center first.
-    pub fn prepare_enrollment(&self, folder_id: &str) -> Result<(), SyncError> {
+    pub fn prepare_enrollment(
+        &self,
+        folder_id: &str,
+        manifest: &ValidatedManifest,
+    ) -> Result<(), SyncError> {
         let url = self.laptop_remote_url()?;
         let bare = match &url {
             Some(url) => self.managed_repo(url)?,
@@ -356,6 +361,7 @@ impl GitFolder<'_> {
         };
         let (clone_from, branch) = match (bare, url) {
             (Some(bare), url) => {
+                self.refuse_committed_secrets(manifest)?;
                 let branch = self.publish_to_bare_repo(&bare, url.is_none())?;
                 (format!("\"$HOME/\"{}", shell_quote(&bare)?), Some(branch))
             }
@@ -410,6 +416,36 @@ impl GitFolder<'_> {
             .strip_prefix(&prefix)
             .filter(|rest| rest.starts_with('/'))
             .map(|rest| format!("{BARE_REPOS_DIR}{rest}")))
+    }
+
+    /// Fails if any commit that publishing would push holds a file the manifest calls a secret.
+    fn refuse_committed_secrets(&self, manifest: &ValidatedManifest) -> Result<(), SyncError> {
+        if manifest.secrets.is_empty() {
+            return Ok(());
+        }
+        // `-c` lists what a merge itself added; the rest shows in the merged commits.
+        let out = self.run_in_repo(
+            Side::Laptop,
+            "",
+            "export GIT_NO_REPLACE_OBJECTS=1; \
+             commits=$(git rev-list --branches --tags) && printf '%s\\n' \"$commits\" \
+             | git diff-tree --stdin --root -r -c --no-renames --no-commit-id --name-only -z",
+            QUERY_TIMEOUT,
+        )?;
+        let is_secret = |path: &str| {
+            let dirs = path.match_indices('/').map(|(idx, _)| &path[..idx]);
+            std::iter::once(path)
+                .chain(dirs)
+                .any(|part| manifest.secrets.iter().any(|secret| secret.matches(part)))
+        };
+        match nul_separated(&out).find(|path| is_secret(path)) {
+            Some(path) => Err(SyncError::refused(format!(
+                "'{path}' is a [[secret]] in {MANIFEST_FILE}, but the git history of {} holds it, and pushing would send it to {}; remove it from every branch and tag first",
+                self.laptop_root.display(),
+                self.server_name
+            ))),
+            None => Ok(()),
+        }
     }
 
     /// Creates the bare repository if needed, pushes the laptop's branches and tags while it is
