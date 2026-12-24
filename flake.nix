@@ -39,10 +39,10 @@
           cargoBuildFlags = [ "-p" "foldersync" ];
           cargoTestFlags = [ "-p" "foldersync" ];
           nativeBuildInputs = [ pkgs.makeWrapper ];
-          nativeCheckInputs = [ pkgs.unison ];
+          nativeCheckInputs = [ pkgs.git pkgs.unison ];
           postInstall = ''
             wrapProgram "$out/bin/foldersync" \
-              --suffix PATH : "${pkgs.lib.makeBinPath [ pkgs.unison pkgs.openssh ]}"
+              --suffix PATH : "${pkgs.lib.makeBinPath [ pkgs.git pkgs.openssh pkgs.unison ]}"
             install -Dm644 crates/foldersync/systemd/foldersync.service \
               "$out/share/systemd/user/foldersync.service"
             substituteInPlace "$out/share/systemd/user/foldersync.service" \

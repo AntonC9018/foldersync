@@ -354,7 +354,18 @@ impl ValidatedManifest {
     pub fn sync_path_filter(&self) -> SyncPathFilter<'_> {
         SyncPathFilter {
             manifest: self,
+            guarded: true,
             dirs: HashMap::new(),
+        }
+    }
+
+    /// Returns a filter deciding which folder-relative paths enrollment never pushes. Enrollment
+    /// copies only from the laptop, so it also pushes the names guarded sync holds back.
+    #[must_use]
+    pub fn enroll_path_filter(&self) -> SyncPathFilter<'_> {
+        SyncPathFilter {
+            guarded: false,
+            ..self.sync_path_filter()
         }
     }
 
@@ -484,17 +495,18 @@ fn validate_plugin_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Decides which folder-relative paths guarded sync skips. Unison prunes an ignored directory
+/// Decides which folder-relative paths a sync skips. Unison prunes an ignored directory
 /// together with everything below it, so a path is skipped when it or any ancestor is ignored by
 /// name ([`is_ignored_by_guarded_sync`]) or excluded by the manifest. Directory decisions are
 /// cached because every path below a directory consults them.
 pub struct SyncPathFilter<'a> {
     manifest: &'a ValidatedManifest,
+    guarded: bool,
     dirs: HashMap<String, bool>,
 }
 
 impl SyncPathFilter<'_> {
-    /// True if guarded sync never propagates `rel` or anything below it.
+    /// True if sync never propagates `rel` or anything below it.
     pub fn skips(&mut self, rel: &str) -> bool {
         self.matches(rel)
             || rel
@@ -512,7 +524,8 @@ impl SyncPathFilter<'_> {
     }
 
     fn matches(&self, rel: &str) -> bool {
-        is_ignored_by_guarded_sync(rel) || self.manifest.is_excluded_from_sync(rel)
+        (self.guarded && is_ignored_by_guarded_sync(rel))
+            || self.manifest.is_excluded_from_sync(rel)
     }
 }
 

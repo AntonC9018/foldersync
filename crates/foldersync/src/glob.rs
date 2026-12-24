@@ -14,7 +14,7 @@ use crate::error::SyncError;
 
 /// Cache, VCS metadata, and platform-specific build outputs always excluded from sync and backups.
 pub const DEFAULT_CACHE_EXCLUDES: &[&str] = &[
-    ".git/",
+    ".git",
     "__pycache__/",
     ".venv/",
     ".mypy_cache/",

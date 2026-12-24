@@ -19,6 +19,7 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde::{Deserialize, Serialize};
 
 use crate::error::SyncError;
+use crate::git::SyncScope;
 use crate::process::{
     Capture, CaptureLimit, DIAGNOSTIC_TAIL, MAX_PARSED_OUTPUT, SupervisedChild, deadline_after,
     drain_until_exit, read_retrying,
@@ -178,7 +179,8 @@ enum PlanReadOutcome {
 
 /// Runs a single Unison process with `-batch=false -auto -prefer <remote> -confirmbigdel=false
 /// -dumbtty`, reads its reconciliation plan up to the final propagation prompt, invokes
-/// `on_plan(&actions)`, and writes `y\n` if `on_plan` succeeds or aborts if `on_plan` fails.
+/// `on_plan(&actions)`, and writes `y\n` if `on_plan` succeeds or aborts if `on_plan` fails. A plan
+/// that reaches outside `scope` is aborted before `on_plan` sees it.
 ///
 /// `.sync.toml` is ignored during normal bidirectional sync so a compromised control center can
 /// never overwrite the laptop's manifest without explicit review (`enroll` still pushes it).
@@ -187,6 +189,7 @@ pub fn sync_with_guard<F>(
     local_root: &Path,
     rel_home: &str,
     transport: &RemoteTransport,
+    scope: &SyncScope,
     ignores: &[OsString],
     on_plan: F,
 ) -> Result<GuardedSyncResult, SyncError>
@@ -217,6 +220,7 @@ where
     for arg in transport.unison_transport_args()? {
         cmd.arg(arg);
     }
+    cmd.args(scope.unison_args());
     for ignore in ignores {
         cmd.arg("-ignore").arg(ignore);
     }
@@ -308,7 +312,7 @@ where
         }
     };
 
-    if let Err(err) = on_plan(&actions) {
+    if let Err(err) = scope.check_plan(&actions).and_then(|()| on_plan(&actions)) {
         abort_child(stdin, stdout, stderr, child);
         return Err(err);
     }
@@ -517,6 +521,7 @@ pub fn run_enroll(
     local_root: &Path,
     rel_home: &str,
     transport: &RemoteTransport,
+    scope: &SyncScope,
     ignores: &[OsString],
 ) -> Result<ApplySummary, SyncError> {
     let remote_root = transport.unison_root(rel_home)?;
@@ -530,6 +535,7 @@ pub fn run_enroll(
     for arg in transport.unison_transport_args()? {
         cmd.arg(arg);
     }
+    cmd.args(scope.unison_args());
     for ignore in ignores {
         cmd.arg("-ignore").arg(ignore);
     }

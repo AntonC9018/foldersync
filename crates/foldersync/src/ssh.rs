@@ -11,8 +11,9 @@ use walkdir::WalkDir;
 
 use crate::config::{Config, expand_path_buf};
 use crate::error::SyncError;
+use crate::git::GIT_DIR;
 use crate::process::{
-    Capture, SupervisedChild, deadline_after, drain_until_exit, output_with_timeout,
+    Capture, SupervisedChild, deadline_after, drain_until_exit, output_with_stdin,
 };
 
 /// Execution deadline for the reachability probe (`ssh host true`), covering connection setup.
@@ -51,6 +52,9 @@ impl EntryKinds {
 pub struct Listing {
     /// Sorted root-relative paths of the requested entry kinds.
     pub entries: Vec<String>,
+    /// Sorted root-relative directories holding a `.git` entry (empty string for the root). What
+    /// lies inside `.git` is never listed.
+    pub repos: Vec<String>,
     /// Directories below the root whose contents could not be listed.
     pub unreadable: Vec<UnreadableDir>,
 }
@@ -214,6 +218,56 @@ impl RemoteTransport {
         }
     }
 
+    /// Runs `script` with `sh` on the control center, where `$HOME` is its home directory, and
+    /// returns its stdout.
+    pub fn run_script(
+        &self,
+        label: &str,
+        script: &str,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, SyncError> {
+        let mut cmd = match self {
+            Self::Local { home } => {
+                let mut cmd = Command::new("sh");
+                cmd.env("HOME", home).current_dir(home).arg("-c");
+                cmd
+            }
+            Self::Ssh { .. } => self.base_ssh_command(10),
+        };
+        checked_stdout(cmd.arg(script), Stdio::null(), label, timeout)
+    }
+
+    /// Address of `$HOME/<rel_home>` on the control center for git running on the laptop.
+    pub fn git_url(&self, rel_home: &str) -> Result<String, SyncError> {
+        validate_rel_home(rel_home)?;
+        Ok(match self {
+            Self::Local { home } => home.join(rel_home).to_string_lossy().into_owned(),
+            Self::Ssh { host, .. } => format!("ssh://{host}/~/{rel_home}"),
+        })
+    }
+
+    /// The `core.sshCommand` that makes git connect the way foldersync does, or `None` when the
+    /// configuration adds nothing to plain `ssh`. Its parts hold no whitespace or quotes
+    /// (`validate_ssh_token`).
+    #[must_use]
+    pub fn git_ssh_command(&self) -> Option<String> {
+        let Self::Ssh {
+            ssh_command,
+            ssh_key,
+            ssh_options,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let mut parts = vec![ssh_command.clone()];
+        if let Some(key) = ssh_key {
+            parts.push(format!("-i {} -o IdentitiesOnly=yes", key.display()));
+        }
+        parts.extend(ssh_options.iter().map(|opt| format!("-o {opt}")));
+        (parts != ["ssh"]).then(|| parts.join(" "))
+    }
+
     pub fn ensure_remote_dir(&self, rel_home: &str) -> Result<(), SyncError> {
         validate_rel_home(rel_home)?;
         match self {
@@ -304,19 +358,7 @@ impl RemoteTransport {
     }
 
     fn run_ssh_checked(&self, label: &str, script: &str) -> Result<Vec<u8>, SyncError> {
-        let out = output_with_timeout(
-            self.base_ssh_command(10).arg(script),
-            label,
-            REMOTE_COMMAND_TIMEOUT,
-        )?;
-        if !out.status.success() {
-            return Err(SyncError::CommandFailed {
-                command: label.to_owned(),
-                code: out.status.code(),
-                stderr_tail: stderr_tail(&out.stderr),
-            });
-        }
-        Ok(out.stdout)
+        self.run_script(label, script, REMOTE_COMMAND_TIMEOUT)
     }
 
     fn base_ssh_command(&self, connect_timeout_secs: u64) -> Command {
@@ -356,6 +398,24 @@ impl RemoteTransport {
         cmd.arg("--").arg(host);
         cmd
     }
+}
+
+/// Runs `cmd` to completion and returns its stdout, failing on a non-zero exit.
+pub(crate) fn checked_stdout(
+    cmd: &mut Command,
+    stdin: Stdio,
+    label: &str,
+    timeout: Duration,
+) -> Result<Vec<u8>, SyncError> {
+    let out = output_with_stdin(cmd, stdin, label, timeout)?;
+    if !out.status.success() {
+        return Err(SyncError::CommandFailed {
+            command: label.to_owned(),
+            code: out.status.code(),
+            stderr_tail: stderr_tail(&out.stderr),
+        });
+    }
+    Ok(out.stdout)
 }
 
 /// Lists all regular files and symlinks inside `root` as sorted folder-relative paths, failing if
@@ -414,8 +474,9 @@ pub fn list_local_tree(
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
-            e.file_name() != ".git"
-                && !e
+            // `.git` entries are recorded as repository markers below.
+            e.file_name() == GIT_DIR
+                || !e
                     .path()
                     .strip_prefix(root)
                     .ok()
@@ -443,6 +504,15 @@ pub fn list_local_tree(
                 )));
             }
         };
+        if entry.file_name() == GIT_DIR {
+            listing
+                .repos
+                .push(entry.path().parent().and_then(rel_of).unwrap_or_default());
+            if entry.file_type().is_dir() {
+                walker.skip_current_dir();
+            }
+            continue;
+        }
         if entry.file_type().is_dir()
             && let Err(err) = traversable(entry.path())
             && let Some(rel) = rel_of(entry.path())
@@ -463,6 +533,7 @@ pub fn list_local_tree(
         }
     }
     listing.entries.sort();
+    listing.repos.sort();
     Ok(listing)
 }
 
@@ -476,33 +547,50 @@ fn traversable(dir: &Path) -> io::Result<()> {
     .map_err(io::Error::from)
 }
 
-/// Parses the tagged NUL-separated records printed by [`remote_listing_script`].
+/// Parses the tagged NUL-terminated records printed by [`remote_listing_script`]. Any record the
+/// script cannot have printed fails the listing: its paths decide which files sync may touch.
 fn parse_remote_listing(stdout: &[u8]) -> Result<Listing, SyncError> {
+    let unexpected = || SyncError::CommandFailed {
+        command: "ssh find".to_owned(),
+        code: None,
+        stderr_tail: Some("unexpected record in remote listing".to_owned()),
+    };
     let mut listing = Listing::default();
-    for record in stdout.split(|&b| b == 0).filter(|r| !r.is_empty()) {
-        let (tag, path) = record.split_at(1);
+    if stdout.is_empty() {
+        return Ok(listing);
+    }
+    let records = stdout.strip_suffix(b"\0").ok_or_else(unexpected)?;
+    for record in records.split(|&b| b == 0) {
+        let (tag, path) = record.split_first().ok_or_else(unexpected)?;
         let path = String::from_utf8_lossy(path).into_owned();
-        if path.is_empty() {
-            continue;
+        if !is_plain_relative(&path) {
+            return Err(unexpected());
         }
         match tag {
-            b"F" => listing.entries.push(path),
-            b"D" => listing.unreadable.push(UnreadableDir {
+            b'F' => listing.entries.push(path),
+            b'G' => {
+                let (dir, name) = path.rsplit_once('/').unwrap_or(("", &path));
+                if name != GIT_DIR {
+                    return Err(unexpected());
+                }
+                listing.repos.push(dir.to_owned());
+            }
+            b'D' => listing.unreadable.push(UnreadableDir {
                 rel: path,
                 kind: io::ErrorKind::PermissionDenied,
                 reason: "directory is not readable and searchable on the control center".to_owned(),
             }),
-            _ => {
-                return Err(SyncError::CommandFailed {
-                    command: "ssh find".to_owned(),
-                    code: None,
-                    stderr_tail: Some("unexpected record in remote listing".to_owned()),
-                });
-            }
+            _ => return Err(unexpected()),
         }
     }
     listing.entries.sort();
+    listing.repos.sort();
     Ok(listing)
+}
+
+/// True if `path` is relative and spelled without empty, `.` or `..` components.
+fn is_plain_relative(path: &str) -> bool {
+    path.split('/').all(|name| !matches!(name, "" | "." | ".."))
 }
 
 /// Builds the remote listing script for `$HOME/<rel_home>`, mirroring [`list_local_tree`]: an
@@ -510,7 +598,7 @@ fn parse_remote_listing(stdout: &[u8]) -> Result<Listing, SyncError> {
 /// `-d` result is attributed to absence only when the nearest existing ancestor is a searchable
 /// directory (otherwise `test` cannot tell "absent" from "permission denied").
 ///
-/// `find` prints `F<path>` for each wanted entry and `D<path>` for each directory it cannot read
+/// `find` prints `G<path>` for each `.git` entry, which it does not enter, `F<path>` for each wanted entry and `D<path>` for each directory it cannot read
 /// and search, which it prunes instead of failing (GNU `-readable`/`-executable`). Any other
 /// `find` error still fails the script.
 fn remote_listing_script(rel_home: &str, kinds: EntryKinds) -> Result<String, SyncError> {
@@ -525,10 +613,12 @@ fn remote_listing_script(rel_home: &str, kinds: EntryKinds) -> Result<String, Sy
             "echo \"cannot access $dir\" >&2; exit 1; ",
             "fi; ",
             "cd \"$dir\" && find . -mindepth 1 ",
-            "\\( -type d ! \\( -readable -executable \\) -printf 'D%P\\0' -prune \\) ",
+            "\\( -name {git} -printf 'G%P\\0' -prune \\) ",
+            "-o \\( -type d ! \\( -readable -executable \\) -printf 'D%P\\0' -prune \\) ",
             "-o \\( {predicate} -printf 'F%P\\0' \\)",
         ),
         quoted = quoted,
+        git = GIT_DIR,
         predicate = kinds.find_predicate(),
     ))
 }
@@ -542,7 +632,7 @@ pub(crate) fn stderr_tail(bytes: &[u8]) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-fn shell_quote(s: &str) -> Result<String, SyncError> {
+pub(crate) fn shell_quote(s: &str) -> Result<String, SyncError> {
     shlex::try_quote(s)
         .map(std::borrow::Cow::into_owned)
         .map_err(|_| SyncError::refused("path contains NUL byte"))
@@ -562,13 +652,7 @@ fn validate_ssh_token(field: &str, value: &str) -> Result<(), SyncError> {
 }
 
 fn validate_rel_home(rel_home: &str) -> Result<(), SyncError> {
-    if rel_home.is_empty()
-        || rel_home.starts_with('/')
-        || rel_home
-            .split('/')
-            .any(|s| s.is_empty() || s == "." || s == "..")
-        || rel_home.chars().any(char::is_control)
-    {
+    if !is_plain_relative(rel_home) || rel_home.chars().any(char::is_control) {
         return Err(SyncError::refused(format!(
             "invalid home-relative folder path: '{rel_home}'"
         )));
@@ -728,6 +812,39 @@ mod tests {
         };
         assert!(transport.list_remote_files("f").is_err());
         assert!(parse_remote_listing(b"Xbad\0").is_err());
+    }
+
+    #[test]
+    fn remote_listing_refuses_paths_that_are_not_plain_relative_ones() {
+        let listing = parse_remote_listing(b"Fa/..b/.c\0G.git\0Gsub/.git\0Dlocked\0").unwrap();
+        assert_eq!(listing.entries, ["a/..b/.c"]);
+        assert_eq!(listing.repos, ["", "sub"]);
+        assert_eq!(listing.unreadable[0].rel, "locked");
+        assert_eq!(
+            parse_remote_listing(b"").unwrap().entries,
+            Vec::<String>::new()
+        );
+
+        for tag in ["F", "G", "D"] {
+            for path in [
+                "", ".", "..", "/", "/x", "x/", "a//b", "./x", "../x", "a/./b", "a/../b", "a/..",
+            ] {
+                // `.git` keeps the `G` records otherwise valid.
+                let path = if tag == "G" {
+                    format!("{path}/.git")
+                } else {
+                    path.to_owned()
+                };
+                let record = format!("Fok\0{tag}{path}\0");
+                assert!(
+                    parse_remote_listing(record.as_bytes()).is_err(),
+                    "{record:?}"
+                );
+            }
+        }
+        for malformed in [&b"Gsub/notgit\0"[..], b"Fok\0\0", b"Fcut"] {
+            assert!(parse_remote_listing(malformed).is_err(), "{malformed:?}");
+        }
     }
 
     #[test]

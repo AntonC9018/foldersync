@@ -1,13 +1,15 @@
 //! End-to-end integration tests for `foldersync` using the real `unison` binary.
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::process::Command;
 
-use foldersync::config::{Config, DeliveredSecret, folder_storage_key};
+use common::{FoldersyncCli, scrub_foldersync_env, setup_env};
+use foldersync::config::{DeliveredSecret, folder_storage_key};
 use foldersync::manifest::MANIFEST_FILE;
 use foldersync::registry::{export_accepted_secrets, now_unix};
 use foldersync::status::{ConflictRecord, FolderState, HeldItem, SyncOutcome, read_status};
@@ -21,49 +23,6 @@ fn unison_available() -> bool {
         .arg("-version")
         .output()
         .is_ok_and(|o| o.status.success())
-}
-
-/// Removes every `FOLDERSYNC_*` override so the child reads only the test's config file.
-///
-/// `std::env::vars` panics when any unrelated variable holds non-UTF-8 bytes, so this inspects
-/// OS keys; only the name prefix matters, never the value.
-fn scrub_foldersync_env(cmd: &mut Command) {
-    for (key, _) in std::env::vars_os() {
-        if key.as_os_str().as_bytes().starts_with(b"FOLDERSYNC_") {
-            cmd.env_remove(&key);
-        }
-    }
-}
-
-fn setup_env() -> (tempfile::TempDir, PathBuf, PathBuf, Config) {
-    let tmp = tempfile::tempdir().unwrap();
-    let laptop_home = tmp.path().join("laptop_home");
-    let server_home = tmp.path().join("server_home");
-    let state_dir = tmp.path().join("state");
-    let cache_dir = tmp.path().join("cache");
-    let unison_dir = tmp.path().join("unison_home");
-
-    fs::create_dir_all(&laptop_home).unwrap();
-    fs::create_dir_all(&server_home).unwrap();
-    fs::create_dir_all(&unison_dir).unwrap();
-
-    // Note: integration tests run in separate processes or sequentially via a lock when
-    // modifying HOME/UNISON; we keep all tests inside one sequential scenario or isolate via
-    // binary invocation. Here we test via library with isolated dirs per test binary.
-    let cfg = Config {
-        local_host_name: "laptop".to_owned(),
-        remote_host_name: Some("control-center".to_owned()),
-        local_remote_home: Some(server_home.clone()),
-        roots: vec![laptop_home.join("apps")],
-        state_dir: Some(state_dir),
-        cache_dir: Some(cache_dir),
-        notify: false,
-        mass_delete_threshold_percent: 50,
-        mass_delete_min_files: 4,
-        ..Config::default()
-    };
-
-    (tmp, laptop_home, server_home, cfg)
 }
 
 #[test]
@@ -489,6 +448,8 @@ plugin = "report"
         fs::read_to_string(folder.join(MANIFEST_FILE)).unwrap(),
         orig_manifest
     );
+    // A repository on one host only pauses the folder, so remove it before the guard checks below.
+    fs::remove_dir_all(remote_folder.join(".git")).unwrap();
 
     // M3: changing `.sync.toml` locally requires `--expected-sha256` on `accept`.
     let updated_manifest = format!("exclude = [\"tmp/\"]\n{orig_manifest}");
@@ -570,7 +531,6 @@ plugin = "report"
     // C2: Completely emptied remote replica MUST block cleanly and NOT hang.
     fs::remove_file(remote_folder.join("keep.txt")).unwrap();
     let _ = fs::remove_file(remote_folder.join(MANIFEST_FILE));
-    let _ = fs::remove_dir_all(remote_folder.join(".git"));
     let empty_rep = run_cli(&["sync", "--no-notify", "--json"]);
     assert!(!empty_rep.status.success());
     let empty_json: serde_json::Value = serde_json::from_slice(&empty_rep.stdout).unwrap();
@@ -808,18 +768,6 @@ plugin = "report"
         String::from_utf8_lossy(&db_enr.stderr)
     );
 
-    // Round 3 #2: enrolling a local git repository must fail closed until #6.
-    let git_folder = laptop_home.join("apps/GitRepoApp");
-    fs::create_dir_all(git_folder.join(".git")).unwrap();
-    fs::write(git_folder.join(MANIFEST_FILE), "exclude = []\n").unwrap();
-    let git_enr = run_cli(&["enroll", git_folder.to_str().unwrap()]);
-    assert!(!git_enr.status.success());
-    assert!(
-        String::from_utf8_lossy(&git_enr.stderr).contains("#6"),
-        "{}",
-        String::from_utf8_lossy(&git_enr.stderr)
-    );
-
     // Round 3 #1 & #3: local user edit adding a new `[[secret]]` to `.sync.toml` is auto-accepted
     // on `sync` so the new secret never crosses; remote exec bit, symlink, and `.envrc` are
     // stripped/blocked on sync.
@@ -966,68 +914,6 @@ fn manifest_rename_keeps_enrollment_and_discarded_backups_and_requires_re_enroll
             .unwrap()
             .contains("-laptop edit")
     );
-}
-
-/// Runs the `foldersync` binary against an isolated config, laptop home, and Unison directory.
-struct FoldersyncCli {
-    cfg_path: PathBuf,
-    home: PathBuf,
-    unison_dir: PathBuf,
-}
-
-impl FoldersyncCli {
-    fn new(tmp: &tempfile::TempDir, laptop_home: &std::path::Path, cfg: &Config) -> Self {
-        let cfg_path = tmp.path().join("config.toml");
-        fs::write(&cfg_path, toml::to_string(cfg).unwrap()).unwrap();
-        Self {
-            cfg_path,
-            home: laptop_home.to_path_buf(),
-            unison_dir: tmp.path().join("unison_home"),
-        }
-    }
-
-    fn command(&self, args: &[&str]) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_foldersync"));
-        scrub_foldersync_env(&mut cmd);
-        cmd.arg("--config")
-            .arg(&self.cfg_path)
-            .args(args)
-            .env("HOME", &self.home)
-            .env("UNISON", &self.unison_dir)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-        cmd
-    }
-
-    fn run(&self, args: &[&str]) -> std::process::Output {
-        self.command(args).output().expect("spawn foldersync")
-    }
-
-    fn run_ok(&self, args: &[&str]) -> std::process::Output {
-        let out = self.run(args);
-        assert!(
-            out.status.success(),
-            "foldersync {args:?} failed\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        out
-    }
-
-    /// Runs a command that must fail and returns its combined stdout and stderr.
-    fn run_err(&self, args: &[&str]) -> String {
-        let out = self.run(args);
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(
-            !out.status.success(),
-            "foldersync {args:?} succeeded: {text}"
-        );
-        text
-    }
 }
 
 #[test]

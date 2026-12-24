@@ -6,13 +6,22 @@ laptop and a potentially compromised server. The full design is in
 
 This workspace currently provides:
 
-- `foldersync`: syncs stateful folders over OpenSSH and Unison, validates `.sync.toml` manifests,
+- `foldersync`: syncs stateful folders over OpenSSH and Unison (only gitignored files inside git
+  repositories), validates `.sync.toml` manifests,
   emits unified Unison ignores and Restic excludes, preserves losing laptop conflict copies in
   `discarded/`, guards against mass deletions, exports accepted `[[secret]]` rules via
   `foldersync secrets --json`, and ships hourly systemd user units.
 - `foldersync-tray`: shared StatusNotifierItem indicator for `fetch-guard`, `foldersync`, and
   lockdown's `status.json` pending rows.
 - `fetch-guard`: fetches project repositories and merges only low-risk or reviewed commits.
+
+Two limits of syncing git repositories:
+
+- Only a repository inside the synced folder, or at its root, is protected. If the synced folder is
+  a subdirectory of a repository, every file in it syncs, tracked ones included.
+- Untracking an ignored file (`git rm --cached`) makes it sync again. If the control center no
+  longer has it, for example because pulling that commit deleted it there, the next sync deletes
+  the laptop's copy, without a backup in `discarded/`.
 
 ## Develop
 

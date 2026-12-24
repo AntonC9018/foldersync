@@ -105,11 +105,16 @@ impl Config {
     }
 
     #[must_use]
-    pub fn remote_display_name(&self) -> String {
+    pub fn remote_name(&self) -> &str {
         self.remote_host_name
-            .clone()
-            .or_else(|| self.host.clone())
-            .unwrap_or_else(|| "control-center".to_owned())
+            .as_deref()
+            .or(self.host.as_deref())
+            .unwrap_or("control-center")
+    }
+
+    #[must_use]
+    pub fn remote_display_name(&self) -> String {
+        self.remote_name().to_owned()
     }
 
     /// Resolves an inventory host key to a side of the pair.
