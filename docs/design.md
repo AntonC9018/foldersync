@@ -146,8 +146,9 @@ One of three mechanisms keeps the app and the sync apart:
   - If either side is busy, foldersync skips the folder until the next hour.
   - An app that starts during a sync waits.
   - After 6 skipped hours in a row, foldersync notifies.
-- **`stop` / `start`:** shell commands run on both hosts. If `stop` fails, the folder is skipped.
-  They run under a guard on each host, so `start` still runs if foldersync dies or the laptop disconnects. The control center's
+- **`stop` / `start`:** shell commands run on both hosts. If `stop` fails, the sync fails, and
+  `start` runs anyway, as the app may have been stopped halfway. They run under a guard on each
+  host, so `start` still runs if foldersync dies or the laptop disconnects. The control center's
   sshd needs `ClientAliveInterval`, or it takes hours to notice a lost laptop. A failed `start`
   there is only logged to its journal.
 - **`check-running`:** a command that exits 0 while the app runs. If it does, the folder is

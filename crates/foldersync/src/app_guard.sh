@@ -93,8 +93,9 @@ case $kind in
     esac
     ;;
   stop-start)
-    run_hook "$first" || stop_with failed "the stop command failed"
+    # Set first, as a `stop` that fails or is interrupted may already have stopped the app.
     trap start_app EXIT
+    run_hook "$first" || stop_with failed "the stop command failed"
     ;;
   check-running)
     case $(app_running) in

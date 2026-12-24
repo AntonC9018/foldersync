@@ -282,7 +282,8 @@ fn stop_and_start_surround_the_sync_on_both_hosts() {
         wait_for_log(log, "stop\nstart\nstop\nstart\n");
     }
 
-    // A failed `stop` skips the folder; the laptop's app is started again.
+    // A failed `stop` refuses the sync. The app is started again even there, as it may have been
+    // stopped halfway.
     fs::write(hosts.server.join("refuse"), "").unwrap();
     fs::write(hosts.laptop.join("file"), "v3\n").unwrap();
     let text = hosts.cli.run_err(&["sync", "--no-notify"]);
@@ -296,7 +297,20 @@ fn stop_and_start_surround_the_sync_on_both_hosts() {
     );
     let [laptop_log, server_log] = &logs;
     wait_for_log(laptop_log, "stop\nstart\nstop\nstart\nstop\nstart\n");
-    wait_for_log(server_log, "stop\nstart\nstop\nstart\n");
+    wait_for_log(server_log, "stop\nstart\nstop\nstart\nstart\n");
+}
+
+#[test]
+fn start_runs_after_an_interrupted_stop() {
+    let hosts = hosts(
+        "[hooks]\n\
+         stop = \"echo stop >>$HOME/log; case $HOME in *laptop*) kill -TERM 0; sleep 20;; esac\"\n\
+         start = \"echo start >>$HOME/log\"\n",
+    );
+    let text = hosts.cli.run_err(&hosts.enroll_args());
+    assert!(text.contains("the stop command failed on laptop"), "{text}");
+    let log = hosts.laptop.ancestors().nth(2).unwrap().join("log");
+    assert_eq!(fs::read_to_string(log).unwrap(), "stop\nstart\n");
 }
 
 #[test]
