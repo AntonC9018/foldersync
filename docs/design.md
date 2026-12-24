@@ -106,16 +106,28 @@ lock = "locks/foldersync.lock"
   through git (fetch-guard on the laptop).
   - The laptop's ignore rules decide. The control center's index can only take files out, so an
     edited `.gitignore` there cannot make sync overwrite code.
-  - `enroll` clones the repo on the control center when it is missing there. It refuses a remote
-    with a password in its URL.
+  - `enroll` clones the repo on the control center when it is missing there, and gives an existing
+    one the same `origin` if it has none. It refuses a different `origin`, and a remote with a
+    password in its URL. A user name in the URL is left out, as it may be a token.
   - Unpushed commits or uncommitted tracked changes on either host show as a tray state saying
-    the hosts may run different code.
+    the hosts may run different code. Only the checked-out branch counts: unpushed work on other
+    branches is not reported.
   - The next sync clears that state once the work is pushed. Pushing triggers nothing.
 - **A repo without a remote:** `enroll` creates a bare repo on the control center under
   `~/.local/share/foldersync/git/<folder>.git` and sets it as the remote on both hosts. The rules
   for repos with a remote then apply.
+  - It refuses to push if any commit holds a `[[secret]]` file, or if a leftover bare repo there
+    holds commits the laptop lacks.
 - **Repos inside a folder** follow the same rules, each with its own ignore rules. `enroll` does not
   clone them. A repo on only one host does not sync, and shows as unpushed work.
+- **A folder inside a repo**, not at its root, gets none of this: all its files sync, tracked ones
+  included.
+- Untracking an ignored file (`git rm --cached`) makes it sync again. If the control center no
+  longer has it, for example because pulling that commit deleted it there, the next sync deletes
+  the laptop's copy. No backup is kept, as it is a deletion and not a conflict.
+- A file named `*`, which Unison would read as a wildcard, does not sync. Neither does a path that
+  is a file on one host, or in git, and a directory on the other. Both show with the unpushed
+  work.
 - Untracked files that are not ignored stay where they are, since they may be code to commit.
 - One sync can name at most 2,000 ignored paths, because Unison slows down with each one. An
   ignored directory counts once.

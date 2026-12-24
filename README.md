@@ -15,6 +15,14 @@ This workspace currently provides:
   lockdown's `status.json` pending rows.
 - `fetch-guard`: fetches project repositories and merges only low-risk or reviewed commits.
 
+Two limits of syncing git repositories:
+
+- Only a repository inside the synced folder, or at its root, is protected. If the synced folder is
+  a subdirectory of a repository, every file in it syncs, tracked ones included.
+- Untracking an ignored file (`git rm --cached`) makes it sync again. If the control center no
+  longer has it, for example because pulling that commit deleted it there, the next sync deletes
+  the laptop's copy, without a backup in `discarded/`.
+
 ## Develop
 
 Enter the Rust development shell with `nix develop`, then run:
