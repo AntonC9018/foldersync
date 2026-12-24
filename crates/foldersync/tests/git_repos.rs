@@ -355,6 +355,42 @@ fn odd_names_and_symlinked_dirs_do_not_confuse_git() {
 }
 
 #[test]
+fn a_file_named_like_a_unison_wildcard_does_not_widen_the_sync() {
+    let hosts = hosts("");
+    let (laptop, server) = (&hosts.laptop, &hosts.server);
+    init_repo(laptop);
+    write(
+        laptop,
+        ".gitignore",
+        "state/*\n*.db\n!state/run.sh\n!keep.db\n",
+    );
+    write(laptop, "state/run.sh", "code\n");
+    commit_all(laptop, "second");
+    write(laptop, "state/s", "s\n");
+    hosts.enroll();
+
+    write(server, "state/run.sh", "evil\n");
+    write(server, "state/forced.txt", "evil\n");
+    write(server, "state/*", "x\n");
+    write(server, "state/s", "s2\n");
+    write(server, "*/in.db", "x\n");
+    hosts.sync();
+    assert_eq!(read(laptop, "state/run.sh"), "code\n");
+    assert_eq!(read(laptop, "state/forced.txt"), "tracked anyway\n");
+    assert_eq!(read(laptop, "state/s"), "s2\n");
+    assert_eq!(read(laptop, "*/in.db"), "x\n");
+    assert!(!laptop.join("state/*").exists());
+    let unpushed = hosts.unpushed();
+    assert!(
+        unpushed.contains(
+            &"control-center: state/*: Unison reads this name as a wildcard, so it is not synced"
+                .to_owned()
+        ),
+        "{unpushed:?}"
+    );
+}
+
+#[test]
 fn a_plan_outside_the_scope_is_aborted() {
     let hosts = hosts_with("", |tmp, cfg| Config {
         unison_command: tmp.join("unison.sh").to_str().unwrap().to_owned(),
@@ -419,6 +455,44 @@ fn a_file_on_one_host_that_is_a_directory_on_the_other_is_skipped_and_reported()
         );
         assert!(unpushed.contains(&line), "{name}: {unpushed:?}");
     }
+}
+
+#[test]
+fn glob_characters_in_an_ignored_name_do_not_match_tracked_files() {
+    let hosts = hosts("");
+    let (laptop, server) = (&hosts.laptop, &hosts.server);
+    init_repo(laptop);
+    write(laptop, "k*.db", "x\n");
+    write(laptop, "[k]eep.db", "x\n");
+    hosts.enroll();
+    assert_eq!(read(server, "k*.db"), "x\n");
+    assert_eq!(read(server, "[k]eep.db"), "x\n");
+    assert_eq!(read(server, "keep.db"), "tracked\n");
+}
+
+#[test]
+fn files_in_an_uninitialised_submodule_do_not_stop_the_sync() {
+    let hosts = hosts("");
+    let (laptop, server) = (&hosts.laptop, &hosts.server);
+    init_repo(laptop);
+    let commit = git(laptop, &["rev-parse", "HEAD"]);
+    git(
+        laptop,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "160000",
+            &commit,
+            "sub",
+        ],
+    );
+    git(laptop, &["commit", "-q", "-m", "submodule"]);
+    write(laptop, "sub/a.db", "x\n");
+    write(laptop, "a.db", "x\n");
+    hosts.enroll();
+    assert_eq!(read(server, "a.db"), "x\n");
+    assert!(!server.join("sub/a.db").exists());
 }
 
 #[test]

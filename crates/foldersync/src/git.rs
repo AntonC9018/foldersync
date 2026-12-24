@@ -327,7 +327,7 @@ impl GitFolder<'_> {
     }
 
     /// Asks the laptop's git which of `paths` (folder-relative; directories end with `/`) the
-    /// repository at `root` ignores. Tracked files never count as ignored.
+    /// repository at `root` has ignore rules for, tracked or not.
     fn ignored_paths(&self, root: &str, paths: &[String]) -> Result<HashSet<String>, SyncError> {
         let mut input = tempfile::tempfile()?;
         for path in paths {
@@ -484,7 +484,7 @@ enum RepoRules {
     /// On one host only.
     Skipped,
     Synced {
-        /// Paths the laptop's git ignores; directories end with `/`.
+        /// Paths the laptop's ignore rules match, tracked or not; directories end with `/`.
         ignored: HashSet<String>,
         /// Files in either host's index.
         tracked: HashSet<String>,
@@ -655,9 +655,13 @@ fn check_ignore(repo: &Path, input: File, label: &str) -> Result<Vec<u8>, SyncEr
     if let Some(parent) = repo.parent() {
         cmd.env("GIT_CEILING_DIRECTORIES", parent);
     }
-    // Exit status 1 only means that nothing is ignored.
-    cmd.current_dir(repo)
-        .args(["-c", "git check-ignore --stdin -z || [ $? -eq 1 ]"]);
+    // Without `--no-index` git matches the paths against the index as globs, so `k*.db` counts as
+    // tracked if `keep.db` is, and it refuses paths inside submodules. Exit status 1 only means that
+    // nothing is ignored.
+    cmd.current_dir(repo).args([
+        "-c",
+        "git check-ignore --no-index --stdin -z || [ $? -eq 1 ]",
+    ]);
     checked_stdout(&mut cmd, Stdio::from(input), label, QUERY_TIMEOUT)
 }
 
