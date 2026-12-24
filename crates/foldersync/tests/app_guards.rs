@@ -74,11 +74,13 @@ impl Hosts {
         report_of(&out.stdout)
     }
 
-    fn skips(&self) -> u64 {
+    fn status(&self) -> serde_json::Value {
         let out = self.cli.run_ok(&["status", "--local-only", "--json"]);
-        report_of(&out.stdout)["consecutive_lock_skips"]
-            .as_u64()
-            .unwrap()
+        report_of(&out.stdout)
+    }
+
+    fn skips(&self) -> u64 {
+        self.status()["consecutive_lock_skips"].as_u64().unwrap()
     }
 
     fn sides(&self) -> [&Path; 2] {
@@ -180,6 +182,25 @@ fn a_held_lock_on_either_host_skips_the_folder() {
         "v2\n"
     );
     assert_eq!(fs::read(hosts.server.join("locks/app.lock")).unwrap(), b"");
+}
+
+#[test]
+fn a_skipped_folder_does_not_repeat_the_last_error() {
+    let hosts = hosts(LOCK);
+    hosts.cli.run_ok(&hosts.enroll_args());
+    fs::write(hosts.laptop.join("x.db"), "not a database\n").unwrap();
+    hosts.cli.run_err(&["sync", "--no-notify"]);
+
+    let lock = fs::File::open(hosts.laptop.join("locks/app.lock")).unwrap();
+    flock(&lock, FlockOperation::LockShared).unwrap();
+    let out = hosts.cli.run_ok(&["sync", "--no-notify", "--json"]);
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["folders"][0]["outcome"], "lock_skipped", "{report}");
+    assert_eq!(report["folders"][0]["error"], serde_json::Value::Null);
+    assert_eq!(report["notification_summary"], serde_json::Value::Null);
+    // It is still unresolved, so the status keeps it.
+    let error = hosts.status()["error"].to_string();
+    assert!(error.contains("x.db"), "{error}");
 }
 
 #[test]

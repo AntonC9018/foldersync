@@ -654,6 +654,11 @@ fn sync_one_folder(
         });
     }
 
+    if update.outcome == SyncOutcome::LockSkipped {
+        // Kept in the folder's state, but this run did not fail.
+        update.error = None;
+        update.mass_delete = None;
+    }
     FolderSyncReport {
         folder_id: accepted.folder_id,
         outcome: update.outcome,
@@ -1423,7 +1428,15 @@ fn build_sync_notification(reports: &[FolderSyncReport]) -> (Option<String>, Str
     let mut critical = false;
 
     for r in reports {
-        if let Some(md) = &r.mass_delete {
+        if r.outcome == SyncOutcome::LockSkipped {
+            if r.consecutive_lock_skips >= LOCK_SKIP_ALERT {
+                parts.push(format!(
+                    "{}: skipped {} times in a row because its app keeps running",
+                    r.folder_id, r.consecutive_lock_skips
+                ));
+                fp_parts.push(format!("busy:{}", r.folder_id));
+            }
+        } else if let Some(md) = &r.mass_delete {
             critical = true;
             parts.push(format!(
                 "{}: stopped (would delete {}/{} files on {})",
@@ -1448,14 +1461,6 @@ fn build_sync_notification(reports: &[FolderSyncReport]) -> (Option<String>, Str
         } else if let Some(err) = &r.error {
             parts.push(format!("{}: sync error ({err})", r.folder_id));
             fp_parts.push(format!("err:{}:{err}", r.folder_id));
-        } else if r.outcome == SyncOutcome::LockSkipped {
-            if r.consecutive_lock_skips >= LOCK_SKIP_ALERT {
-                parts.push(format!(
-                    "{}: skipped {} times in a row because its app keeps running",
-                    r.folder_id, r.consecutive_lock_skips
-                ));
-                fp_parts.push(format!("busy:{}", r.folder_id));
-            }
         } else if let Some(warning) = &r.warning {
             parts.push(format!("{}: {warning}", r.folder_id));
             fp_parts.push(format!("warn:{}:{warning}", r.folder_id));

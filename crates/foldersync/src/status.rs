@@ -16,10 +16,10 @@ use crate::manifest::{CompiledSecretRule, MANIFEST_FILE, ValidatedManifest};
 use crate::registry::{AcceptedManifest, Registry};
 use crate::ssh::{RemoteTransport, list_local_files};
 
-/// Outcome of the most recent sync attempt for a folder.
 /// Hourly syncs in a row that may skip a folder because its app is running before the user is told.
 pub const LOCK_SKIP_ALERT: u32 = 6;
 
+/// Outcome of the most recent sync attempt for a folder.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SyncOutcome {
