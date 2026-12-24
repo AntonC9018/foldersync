@@ -448,8 +448,9 @@ impl GitFolder<'_> {
         }
     }
 
-    /// Creates the bare repository if needed, pushes the laptop's branches and tags while it is
-    /// empty, and with `add_remote` makes it the laptop's `origin`. Returns the current branch.
+    /// Creates the bare repository if needed and pushes the laptop's branches and tags while it is
+    /// empty. With `add_remote`, always pushes them and makes it the laptop's `origin`, unless it
+    /// holds history the laptop lacks. Returns the current branch.
     fn publish_to_bare_repo(&self, bare: &str, add_remote: bool) -> Result<String, SyncError> {
         let head = self.run_in_repo(
             Side::Laptop,
@@ -491,7 +492,21 @@ impl GitFolder<'_> {
         if let Some(ssh) = &ssh {
             steps.push(format!("export GIT_SSH_COMMAND={ssh}"));
         }
-        if created.is_empty() {
+        if add_remote {
+            // A leftover of another repository may share no branch name, so the push alone would not
+            // fail on it.
+            let message = shell_quote(&format!(
+                "~/{bare} on {} already holds other commits; move it aside first",
+                self.server_name
+            ))?;
+            steps.push(format!(
+                "heads=$(git ls-remote --heads {url}) && printf '%s\\n' \"$heads\" \
+                 | while read -r commit _; do \
+                 [ -z \"$commit\" ] || git cat-file -e \"$commit\" 2>/dev/null \
+                 || {{ echo {message} >&2; exit 1; }}; done"
+            ));
+        }
+        if created.is_empty() || add_remote {
             steps.push(format!(
                 "git push -q {url} 'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'"
             ));

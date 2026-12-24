@@ -534,6 +534,45 @@ fn enroll_refuses_to_push_committed_secrets() {
 }
 
 #[test]
+fn enroll_does_not_adopt_a_leftover_bare_repo_with_other_history() {
+    let hosts = hosts("");
+    let laptop = &hosts.laptop;
+    init_repo(laptop);
+    // The same branch name, then one that an ordinary push would not collide with.
+    for branch in ["trunk", "stale"] {
+        let old = hosts.tmp.path().join(format!("old-{branch}"));
+        fs::create_dir_all(&old).unwrap();
+        git(&old, &["init", "-q", "-b", branch]);
+        write(&old, "old", "old\n");
+        commit_all(&old, "old");
+        fs::create_dir_all(hosts.bare().parent().unwrap()).unwrap();
+        let bare = hosts.bare();
+        git(
+            &old,
+            &["clone", "-q", "--bare", ".", bare.to_str().unwrap()],
+        );
+
+        let text = hosts.enroll_err();
+        assert!(text.contains("already holds other commits"), "{text}");
+        assert_eq!(git(laptop, &["remote"]), "");
+        assert_eq!(git(&bare, &["branch", "--format=%(refname:short)"]), branch);
+        assert!(!hosts.server.exists());
+        fs::remove_dir_all(&bare).unwrap();
+    }
+
+    // One that holds an older state of this repository is brought up to date.
+    let bare = hosts.bare();
+    git(
+        laptop,
+        &["clone", "-q", "--bare", ".", bare.to_str().unwrap()],
+    );
+    write(laptop, "src/main.rs", "v2\n");
+    commit_all(laptop, "second");
+    hosts.enroll();
+    assert_eq!(read(&hosts.server, "src/main.rs"), "v2\n");
+}
+
+#[test]
 fn a_wildcard_beside_a_nested_repo_does_not_reach_into_it() {
     let hosts = hosts("");
     let (laptop, server) = (&hosts.laptop, &hosts.server);
