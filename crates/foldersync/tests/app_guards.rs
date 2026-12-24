@@ -344,6 +344,28 @@ fn check_running_skips_and_warns_when_the_app_starts_meanwhile() {
     assert_eq!(hosts.sync()["outcome"], "lock_skipped");
 }
 
+#[test]
+fn check_running_does_not_find_itself_in_a_command_line() {
+    let app = format!("guard-test-app-{}", std::process::id());
+    // The pipe keeps the hook's own shell alive next to `pgrep`.
+    let hosts = hosts(&format!(
+        "[hooks]\ncheck-running = \"pgrep -f {app} | grep -q .\"\n"
+    ));
+    hosts.cli.run_ok(&hosts.enroll_args());
+    let report = hosts.sync();
+    assert_eq!(report["outcome"], "ok", "{report}");
+    assert_eq!(report["warning"], serde_json::Value::Null);
+
+    let mut running = Command::new("sh")
+        .args(["-c", "read -r _", &app])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    assert_eq!(hosts.sync()["outcome"], "lock_skipped");
+    drop(running.stdin.take());
+    running.wait().unwrap();
+}
+
 /// Waits until the hooks of one host have written exactly `expected` to its log.
 fn wait_for_log(log: &Path, expected: &str) {
     let deadline = Instant::now() + Duration::from_secs(20);

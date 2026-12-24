@@ -7,11 +7,15 @@
 //! foldersync dies.
 
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{Read as _, Seek as _};
 use std::path::Path;
 use std::process::{ChildStdin, Command, Stdio};
 use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 
 use crate::error::SyncError;
 use crate::manifest::AppGuard;
@@ -41,35 +45,47 @@ impl<'a> FolderGuard<'a> {
     /// server that [`ActiveGuard::server_wrapper`] wraps.
     pub fn start(self) -> Result<ActiveGuard<'a>, SyncError> {
         Ok(ActiveGuard {
-            server_wrapper: self.server_wrapper()?,
+            server_wrapper: self.server_command("guard")?,
             laptop: self.hold_on_laptop()?,
             folder: self,
         })
     }
 
-    /// Script arguments up to the guarded command, for the folder at `folder`.
-    fn args(&self, folder: &str) -> Vec<String> {
+    /// Shell code that runs the guard script's `action` for the folder at `folder`.
+    fn script(&self, action: &str, folder: &str) -> Result<String, SyncError> {
         let (kind, first, second) = match self.app {
             AppGuard::Lock(path) => ("lock", path.as_str(), ""),
             AppGuard::StopStart { stop, start } => ("stop-start", stop.as_str(), start.as_str()),
             AppGuard::CheckRunning(command) => ("check-running", command.as_str(), ""),
         };
-        ["foldersync-guard", folder, kind, first, second]
-            .into_iter()
-            .map(ToOwned::to_owned)
-            .chain([self.databases.len().to_string()])
-            .chain(self.databases.iter().cloned())
-            .collect()
+        let mut script = String::new();
+        for (name, value) in [
+            ("action", action),
+            ("folder", folder),
+            ("kind", kind),
+            ("first", first),
+            ("second", second),
+        ] {
+            let _ = writeln!(script, "{name}={}", shell_quote(value)?);
+        }
+        script.push_str("each_database() {\n  :\n");
+        for database in self.databases {
+            let _ = writeln!(script, "  \"$1\" {}", shell_quote(database)?);
+        }
+        script.push_str("}\n");
+        script.push_str(SCRIPT);
+        Ok(hidden_from_argv(&script))
     }
 
-    /// Shell words that make the control center run the command following them under the guard.
-    fn server_wrapper(&self) -> Result<String, SyncError> {
-        let mut words = vec!["sh -c".to_owned(), shell_quote(SCRIPT)?];
+    fn laptop_script(&self, action: &str) -> Result<String, SyncError> {
+        self.script(action, &self.laptop_root.to_string_lossy())
+    }
+
+    /// Shell words that run `action` on the control center.
+    fn server_command(&self, action: &str) -> Result<String, SyncError> {
         // Commands sent over SSH start in the home directory.
-        for arg in self.args(&format!("./{}", self.rel_home)) {
-            words.push(shell_quote(&arg)?);
-        }
-        Ok(words.join(" "))
+        let script = self.script(action, &format!("./{}", self.rel_home))?;
+        Ok(format!("sh -c {} foldersync-guard", shell_quote(&script)?))
     }
 
     fn hold_on_laptop(&self) -> Result<LaptopGuard, SyncError> {
@@ -77,8 +93,7 @@ impl<'a> FolderGuard<'a> {
         let stderr = tempfile::tempfile()?;
         let mut child = SupervisedChild::spawn(
             Command::new("sh")
-                .args(["-c", SCRIPT])
-                .args(self.args(&self.laptop_root.to_string_lossy()))
+                .args(["-c", &self.laptop_script("guard")?, "foldersync-guard"])
                 .args(["sh", "-c", "echo ready && exec cat >/dev/null"])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -107,27 +122,18 @@ impl<'a> FolderGuard<'a> {
     /// Hosts on which the app is running although the sync just ended, for `check-running`: it
     /// may have started while files were being replaced.
     fn started_meanwhile(&self) -> Result<Vec<&str>, SyncError> {
-        let AppGuard::CheckRunning(check) = self.app else {
+        if !matches!(self.app, AppGuard::CheckRunning(_)) {
             return Ok(Vec::new());
-        };
-        let script = |folder: &str| -> Result<String, SyncError> {
-            Ok(format!(
-                "cd -- {} || exit; if sh -c {} >/dev/null 2>&1; then echo running; fi",
-                shell_quote(folder)?,
-                shell_quote(check)?
-            ))
-        };
+        }
         let on_laptop = checked_stdout(
-            Command::new("sh")
-                .arg("-c")
-                .arg(script(&self.laptop_root.to_string_lossy())?),
+            Command::new("sh").args(["-c", &self.laptop_script("check-after")?]),
             Stdio::null(),
             "check-running",
             HOOK_TIMEOUT,
         )?;
         let on_server = self.transport.run_script(
             "ssh check-running",
-            &script(&format!("./{}", self.rel_home))?,
+            &self.server_command("check-after")?,
             HOOK_TIMEOUT,
         )?;
         Ok(
@@ -218,6 +224,21 @@ impl Drop for LaptopGuard {
     fn drop(&mut self) {
         let _ = self.stop();
     }
+}
+
+/// Shell code that runs `script` without any of its words showing in a command line, where a hook
+/// such as `pgrep -f app` would find them. The separators keep the encoded text from spelling
+/// anything either.
+fn hidden_from_argv(script: &str) -> String {
+    let encoded = BASE64.encode(script);
+    let mut separated = String::with_capacity(encoded.len() * 3 / 2);
+    for (index, symbol) in encoded.chars().enumerate() {
+        if index > 0 && index % 2 == 0 {
+            separated.push('_');
+        }
+        separated.push(symbol);
+    }
+    format!("script=$(printf %s '{separated}' | tr -d _ | base64 -d) && eval \"$script\"")
 }
 
 /// The reason a guard script gave on `stderr` for not running its command, or for failing to

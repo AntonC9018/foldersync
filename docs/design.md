@@ -154,7 +154,9 @@ One of three mechanisms keeps the app and the sync apart:
   folder is skipped. foldersync runs it before and after the sync and warns if the app started in
   between. The race in that gap is documented. It is meant for apps that start rarely.
 
-Hooks run with `sh` in the folder. A folder with `[databases]` must declare one of the three.
+Hooks run with `sh` in the folder. Their text never shows in a command line, so
+`check-running = "pgrep -f app"` does not find itself. It would find the folder's path in
+`foldersync enroll <folder>`. A folder with `[databases]` must declare one of the three.
 
 ### Groups
 

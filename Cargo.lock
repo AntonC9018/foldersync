@@ -609,6 +609,7 @@ dependencies = [
 name = "foldersync"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "clap",
  "dirs",
  "figment",

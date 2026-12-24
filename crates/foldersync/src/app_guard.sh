@@ -3,27 +3,29 @@
 # command that waits for foldersync itself on the laptop. Whatever ends that command, a crash or a
 # lost connection included, the lock is released and the app is started again.
 #
-# Arguments: folder kind first second database-count database... command...
+# foldersync puts the assignments of $action, $folder, $kind, $first and $second in front, and
+# `each_database`, which calls "$1" with each database.
 unset CDPATH
-folder=$1 kind=$2 first=$3 second=$4 databases=$5
-shift 5
 
 report() {
-  printf 'foldersync-guard: %s: %s\n' "$1" "$2" >&2 || :
+  printf 'foldersync-guard: %s: %s\n' "$1" "$2"
 }
 stop_with() {
-  report "$1" "$2"
+  report "$1" "$2" >&2 || :
   exit 75
 }
-# Hooks must not touch stdin and stdout, which carry Unison's protocol.
-run_hook() {
-  (cd -- "$folder" && exec sh -c "$1") </dev/null >&2
-}
+# Hooks must not touch stdin and stdout, which carry Unison's protocol. Their text stays out of
+# every command line, where a hook such as `pgrep -f app` would find itself.
+run_hook() (
+  cd -- "$folder" || exit
+  export FOLDERSYNC_HOOK="$1"
+  exec sh -c 'hook=$FOLDERSYNC_HOOK; unset FOLDERSYNC_HOOK; eval "$hook"' </dev/null >&2
+)
 start_app() {
   code=$?
   # The connection may be gone, so the app must not inherit its pipes.
   if ! run_hook "$second" >/dev/null 2>&1; then
-    report failed "the start command failed"
+    report failed "the start command failed" >&2
     logger -t foldersync "the start command of $folder failed" 2>/dev/null
     [ "$code" -ne 0 ] || code=75
   fi
@@ -44,13 +46,27 @@ settle_database() (
 } in 1\|*) exit 5 ;; esac
   [ ! -e "./$1-wal" ] || exit 5
 )
+bring_to_rest() {
+  settle_database "$1"
+  case $? in
+    0) ;;
+    5) stop_with busy "database $1 is in use" ;;
+    *) stop_with failed "cannot checkpoint database $1" ;;
+  esac
+}
+
+if [ "$action" = check-after ]; then
+  ! run_hook "$first" || report running "$folder"
+  exit 0
+fi
 
 # Caught rather than ignored, so that commands started here still react to them.
 trap : HUP INT TERM PIPE
 
 case $kind in
   lock)
-    mkdir -p -- "$(dirname -- "$folder/$first")" && : >>"$folder/$first" \
+    # `true`, because a failed redirection of the special built-in `:` ends the shell.
+    { mkdir -p -- "$(dirname -- "$folder/$first")" && true >>"$folder/$first"; } \
       || stop_with failed "cannot create the lock file $first"
     exec 9<>"$folder/$first"
     flock -n -x -E 5 9
@@ -70,15 +86,6 @@ case $kind in
   *) stop_with failed "unknown guard kind $kind" ;;
 esac
 
-while [ "$databases" -gt 0 ]; do
-  settle_database "$1"
-  case $? in
-    0) ;;
-    5) stop_with busy "database $1 is in use" ;;
-    *) stop_with failed "cannot checkpoint database $1" ;;
-  esac
-  shift
-  databases=$((databases - 1))
-done
+each_database bring_to_rest
 
 "$@"
