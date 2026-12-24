@@ -547,38 +547,50 @@ fn traversable(dir: &Path) -> io::Result<()> {
     .map_err(io::Error::from)
 }
 
-/// Parses the tagged NUL-separated records printed by [`remote_listing_script`].
+/// Parses the tagged NUL-terminated records printed by [`remote_listing_script`]. Any record the
+/// script cannot have printed fails the listing: its paths decide which files sync may touch.
 fn parse_remote_listing(stdout: &[u8]) -> Result<Listing, SyncError> {
+    let unexpected = || SyncError::CommandFailed {
+        command: "ssh find".to_owned(),
+        code: None,
+        stderr_tail: Some("unexpected record in remote listing".to_owned()),
+    };
     let mut listing = Listing::default();
-    for record in stdout.split(|&b| b == 0).filter(|r| !r.is_empty()) {
-        let (tag, path) = record.split_at(1);
+    if stdout.is_empty() {
+        return Ok(listing);
+    }
+    let records = stdout.strip_suffix(b"\0").ok_or_else(unexpected)?;
+    for record in records.split(|&b| b == 0) {
+        let (tag, path) = record.split_first().ok_or_else(unexpected)?;
         let path = String::from_utf8_lossy(path).into_owned();
-        if path.is_empty() {
-            continue;
+        if !is_plain_relative(&path) {
+            return Err(unexpected());
         }
         match tag {
-            b"F" => listing.entries.push(path),
-            b"G" => listing.repos.push(
-                path.rsplit_once('/')
-                    .map_or_else(String::new, |(dir, _)| dir.to_owned()),
-            ),
-            b"D" => listing.unreadable.push(UnreadableDir {
+            b'F' => listing.entries.push(path),
+            b'G' => {
+                let (dir, name) = path.rsplit_once('/').unwrap_or(("", &path));
+                if name != GIT_DIR {
+                    return Err(unexpected());
+                }
+                listing.repos.push(dir.to_owned());
+            }
+            b'D' => listing.unreadable.push(UnreadableDir {
                 rel: path,
                 kind: io::ErrorKind::PermissionDenied,
                 reason: "directory is not readable and searchable on the control center".to_owned(),
             }),
-            _ => {
-                return Err(SyncError::CommandFailed {
-                    command: "ssh find".to_owned(),
-                    code: None,
-                    stderr_tail: Some("unexpected record in remote listing".to_owned()),
-                });
-            }
+            _ => return Err(unexpected()),
         }
     }
     listing.entries.sort();
     listing.repos.sort();
     Ok(listing)
+}
+
+/// True if `path` is relative and spelled without empty, `.` or `..` components.
+fn is_plain_relative(path: &str) -> bool {
+    path.split('/').all(|name| !matches!(name, "" | "." | ".."))
 }
 
 /// Builds the remote listing script for `$HOME/<rel_home>`, mirroring [`list_local_tree`]: an
@@ -640,13 +652,7 @@ fn validate_ssh_token(field: &str, value: &str) -> Result<(), SyncError> {
 }
 
 fn validate_rel_home(rel_home: &str) -> Result<(), SyncError> {
-    if rel_home.is_empty()
-        || rel_home.starts_with('/')
-        || rel_home
-            .split('/')
-            .any(|s| s.is_empty() || s == "." || s == "..")
-        || rel_home.chars().any(char::is_control)
-    {
+    if !is_plain_relative(rel_home) || rel_home.chars().any(char::is_control) {
         return Err(SyncError::refused(format!(
             "invalid home-relative folder path: '{rel_home}'"
         )));
@@ -806,6 +812,39 @@ mod tests {
         };
         assert!(transport.list_remote_files("f").is_err());
         assert!(parse_remote_listing(b"Xbad\0").is_err());
+    }
+
+    #[test]
+    fn remote_listing_refuses_paths_that_are_not_plain_relative_ones() {
+        let listing = parse_remote_listing(b"Fa/..b/.c\0G.git\0Gsub/.git\0Dlocked\0").unwrap();
+        assert_eq!(listing.entries, ["a/..b/.c"]);
+        assert_eq!(listing.repos, ["", "sub"]);
+        assert_eq!(listing.unreadable[0].rel, "locked");
+        assert_eq!(
+            parse_remote_listing(b"").unwrap().entries,
+            Vec::<String>::new()
+        );
+
+        for tag in ["F", "G", "D"] {
+            for path in [
+                "", ".", "..", "/", "/x", "x/", "a//b", "./x", "../x", "a/./b", "a/../b", "a/..",
+            ] {
+                // `.git` keeps the `G` records otherwise valid.
+                let path = if tag == "G" {
+                    format!("{path}/.git")
+                } else {
+                    path.to_owned()
+                };
+                let record = format!("Fok\0{tag}{path}\0");
+                assert!(
+                    parse_remote_listing(record.as_bytes()).is_err(),
+                    "{record:?}"
+                );
+            }
+        }
+        for malformed in [&b"Gsub/notgit\0"[..], b"Fok\0\0", b"Fcut"] {
+            assert!(parse_remote_listing(malformed).is_err(), "{malformed:?}");
+        }
     }
 
     #[test]
