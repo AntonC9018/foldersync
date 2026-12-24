@@ -3,19 +3,20 @@
 //!
 //! The same shell script does this on both hosts. On the control center it wraps `unison -server`,
 //! so the guard lasts exactly as long as that process, even if the laptop disappears. On the
-//! laptop it wraps a command that waits for foldersync to close a pipe, which also happens when
-//! foldersync dies.
+//! laptop it wraps a command that waits until foldersync and Unison have both closed a pipe, which
+//! also happens when they die.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs::File;
-use std::io::{Read as _, Seek as _};
+use std::io::{self, Read as _, Seek as _};
 use std::path::Path;
 use std::process::{ChildStdin, Command, Stdio};
 use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use rustix::io::{FdFlags, fcntl_setfd};
 
 use crate::error::SyncError;
 use crate::manifest::AppGuard;
@@ -163,6 +164,22 @@ impl ActiveGuard<'_> {
     #[must_use]
     pub fn server_wrapper(&self) -> &str {
         &self.server_wrapper
+    }
+
+    /// Spawns Unison so that the laptop's guard lasts until it exits, even if foldersync dies
+    /// first: Unison inherits the pipe whose closing ends the guard. (`ssh` closes what it
+    /// inherits, so a shared connection that stays open does not hold it.)
+    pub fn spawn_unison(&self, cmd: &mut Command) -> Result<SupervisedChild, SyncError> {
+        let pipe = self
+            .laptop
+            .stdin
+            .as_ref()
+            .expect("open until the guard ends");
+        let set_flags = |flags| fcntl_setfd(pipe, flags).map_err(io::Error::from);
+        set_flags(FdFlags::empty())?;
+        let child = SupervisedChild::spawn(cmd);
+        set_flags(FdFlags::CLOEXEC)?;
+        child
     }
 
     /// Lets the app run again once the sync is over. Fails if it could not be started, and

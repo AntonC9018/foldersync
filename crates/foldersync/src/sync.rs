@@ -361,7 +361,7 @@ pub fn enroll_folder(
         server_name: cfg.remote_name(),
         scope: &scope,
         ignores: &validated.unison_ignores_os(),
-        server_wrapper: guard.as_ref().map(ActiveGuard::server_wrapper),
+        guard: guard.as_ref(),
     })?;
     let guard_result = guard.map_or(Ok(None), ActiveGuard::finish);
 
@@ -758,7 +758,7 @@ fn sync_one_inner(
             server_name: cfg.remote_name(),
             scope: &scope,
             ignores: &ignores,
-            server_wrapper: app_guard.as_ref().map(ActiveGuard::server_wrapper),
+            guard: app_guard.as_ref(),
         },
         |actions| {
             for side in [ReplicaSide::Laptop, ReplicaSide::Server] {

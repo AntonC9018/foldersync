@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde::{Deserialize, Serialize};
 
-use crate::app_guard;
+use crate::app_guard::{self, ActiveGuard};
 use crate::error::SyncError;
 use crate::git::SyncScope;
 use crate::process::{
@@ -188,8 +188,8 @@ pub struct UnisonRun<'a> {
     pub server_name: &'a str,
     pub scope: &'a SyncScope,
     pub ignores: &'a [OsString],
-    /// Shell words guarding the control center's side for as long as its Unison server runs.
-    pub server_wrapper: Option<&'a str>,
+    /// Keeps the folder's app away on both hosts for as long as Unison runs there.
+    pub guard: Option<&'a ActiveGuard<'a>>,
 }
 
 impl UnisonRun<'_> {
@@ -198,12 +198,22 @@ impl UnisonRun<'_> {
         cmd.arg(self.local_root)
             .arg(self.transport.unison_root(self.rel_home)?)
             .args(["-ui", "text", "-dumbtty", "-confirmbigdel=false"])
-            .args(self.transport.unison_transport_args(self.server_wrapper)?)
+            .args(
+                self.transport
+                    .unison_transport_args(self.guard.map(ActiveGuard::server_wrapper))?,
+            )
             .args(self.scope.unison_args());
         for ignore in self.ignores {
             cmd.arg("-ignore").arg(ignore);
         }
         Ok(cmd)
+    }
+
+    fn spawn(&self, cmd: &mut Command) -> Result<SupervisedChild, SyncError> {
+        match self.guard {
+            Some(guard) => guard.spawn_unison(cmd),
+            None => SupervisedChild::spawn(cmd),
+        }
     }
 }
 
@@ -231,7 +241,7 @@ where
         cmd.arg("-ignore").arg(format!("Name {name}"));
     }
 
-    let mut child = SupervisedChild::spawn(
+    let mut child = run.spawn(
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped()),
@@ -528,7 +538,7 @@ pub fn run_enroll(run: &UnisonRun<'_>) -> Result<ApplySummary, SyncError> {
         .arg("-force")
         .arg(run.local_root);
 
-    let mut child = SupervisedChild::spawn(
+    let mut child = run.spawn(
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped()),

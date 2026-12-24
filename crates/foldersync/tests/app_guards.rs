@@ -17,6 +17,7 @@ use rustix::fs::{FlockOperation, flock};
 
 struct Hosts {
     tmp: tempfile::TempDir,
+    cfg: Config,
     cli: FoldersyncCli,
     laptop: PathBuf,
     server: PathBuf,
@@ -40,17 +41,14 @@ fn hosts(manifest: &str) -> Hosts {
     )
     .unwrap();
     fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
-    let cli = FoldersyncCli::new(
-        &tmp,
-        &laptop_home,
-        &Config {
-            host: Some("control-center".to_owned()),
-            ssh_command: ssh.to_str().unwrap().to_owned(),
-            local_remote_home: None,
-            mass_delete_min_files: 100,
-            ..cfg
-        },
-    );
+    let cfg = Config {
+        host: Some("control-center".to_owned()),
+        ssh_command: ssh.to_str().unwrap().to_owned(),
+        local_remote_home: None,
+        mass_delete_min_files: 100,
+        ..cfg
+    };
+    let cli = FoldersyncCli::new(&tmp, &laptop_home, &cfg);
     let laptop = laptop_home.join("apps/App");
     fs::create_dir_all(&laptop).unwrap();
     fs::write(laptop.join(MANIFEST_FILE), manifest).unwrap();
@@ -58,12 +56,30 @@ fn hosts(manifest: &str) -> Hosts {
     Hosts {
         server: server_home.join("apps/App"),
         tmp,
+        cfg,
         cli,
         laptop,
     }
 }
 
 impl Hosts {
+    /// Makes the laptop run `script` with `sh` instead of Unison, passing Unison's arguments.
+    fn replace_laptop_unison(&mut self, script: &str) {
+        self.cfg.unison_command = self.write_script("laptop-unison", script);
+        self.reload_config();
+    }
+
+    fn write_script(&self, name: &str, script: &str) -> String {
+        let path = self.tmp.path().join(name);
+        fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_str().unwrap().to_owned()
+    }
+
+    fn reload_config(&mut self) {
+        self.cli = FoldersyncCli::new(&self.tmp, home(&self.laptop), &self.cfg);
+    }
+
     fn enroll_args(&self) -> [&str; 2] {
         ["enroll", self.laptop.to_str().unwrap()]
     }
@@ -86,6 +102,11 @@ impl Hosts {
     fn sides(&self) -> [&Path; 2] {
         [&self.laptop, &self.server]
     }
+}
+
+/// The home directory of the host that keeps the folder at `side`.
+fn home(side: &Path) -> &Path {
+    side.ancestors().nth(2).unwrap()
 }
 
 fn report_of(stdout: &[u8]) -> serde_json::Value {
@@ -268,9 +289,7 @@ const STOP_START: &str = "[hooks]\n\
 #[test]
 fn stop_and_start_surround_the_sync_on_both_hosts() {
     let hosts = hosts(STOP_START);
-    let logs = hosts
-        .sides()
-        .map(|side| side.ancestors().nth(2).unwrap().join("log"));
+    let logs = hosts.sides().map(|side| home(side).join("log"));
     hosts.cli.run_ok(&hosts.enroll_args());
     fs::write(hosts.server.join("file"), "v2\n").unwrap();
     hosts.sync();
@@ -309,7 +328,7 @@ fn start_runs_after_an_interrupted_stop() {
     );
     let text = hosts.cli.run_err(&hosts.enroll_args());
     assert!(text.contains("the stop command failed on laptop"), "{text}");
-    let log = hosts.laptop.ancestors().nth(2).unwrap().join("log");
+    let log = home(&hosts.laptop).join("log");
     assert_eq!(fs::read_to_string(log).unwrap(), "stop\nstart\n");
 }
 
@@ -333,9 +352,24 @@ fn start_runs_on_both_hosts_when_foldersync_is_killed() {
     sync.kill().unwrap();
     sync.wait().unwrap();
     for side in hosts.sides() {
-        let log = side.ancestors().nth(2).unwrap().join("log");
+        let log = home(side).join("log");
         wait_for_log(&log, "stop\nstart\nstop\nstart\n");
     }
+}
+
+#[test]
+fn start_waits_for_unison_when_foldersync_is_killed() {
+    let mut hosts = hosts(STOP_START);
+    let running = hosts.tmp.path().join("running");
+    hosts.replace_laptop_unison(&format!(
+        "touch '{}'; sleep 1; echo unison >>$HOME/log",
+        running.display()
+    ));
+    let mut enroll = hosts.cli.command(&hosts.enroll_args()).spawn().unwrap();
+    wait_until(|| running.exists());
+    enroll.kill().unwrap();
+    enroll.wait().unwrap();
+    wait_for_log(&home(&hosts.laptop).join("log"), "stop\nunison\nstart\n");
 }
 
 #[test]
@@ -346,7 +380,7 @@ fn check_running_skips_and_warns_when_the_app_starts_meanwhile() {
          { test -e $HOME/later && mv $HOME/later $HOME/running; false; }'''\n",
     );
     hosts.cli.run_ok(&hosts.enroll_args());
-    let server_home = hosts.server.ancestors().nth(2).unwrap();
+    let server_home = home(&hosts.server);
     fs::write(server_home.join("later"), "").unwrap();
     let report = hosts.sync();
     assert_eq!(report["outcome"], "ok");
@@ -389,7 +423,7 @@ fn a_check_that_fails_refuses_the_sync() {
     hosts.cli.run_ok(&hosts.enroll_args());
     fs::write(hosts.laptop.join("file"), "v2\n").unwrap();
     for (side, host) in hosts.sides().into_iter().zip(["laptop", "control-center"]) {
-        let how = side.ancestors().nth(2).unwrap().join("how");
+        let how = home(side).join("how");
         for failure in ["no-such-command-here", "exit 126", "kill -KILL $$"] {
             fs::write(&how, failure).unwrap();
             let text = hosts.cli.run_err(&["sync", "--no-notify"]);
@@ -413,7 +447,7 @@ fn a_check_that_fails_refuses_the_sync() {
     );
 
     // Any other status says that the app is not running.
-    let how = hosts.laptop.ancestors().nth(2).unwrap().join("how");
+    let how = home(&hosts.laptop).join("how");
     fs::write(&how, "exit 3").unwrap();
     assert_eq!(hosts.sync()["outcome"], "ok");
 
