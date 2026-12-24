@@ -179,7 +179,8 @@ enum PlanReadOutcome {
 
 /// Runs a single Unison process with `-batch=false -auto -prefer <remote> -confirmbigdel=false
 /// -dumbtty`, reads its reconciliation plan up to the final propagation prompt, invokes
-/// `on_plan(&actions)`, and writes `y\n` if `on_plan` succeeds or aborts if `on_plan` fails.
+/// `on_plan(&actions)`, and writes `y\n` if `on_plan` succeeds or aborts if `on_plan` fails. A plan
+/// that reaches outside `scope` is aborted before `on_plan` sees it.
 ///
 /// `.sync.toml` is ignored during normal bidirectional sync so a compromised control center can
 /// never overwrite the laptop's manifest without explicit review (`enroll` still pushes it).
@@ -311,7 +312,7 @@ where
         }
     };
 
-    if let Err(err) = on_plan(&actions) {
+    if let Err(err) = scope.check_plan(&actions).and_then(|()| on_plan(&actions)) {
         abort_child(stdin, stdout, stderr, child);
         return Err(err);
     }

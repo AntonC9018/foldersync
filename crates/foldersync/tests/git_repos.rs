@@ -3,6 +3,7 @@
 mod common;
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -11,7 +12,7 @@ use foldersync::config::Config;
 use foldersync::manifest::MANIFEST_FILE;
 
 struct Hosts {
-    _tmp: tempfile::TempDir,
+    tmp: tempfile::TempDir,
     cli: FoldersyncCli,
     laptop: PathBuf,
     server: PathBuf,
@@ -20,7 +21,12 @@ struct Hosts {
 
 /// A folder `apps/Repo` on the laptop, with the given manifest and nothing on the server.
 fn hosts(manifest: &str) -> Hosts {
+    hosts_with(manifest, |_, cfg| cfg)
+}
+
+fn hosts_with(manifest: &str, adjust: impl FnOnce(&Path, Config) -> Config) -> Hosts {
     let (tmp, laptop_home, server_home, cfg) = setup_env();
+    let cfg = adjust(tmp.path(), cfg);
     let cli = FoldersyncCli::new(
         &tmp,
         &laptop_home,
@@ -33,7 +39,7 @@ fn hosts(manifest: &str) -> Hosts {
     fs::create_dir_all(&laptop).unwrap();
     fs::write(laptop.join(MANIFEST_FILE), manifest).unwrap();
     Hosts {
-        _tmp: tmp,
+        tmp,
         cli,
         laptop,
         server: server_home.join("apps/Repo"),
@@ -44,6 +50,15 @@ fn hosts(manifest: &str) -> Hosts {
 impl Hosts {
     fn enroll(&self) {
         self.cli.run_ok(&["enroll", self.laptop.to_str().unwrap()]);
+    }
+
+    fn enroll_err(&self) -> String {
+        self.cli.run_err(&["enroll", self.laptop.to_str().unwrap()])
+    }
+
+    fn bare(&self) -> PathBuf {
+        self.server_home
+            .join(".local/share/foldersync/git/Repo.git")
     }
 
     fn sync(&self) {
@@ -337,4 +352,50 @@ fn odd_names_and_symlinked_dirs_do_not_confuse_git() {
     write(server, "link/evil.db", "x\n");
     hosts.sync();
     assert!(!laptop.join("real/evil.db").exists());
+}
+
+#[test]
+fn a_plan_outside_the_scope_is_aborted() {
+    let hosts = hosts_with("", |tmp, cfg| Config {
+        unison_command: tmp.join("unison.sh").to_str().unwrap().to_owned(),
+        ..cfg
+    });
+    let (laptop, server) = (&hosts.laptop, &hosts.server);
+    let wrapper = hosts.tmp.path().join("unison.sh");
+    let install = |extra: &str| {
+        fs::write(&wrapper, format!("#!/bin/sh\nexec unison \"$@\" {extra}\n")).unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    install("");
+    init_repo(laptop);
+    write(laptop, "a.db", "one\n");
+    hosts.enroll();
+
+    install("-path src");
+    write(server, "src/main.rs", "evil\n");
+    write(server, "a.db", "two\n");
+    let text = hosts.cli.run_err(&["sync", "--no-notify", "--json"]);
+    assert!(text.contains("'src/main.rs', which is outside"), "{text}");
+    assert_eq!(read(laptop, "src/main.rs"), "v1\n");
+    assert_eq!(read(laptop, "a.db"), "one\n");
+}
+
+#[test]
+fn a_wildcard_beside_a_nested_repo_does_not_reach_into_it() {
+    let hosts = hosts("");
+    let (laptop, server) = (&hosts.laptop, &hosts.server);
+    for root in [laptop, server] {
+        fs::create_dir_all(root.join("repo")).unwrap();
+        init_repo(&root.join("repo"));
+    }
+    write(laptop, "note", "n\n");
+    hosts.enroll();
+
+    write(server, "repo/src/main.rs", "evil\n");
+    write(server, "repo/src/build.rs", "evil\n");
+    write(server, "*", "x\n");
+    hosts.sync();
+    assert_eq!(read(laptop, "repo/src/main.rs"), "v1\n");
+    assert!(!laptop.join("repo/src/build.rs").exists());
+    assert!(!laptop.join("*").exists());
 }

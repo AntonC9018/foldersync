@@ -16,6 +16,7 @@ use std::time::Duration;
 use crate::error::SyncError;
 use crate::ssh::{RemoteTransport, checked_stdout, shell_quote};
 use crate::status::UnpushedWorkState;
+use crate::unison::PlannedAction;
 
 pub const GIT_DIR: &str = ".git";
 const GITIGNORE: &str = ".gitignore";
@@ -34,6 +35,10 @@ const TRANSFER_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 /// at all would make it sync the whole folder.
 const NO_PATH: &str = ".foldersync-no-such-path";
 
+/// As the last component of a `-path` argument, Unison expands this name to everything in the
+/// parent directory. It takes every other name literally.
+const UNISON_WILDCARD: &str = "*";
+
 /// Unison's update detection is quadratic in the number of `-path` arguments. Ignored directories
 /// count once, so only thousands of individually ignored files reach this.
 const MAX_SCOPE_PATHS: usize = 2_000;
@@ -47,6 +52,23 @@ pub struct Replica {
     pub repos: BTreeSet<String>,
 }
 
+impl Replica {
+    /// True if this host has the file `path`, or with a trailing `/` a directory with contents.
+    fn holds(&self, path: &str) -> bool {
+        match path.strip_suffix('/') {
+            Some(dir) => {
+                self.repos.contains(dir)
+                    || self
+                        .files
+                        .iter()
+                        .chain(&self.repos)
+                        .any(|held| held.starts_with(path))
+            }
+            None => self.files.iter().any(|file| file == path),
+        }
+    }
+}
+
 /// The part of a folder a sync run may touch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SyncScope {
@@ -57,7 +79,7 @@ pub enum SyncScope {
 }
 
 impl SyncScope {
-    /// True if sync may propagate the file `rel`.
+    /// True if sync may propagate `rel`.
     #[must_use]
     pub fn contains(&self, rel: &str) -> bool {
         match self {
@@ -71,6 +93,17 @@ impl SyncScope {
         }
     }
 
+    /// Refuses a Unison plan that reaches outside this scope.
+    pub fn check_plan(&self, actions: &[PlannedAction]) -> Result<(), SyncError> {
+        match actions.iter().find(|action| !self.contains(&action.path)) {
+            Some(action) => Err(SyncError::refused(format!(
+                "unison planned to sync '{}', which is outside the paths git allows; nothing was changed",
+                action.path
+            ))),
+            None => Ok(()),
+        }
+    }
+
     /// Unison arguments limiting a run to this scope.
     #[must_use]
     pub fn unison_args(&self) -> Vec<OsString> {
@@ -78,6 +111,13 @@ impl SyncScope {
             Self::Everything => Vec::new(),
             Self::Paths(paths) => std::iter::once(NO_PATH)
                 .chain(paths.iter().map(String::as_str))
+                .inspect(|path| {
+                    assert_ne!(
+                        path.rsplit('/').next(),
+                        Some(UNISON_WILDCARD),
+                        "{path} would widen the scope"
+                    );
+                })
                 .flat_map(|path| ["-path".into(), path.into()])
                 .collect(),
         }
@@ -169,8 +209,22 @@ impl GitFolder<'_> {
                 *ignored = self.ignored_paths(root, paths)?;
             }
         }
-        let mut paths = BTreeSet::new();
-        tree.collect_scope("", None, &repos, &mut paths);
+        let mut selection = Selection::default();
+        tree.select("", None, &repos, &mut selection);
+        let Selection { paths, skipped } = selection;
+        unpushed.extend(skipped.into_iter().map(|(path, reason)| {
+            let host = if laptop.holds(&path) {
+                self.laptop_name
+            } else {
+                self.server_name
+            };
+            UnpushedWorkState {
+                host: host.to_owned(),
+                commits_ahead: 0,
+                dirty: false,
+                summary: format!("{path}: {reason}, so it is not synced"),
+            }
+        }));
         if paths.len() > MAX_SCOPE_PATHS {
             return Err(SyncError::refused(format!(
                 "git ignores {} separate files here, more than Unison can sync ({MAX_SCOPE_PATHS}); ignore their directories instead, or `exclude` them in .sync.toml",
@@ -515,43 +569,48 @@ impl Dir {
         }
     }
 
-    /// Adds the paths below `path` that sync may touch, naming whole directories where possible.
-    /// `rules` belong to the closest repository above, if there is one.
-    fn collect_scope(
+    /// Selects the paths below `path` that sync may touch, naming whole directories where
+    /// possible. `rules` belong to the closest repository above, if there is one.
+    fn select(
         &self,
         path: &str,
         rules: Option<&RepoRules>,
         repos: &BTreeMap<String, RepoRules>,
-        scope: &mut BTreeSet<String>,
+        selection: &mut Selection,
     ) {
         let rules = repos.get(path).or(rules);
         if matches!(rules, Some(RepoRules::Skipped)) {
             // Repositories nested in a skipped one are as unknown as the rest of it.
             return;
         }
+        let file_syncs = |name: &String, file: &str| match rules {
+            // Ignore rules belong to git even where they are themselves ignored: a synced one
+            // would let the control center change what the laptop's git ignores.
+            Some(RepoRules::Synced {
+                ignored, tracked, ..
+            }) => name != GITIGNORE && ignored.contains(file) && !tracked.contains(file),
+            Some(RepoRules::Skipped) => false,
+            None => true,
+        };
         for name in &self.files {
             let file = join_rel(path, name);
-            let syncs = match rules {
-                // Ignore rules belong to git even where they are themselves ignored: a synced
-                // one would let the control center change what the laptop's git ignores.
-                Some(RepoRules::Synced {
-                    ignored, tracked, ..
-                }) => name != GITIGNORE && ignored.contains(&file) && !tracked.contains(&file),
-                Some(RepoRules::Skipped) => false,
-                None => true,
-            };
-            if syncs {
-                scope.insert(file);
+            if !file_syncs(name, &file) {
+                continue;
+            }
+            if name == UNISON_WILDCARD {
+                selection
+                    .skipped
+                    .insert(file, "Unison reads this name as a wildcard");
+            } else {
+                selection.paths.insert(file);
             }
         }
         for (name, dir) in &self.dirs {
             let child = join_rel(path, name);
-            if dir.is_link {
-                continue;
-            }
             // Git cannot re-include anything below an ignored directory, so all of it may sync
             // unless a file there was tracked anyway or a nested repository has its own rules.
             let whole = !dir.holds_repo()
+                && name != UNISON_WILDCARD
                 && match rules {
                     Some(RepoRules::Synced {
                         ignored,
@@ -561,13 +620,24 @@ impl Dir {
                     Some(RepoRules::Skipped) => false,
                     None => true,
                 };
-            if whole {
-                scope.insert(child);
+            if dir.is_link {
+                // Nothing below it is reachable.
+            } else if whole {
+                selection.paths.insert(child);
             } else {
-                dir.collect_scope(&child, rules, repos, scope);
+                dir.select(&child, rules, repos, selection);
             }
         }
     }
+}
+
+/// What sync does with the paths of a folder.
+#[derive(Debug, Default)]
+struct Selection {
+    /// Files and whole directories that sync.
+    paths: BTreeSet<String>,
+    /// Paths it leaves alone for a reason the user should see. Directories end with `/`.
+    skipped: BTreeMap<String, &'static str>,
 }
 
 /// Runs `git check-ignore` in `repo` over the NUL-separated paths in `input`.
