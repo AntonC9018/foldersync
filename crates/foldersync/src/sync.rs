@@ -2105,6 +2105,25 @@ mod tests {
     }
 
     #[test]
+    fn a_hook_problem_is_notified_beside_a_blocked_deletion() {
+        let mut report = FolderSyncReport::failed("app", "blocked; start failed".to_owned());
+        report.outcome = SyncOutcome::MassDeleteBlocked;
+        report.mass_delete = Some(MassDeleteRecord {
+            side: "laptop".to_owned(),
+            delete_count: 9,
+            total_count: 10,
+            sample_paths: Vec::new(),
+            at: 0,
+        });
+        report.hook_problem = Some("start failed".to_owned());
+        let (summary, _, _) = build_sync_notification(&[report]);
+        assert_eq!(
+            summary.as_deref(),
+            Some("app: stopped (would delete 9/10 files on laptop); app: start failed")
+        );
+    }
+
+    #[test]
     fn counts_deleted_files_descendants_and_replaced_paths_by_ancestor_index() {
         let side = files(&[
             "a",
