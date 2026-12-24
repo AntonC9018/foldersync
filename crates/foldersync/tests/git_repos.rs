@@ -602,6 +602,21 @@ fn enroll_gives_an_existing_clone_its_origin_and_refuses_another_one() {
 }
 
 #[test]
+fn enroll_drops_the_user_name_of_a_remote_url() {
+    let hosts = hosts("");
+    let (laptop, server) = (&hosts.laptop, &hosts.server);
+    init_repo(laptop);
+    git(laptop, &["clone", "-q", ".", server.to_str().unwrap()]);
+    let url = "https://example.invalid/r";
+    git(server, &["remote", "set-url", "origin", url]);
+    git(
+        laptop,
+        &["remote", "add", "origin", "https://ghp_x@example.invalid/r"],
+    );
+    hosts.enroll();
+}
+
+#[test]
 fn a_wildcard_beside_a_nested_repo_does_not_reach_into_it() {
     let hosts = hosts("");
     let (laptop, server) = (&hosts.laptop, &hosts.server);

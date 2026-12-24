@@ -366,13 +366,16 @@ impl GitFolder<'_> {
                 let branch = self.publish_to_bare_repo(&bare, url.is_none())?;
                 (format!("\"$HOME/\"{}", shell_quote(&bare)?), Some(branch))
             }
-            (None, Some(url)) if !holds_password(&url) => (shell_quote(&url)?, None),
-            (None, _) => {
-                return Err(SyncError::refused(format!(
-                    "the git remote of {} has a password in its URL, which cloning would send to {}; move it to a credential helper",
-                    self.laptop_root.display(),
-                    self.server_name
-                )));
+            (None, None) => unreachable!("a repository without a remote gets a bare one"),
+            (None, Some(url)) => {
+                let url = without_user_name(&url).ok_or_else(|| {
+                    SyncError::refused(format!(
+                        "the git remote of {} has a password in its URL, which cloning would send to {}; move it to a credential helper",
+                        self.laptop_root.display(),
+                        self.server_name
+                    ))
+                })?;
+                (shell_quote(&url)?, None)
             }
         };
         let branch_arg = branch
@@ -736,12 +739,21 @@ fn laptop_command(program: &str) -> Command {
     cmd
 }
 
-/// True for an HTTP(S) URL with credentials before the host name.
-fn holds_password(url: &str) -> bool {
-    url.strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
-        .and_then(|rest| rest.split('/').next())
-        .is_some_and(|authority| authority.contains('@'))
+/// `url` for use on another host, or `None` if it holds a password. The user name of an HTTP(S) URL
+/// is dropped: it may be an access token, and the other host has its own credentials.
+fn without_user_name(url: &str) -> Option<String> {
+    let Some((scheme, rest)) = ["https://", "http://"]
+        .into_iter()
+        .find_map(|scheme| Some((scheme, url.strip_prefix(scheme)?)))
+    else {
+        return Some(url.to_owned());
+    };
+    let (authority, path) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    match authority.rsplit_once('@') {
+        Some((user, _)) if user.contains(':') => None,
+        Some((_, host)) => Some(format!("{scheme}{host}{path}")),
+        None => Some(url.to_owned()),
+    }
 }
 
 fn nul_separated(bytes: &[u8]) -> impl Iterator<Item = String> {
@@ -764,5 +776,30 @@ fn repo_label(root: &str) -> String {
         "repository".to_owned()
     } else {
         format!("repository {root}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn urls_for_the_other_host_carry_no_credentials() {
+        for (url, shared) in [
+            ("https://github.com/a/b", Some("https://github.com/a/b")),
+            (
+                "https://anton@github.com/a/b",
+                Some("https://github.com/a/b"),
+            ),
+            ("https://ghp_token@github.com", Some("https://github.com")),
+            ("http://me@host:8080/a@b:c", Some("http://host:8080/a@b:c")),
+            ("https://host:8443/a", Some("https://host:8443/a")),
+            ("https://anton:secret@github.com/a/b", None),
+            ("https://x:p@ss@github.com/a/b", None),
+            ("ssh://git@github.com/a/b", Some("ssh://git@github.com/a/b")),
+            ("git@github.com:a/b", Some("git@github.com:a/b")),
+        ] {
+            assert_eq!(without_user_name(url).as_deref(), shared, "{url}");
+        }
     }
 }
