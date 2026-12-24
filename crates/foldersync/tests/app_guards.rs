@@ -69,6 +69,16 @@ impl Hosts {
         self.reload_config();
     }
 
+    /// The same on either side, in the order of [`Self::sides`].
+    fn replace_unison(&mut self, side: usize, script: &str) {
+        if side == 0 {
+            self.replace_laptop_unison(script);
+        } else {
+            self.cfg.remote_unison_command = Some(self.write_script("server-unison", script));
+            self.reload_config();
+        }
+    }
+
     fn write_script(&self, name: &str, script: &str) -> String {
         let path = self.tmp.path().join(name);
         fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
@@ -144,10 +154,23 @@ fn open_app(db: &Path, statements: &str) -> Child {
     app
 }
 
+/// `path` with `suffix` added to its name.
+fn beside(path: &Path, suffix: &str) -> PathBuf {
+    PathBuf::from(format!("{}{suffix}", path.display()))
+}
+
+/// Files below `dir` whose name ends with `suffix`.
+fn files_ending(dir: &Path, suffix: &str) -> Vec<PathBuf> {
+    walkdir::WalkDir::new(dir)
+        .into_iter()
+        .map(|entry| entry.unwrap().into_path())
+        .filter(|path| path.to_string_lossy().ends_with(suffix))
+        .collect()
+}
+
 /// Leaves `db` as an app killed right after writing `value` would: the row is only in the log.
 fn crash_after_insert(db: &Path, value: &str) {
     let copy = db.with_extension("copy");
-    let wal = |path: &Path| PathBuf::from(format!("{}-wal", path.display()));
     let mut app = open_app(
         db,
         &format!(
@@ -161,7 +184,7 @@ fn crash_after_insert(db: &Path, value: &str) {
     drop(app.stdin.take());
     assert!(app.wait().unwrap().success());
     fs::rename(&copy, db).unwrap();
-    fs::rename(wal(&copy), wal(db)).unwrap();
+    fs::rename(beside(&copy, "-wal"), beside(db, "-wal")).unwrap();
 }
 
 const LOCK: &str = "[hooks]\nlock = \"locks/app.lock\"\n[databases]\nsqlite = [\"*.db\"]\n";
@@ -630,6 +653,166 @@ fn a_check_that_fails_refuses_the_sync() {
         text.contains("the check-running command failed after the sync on laptop"),
         "{text}"
     );
+}
+
+/// Hooks whose `start` notes whether it would let the app meet an old log.
+const STOP_START_DATABASES: &str = "[hooks]\n\
+     stop = \"true\"\n\
+     start = \"if test -e x.db-wal; then echo damaged; else echo clean; fi >>$HOME/log\"\n\
+     [databases]\nsqlite = [\"*.db\"]\n";
+
+/// Folder with databases `x.db`, which has changed since on `changed`, and `y.db`, which has not.
+/// Also returns the log that an app would have beside the `x.db` of the other side.
+fn hosts_with_old_log(changed: usize) -> (Hosts, PathBuf) {
+    let hosts = hosts(STOP_START_DATABASES);
+    let db = hosts.laptop.join("x.db");
+    sql(&hosts.laptop.join("y.db"), "CREATE TABLE t(v)");
+    crash_after_insert(&db, "old");
+    let old_log = hosts.tmp.path().join("old-wal");
+    fs::copy(beside(&db, "-wal"), &old_log).unwrap();
+    hosts.cli.run_ok(&hosts.enroll_args());
+    sql(
+        &hosts.sides()[changed].join("x.db"),
+        "PRAGMA journal_mode = DELETE; CREATE TABLE u(v); INSERT INTO u VALUES ('new')",
+    );
+    (hosts, old_log)
+}
+
+#[test]
+fn an_old_log_beside_a_replaced_database_is_moved_away_and_blocks_the_folder() {
+    for (receiver, host) in ["laptop", "control-center"].into_iter().enumerate() {
+        let (mut hosts, old_log) = hosts_with_old_log(1 - receiver);
+        let folder = hosts.sides()[receiver].to_owned();
+        // As if the app had opened both databases before they were replaced and still ran.
+        let script = format!(
+            "unison \"$@\"; code=$?; for db in x y; do cp '{}' '{}'/$db.db-wal; done; exit $code",
+            old_log.display(),
+            folder.display()
+        );
+        hosts.replace_unison(receiver, &script);
+
+        let text = hosts.cli.run_err(&["sync", "--no-notify"]);
+        assert!(text.contains("x.db (its old log is now in"), "{text}");
+        assert!(text.contains(&format!(") on {host}")), "{text}");
+        assert!(!text.contains("y.db"), "{text}");
+        // Neither the app that starts again nor anyone else meets the old log.
+        let log = fs::read_to_string(home(&folder).join("log")).unwrap();
+        assert_eq!(log, "clean\nclean\n");
+        assert_eq!(sql(&folder.join("x.db"), "SELECT v FROM u"), "new");
+        // The log of a database that was not replaced belongs to it.
+        assert!(folder.join("y.db-wal").exists());
+        fs::remove_file(folder.join("y.db-wal")).unwrap();
+        let state = if receiver == 0 {
+            hosts.cfg.resolved_state_dir()
+        } else {
+            home(&folder).join(".local/state/foldersync")
+        };
+        let moved = files_ending(&state.join("discarded"), "/x.db-wal");
+        assert_eq!(moved.len(), 1, "{moved:?}");
+        assert_eq!(fs::read(&moved[0]).unwrap(), fs::read(&old_log).unwrap());
+
+        // The folder stays blocked until the user has looked at the database.
+        hosts.cfg.unison_command = "unison".to_owned();
+        hosts.cfg.remote_unison_command = None;
+        hosts.reload_config();
+        fs::write(hosts.laptop.join("file"), "v2\n").unwrap();
+        let text = hosts.cli.run_err(&["sync", "--no-notify"]);
+        assert!(text.contains("--databases-checked"), "{text}");
+        assert!(hosts.status()["error"].to_string().contains("x.db"));
+        assert_eq!(
+            fs::read_to_string(hosts.server.join("file")).unwrap(),
+            "v1\n"
+        );
+        hosts
+            .cli
+            .run_ok(&["sync", "--no-notify", "--databases-checked"]);
+        assert_eq!(hosts.sync()["outcome"], "ok");
+        assert_eq!(hosts.status()["error"], serde_json::Value::Null);
+        assert_eq!(
+            fs::read_to_string(hosts.server.join("file")).unwrap(),
+            "v2\n"
+        );
+    }
+}
+
+#[test]
+fn an_old_log_found_by_an_interrupted_sync_blocks_the_next_one() {
+    let (hosts, _) = hosts_with_old_log(0);
+    let state = home(&hosts.server).join(".local/state/foldersync");
+    let results = files_ending(&state, ".log");
+    assert_eq!(results.len(), 1, "{results:?}");
+    fs::write(&results[0], "foldersync-guard: logs: x.db (found)\n").unwrap();
+    for _ in 0..2 {
+        let text = hosts.cli.run_err(&["sync", "--no-notify"]);
+        assert!(text.contains("x.db (found) on control-center"), "{text}");
+    }
+    hosts
+        .cli
+        .run_ok(&["sync", "--no-notify", "--databases-checked"]);
+}
+
+#[test]
+fn a_database_opened_while_the_sync_is_planned_is_not_replaced() {
+    for (receiver, host) in ["laptop", "control-center"].into_iter().enumerate() {
+        let (mut hosts, old_log) = hosts_with_old_log(1 - receiver);
+        let db = hosts.sides()[receiver].join("x.db");
+        let before = fs::read(&db).unwrap();
+        // Unison starts on each host once the databases there are at rest.
+        let script = format!(
+            "cp '{}' '{}-wal'; exec unison \"$@\"",
+            old_log.display(),
+            db.display()
+        );
+        hosts.replace_unison(receiver, &script);
+
+        let report = hosts.sync();
+        assert_eq!(report["outcome"], "lock_skipped", "{report}");
+        let warning = report["warning"].as_str().unwrap();
+        assert!(
+            warning.contains(&format!("on {host}: database x.db is in use")),
+            "{warning}"
+        );
+        assert_eq!(fs::read(&db).unwrap(), before);
+        assert!(beside(&db, "-wal").exists());
+    }
+}
+
+#[test]
+fn a_spent_journal_does_not_block_the_folder() {
+    let hosts = hosts(LOCK);
+    let change = |side: &Path, value: &str| {
+        sql(
+            &side.join("x.db"),
+            &format!(
+                "PRAGMA journal_mode = PERSIST; CREATE TABLE IF NOT EXISTS t(v); \
+                 INSERT INTO t VALUES ('{value}')"
+            ),
+        );
+    };
+    change(&hosts.laptop, "one");
+    hosts.cli.run_ok(&hosts.enroll_args());
+    change(&hosts.server, "two");
+    assert_eq!(hosts.sync()["outcome"], "ok");
+    change(&hosts.laptop, "three");
+    assert_eq!(hosts.sync()["outcome"], "ok");
+    for side in hosts.sides() {
+        assert!(side.join("x.db-journal").exists());
+        assert_eq!(sql(&side.join("x.db"), "SELECT count(*) FROM t"), "3");
+    }
+}
+
+#[test]
+fn an_unfinished_transaction_skips_the_folder() {
+    let hosts = hosts("[hooks]\ncheck-running = \"false\"\n[databases]\nsqlite = [\"*.db\"]\n");
+    let db = hosts.laptop.join("x.db");
+    sql(&db, "CREATE TABLE t(v)");
+    hosts.cli.run_ok(&hosts.enroll_args());
+    let mut app = open_app(&db, "BEGIN; INSERT INTO t VALUES ('half');\n");
+    wait_until(|| hosts.laptop.join("x.db-journal").exists());
+    assert_eq!(hosts.sync()["outcome"], "lock_skipped");
+    drop(app.stdin.take());
+    app.wait().unwrap();
+    assert_eq!(hosts.sync()["outcome"], "ok");
 }
 
 /// Waits until the hooks of one host have written exactly `expected` to its log.

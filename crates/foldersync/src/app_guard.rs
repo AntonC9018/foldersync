@@ -47,6 +47,22 @@ pub struct FolderGuard<'a> {
     pub state_dir: PathBuf,
     /// Names this run, uniquely for the folder.
     pub run: String,
+    /// Where this run puts what it discards, relative to the state directory of either host.
+    pub discarded: PathBuf,
+    /// How long the control center keeps that. The laptop prunes its own.
+    pub retention_days: u64,
+}
+
+/// Why a folder stays blocked after an old log lay beside the replaced databases in `logs`.
+#[must_use]
+pub fn leftover_logs_problem(logs: &[String]) -> Option<String> {
+    (!logs.is_empty()).then(|| {
+        format!(
+            "the app had databases open while they were replaced, which may have damaged them: {}. \
+             Restart the app and check them, then sync with `--databases-checked`",
+            logs.join(", ")
+        )
+    })
 }
 
 /// The two hosts a guard runs on.
@@ -61,6 +77,8 @@ enum Host {
 pub struct GuardReport {
     /// Problems the user must hear of even if the sync itself went well.
     pub problems: Vec<String>,
+    /// Replaced databases that an old log lay beside.
+    pub leftover_logs: Vec<String>,
     /// Hosts on which the app started during the sync, for `check-running`.
     pub started_on: Vec<String>,
 }
@@ -69,14 +87,18 @@ impl GuardReport {
     /// All problems as one text, or `None` if there are none.
     #[must_use]
     pub fn problem(&self) -> Option<String> {
-        (!self.problems.is_empty()).then(|| self.problems.join("; "))
+        let problems: Vec<String> = leftover_logs_problem(&self.leftover_logs)
+            .into_iter()
+            .chain(self.problems.iter().cloned())
+            .collect();
+        (!problems.is_empty()).then(|| problems.join("; "))
     }
 
     #[must_use]
     pub fn warning(&self) -> Option<String> {
         (!self.started_on.is_empty()).then(|| {
             format!(
-                "the app started on {} during the sync, so it may have read half-replaced files; restart it",
+                "the app started on {} during the sync, so it may still use the files from before it; restart it",
                 self.started_on.join(" and ")
             )
         })
@@ -110,15 +132,17 @@ impl<'a> FolderGuard<'a> {
 
     /// Shell code that runs the guard script's `action` on `host`.
     fn script(&self, action: &str, host: Host) -> Result<String, SyncError> {
-        let (folder, state) = match host {
+        let (folder, state, retention_days) = match host {
             Host::Laptop => (
                 shell_quote(&self.laptop_root.to_string_lossy())?,
                 shell_quote(&self.state_dir.to_string_lossy())?,
+                String::new(),
             ),
             // Commands sent over SSH start in the home directory.
             Host::Server => (
                 shell_quote(&format!("./{}", self.rel_home))?,
                 SERVER_STATE_DIR.to_owned(),
+                self.retention_days.to_string(),
             ),
         };
         let (kind, first, second) = match self.app {
@@ -132,6 +156,8 @@ impl<'a> FolderGuard<'a> {
             ("action", action),
             ("key", &folder_storage_key(self.rel_home)),
             ("run", &self.run),
+            ("discarded", &self.discarded.to_string_lossy()),
+            ("retention_days", &retention_days),
             ("patience", &HOOK_TIMEOUT.as_secs().to_string()),
             ("kind", kind),
             ("first", first),
@@ -195,31 +221,36 @@ impl<'a> FolderGuard<'a> {
         )))
     }
 
+    /// Runs `action` on `host` and returns what it prints.
+    fn run(&self, host: Host, action: &str) -> Result<Vec<u8>, SyncError> {
+        // The guard may take this long to end, and so may a check after it.
+        let timeout = HOOK_TIMEOUT * 2 + Duration::from_secs(60);
+        match host {
+            Host::Laptop => checked_stdout(
+                Command::new("sh").args(["-c", &self.script(action, host)?]),
+                Stdio::null(),
+                "app guard",
+                timeout,
+            ),
+            Host::Server => {
+                let command = self.server_command(action)?;
+                self.transport
+                    .run_script("ssh app guard", &command, timeout)
+            }
+        }
+    }
+
     /// Runs `action` on `host` and adds what it prints to `report`.
     fn collect(&self, host: Host, action: &str, report: &mut GuardReport) {
         let name = self.host_name(host);
-        // The guard may take this long to end, and so may a check after it.
-        let timeout = HOOK_TIMEOUT * 2 + Duration::from_secs(60);
-        let output = match host {
-            Host::Laptop => self.script(action, host).and_then(|script| {
-                checked_stdout(
-                    Command::new("sh").args(["-c", &script]),
-                    Stdio::null(),
-                    "app guard",
-                    timeout,
-                )
-            }),
-            Host::Server => self.server_command(action).and_then(|command| {
-                self.transport
-                    .run_script("ssh app guard", &command, timeout)
-            }),
-        };
+        let output = self.run(host, action);
         match output {
             Ok(output) => {
                 for (kind, reason) in reports(&output) {
                     let reason = sanitize_line(&reason, false);
                     match kind.as_str() {
                         "running" => report.started_on.push(name.to_owned()),
+                        "logs" => report.leftover_logs.push(format!("{reason} on {name}")),
                         _ => report.problems.push(format!("{reason} on {name}")),
                     }
                 }
@@ -261,6 +292,21 @@ impl ActiveGuard<'_> {
         let child = SupervisedChild::spawn(cmd);
         set_flags(FdFlags::CLOEXEC)?;
         child
+    }
+
+    /// Fails if something has opened a database since the guards brought them all to rest. Unison
+    /// must not replace one that is in use.
+    pub fn ensure_databases_idle(&self) -> Result<(), SyncError> {
+        if self.folder.databases.is_empty() {
+            return Ok(());
+        }
+        for host in [Host::Laptop, Host::Server] {
+            let output = self.folder.run(host, "idle")?;
+            if let Some(err) = reported_failure(&output, self.folder.host_name(host)) {
+                return Err(err);
+            }
+        }
+        Ok(())
     }
 
     /// Lets the app run again now that Unison has exited, waits until it may on both hosts, and
@@ -337,10 +383,10 @@ fn hidden_from_argv(script: &str) -> String {
     format!("script=$(printf %s '{separated}' | tr -d _ | base64 -d) && eval \"$script\"")
 }
 
-/// The reason a guard script gave on `stderr` for not running its command.
+/// The reason a guard script gave in its output for not running its command.
 #[must_use]
-pub fn reported_failure(stderr: &[u8], host: &str) -> Option<SyncError> {
-    let (kind, reason) = reports(stderr).pop()?;
+pub fn reported_failure(output: &[u8], host: &str) -> Option<SyncError> {
+    let (kind, reason) = reports(output).pop()?;
     Some(if kind == "busy" {
         SyncError::FolderBusy {
             host: host.to_owned(),

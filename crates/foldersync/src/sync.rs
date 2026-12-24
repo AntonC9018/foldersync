@@ -18,7 +18,7 @@ use similar::TextDiff;
 use tempfile::NamedTempFile;
 use walkdir::WalkDir;
 
-use crate::app_guard::{ActiveGuard, FolderGuard, GuardReport};
+use crate::app_guard::{ActiveGuard, FolderGuard, GuardReport, leftover_logs_problem};
 use crate::config::{Config, folder_storage_key, realpath_lossy, relative_to_home};
 use crate::discovery::{
     DiscoveredFolder, discover_folders_with_known, find_nested_manifest, preferred_folder_id,
@@ -44,6 +44,8 @@ const SECONDS_PER_DAY: u64 = 86_400;
 pub struct SyncOptions {
     pub if_online: bool,
     pub allow_mass_delete: bool,
+    /// The user has checked the databases that [`FolderState::leftover_logs`] blocks the folder for.
+    pub databases_checked: bool,
     pub no_notify: bool,
 }
 
@@ -59,7 +61,7 @@ pub struct FolderSyncReport {
     pub error: Option<String>,
     /// Why the folder was skipped, or a problem that did not stop the sync.
     pub warning: Option<String>,
-    /// A problem with the app's hooks, such as a failed `start`. Also part of `error`.
+    /// A problem with the app's hooks or databases, such as a failed `start`. Also part of `error`.
     pub hook_problem: Option<String>,
     pub consecutive_lock_skips: u32,
 }
@@ -354,22 +356,36 @@ pub fn enroll_folder(
 
     let databases = databases_in(&validated, &scope, [&laptop, &server]);
     let mut report = GuardReport::default();
-    let result = with_app_guard(cfg, &replicas, &databases, &mut report, |guard| {
-        replicas.ensure_databases_settled(cfg, ReplicaSide::Laptop, &scope, &databases)?;
-        unison::run_enroll(&UnisonRun {
-            unison_cmd: &cfg.unison_command,
-            local_root: &accepted.path,
-            rel_home: &accepted.rel_home,
-            transport: &transport,
-            server_name: cfg.remote_name(),
-            scope: &scope,
-            ignores: &validated.unison_ignores_os(),
-            guard,
-        })
-    });
+    let result = with_app_guard(
+        cfg,
+        &accepted.folder_id,
+        &replicas,
+        &databases,
+        &mut report,
+        |guard| {
+            replicas.ensure_databases_settled(cfg, ReplicaSide::Laptop, &scope, &databases)?;
+            unison::run_enroll(&UnisonRun {
+                unison_cmd: &cfg.unison_command,
+                local_root: &accepted.path,
+                rel_home: &accepted.rel_home,
+                transport: &transport,
+                server_name: cfg.remote_name(),
+                scope: &scope,
+                ignores: &validated.unison_ignores_os(),
+                guard,
+            })
+        },
+    );
     let problem = report.problem();
     let summary = match (result, &problem) {
         (Err(err), Some(problem)) => {
+            if !report.leftover_logs.is_empty() {
+                let _lock = acquire_state_lock(&state_dir)?;
+                if let Some(mut state) = FolderState::load(&state_dir, &accepted.folder_id)? {
+                    state.leftover_logs = report.leftover_logs;
+                    state.save(&state_dir)?;
+                }
+            }
             return Err(SyncError::refused(format!("{}; {problem}", err.detail())));
         }
         (result, _) => result?,
@@ -399,6 +415,7 @@ pub fn enroll_folder(
     state.conflicts.clear();
     state.mass_delete = None;
     state.unpushed_work = unpushed;
+    state.leftover_logs.clone_from(&report.leftover_logs);
     state.consecutive_lock_skips = 0;
     state.save(&state_dir)?;
     match join_problems([problem, report.warning()]) {
@@ -523,6 +540,7 @@ struct SyncStateUpdate {
     conflicts: Vec<ConflictRecord>,
     mass_delete: Option<MassDeleteRecord>,
     unpushed_work: Vec<UnpushedWorkState>,
+    leftover_logs: Vec<String>,
     error: Option<String>,
     consecutive_lock_skips: u32,
     /// Only reported, not saved.
@@ -550,6 +568,7 @@ fn save_sync_state_locked(
     latest.conflicts.clone_from(&update.conflicts);
     latest.mass_delete.clone_from(&update.mass_delete);
     latest.unpushed_work.clone_from(&update.unpushed_work);
+    latest.leftover_logs.clone_from(&update.leftover_logs);
     latest.error.clone_from(&update.error);
     latest.consecutive_lock_skips = update.consecutive_lock_skips;
     latest.save(state_dir)
@@ -632,6 +651,7 @@ fn sync_one_folder(
         conflicts: initial_state.conflicts,
         mass_delete: initial_state.mass_delete,
         unpushed_work: initial_state.unpushed_work,
+        leftover_logs: initial_state.leftover_logs,
         error: initial_state.error,
         consecutive_lock_skips: 0,
         warning: None,
@@ -665,6 +685,11 @@ fn sync_one_folder(
             };
             update.error = Some(detail);
         }
+    }
+    if !update.guard_report.leftover_logs.is_empty() {
+        update
+            .leftover_logs
+            .clone_from(&update.guard_report.leftover_logs);
     }
     let hook_problem = update.guard_report.problem();
     if let Some(problem) = &hook_problem {
@@ -760,6 +785,13 @@ fn sync_one_inner(
         .conflicts
         .retain(|c| fs::symlink_metadata(&c.discarded_path).is_ok());
 
+    if opts.databases_checked {
+        update.leftover_logs.clear();
+    }
+    if let Some(problem) = leftover_logs_problem(&update.leftover_logs) {
+        return Err(SyncError::refused(problem));
+    }
+
     let ignores = validated.unison_ignores_os();
     let now = now_unix();
     let replicas = ReplicaScope {
@@ -782,51 +814,61 @@ fn sync_one_inner(
     });
 
     let mut report = GuardReport::default();
-    let result = with_app_guard(cfg, &replicas, &databases, &mut report, |app_guard| {
-        unison::sync_with_guard(
-            &UnisonRun {
-                unison_cmd: &cfg.unison_command,
-                local_root: &accepted.path,
-                rel_home: &accepted.rel_home,
-                transport,
-                server_name: cfg.remote_name(),
-                scope: &scope,
-                ignores: &ignores,
-                guard: app_guard,
-            },
-            |actions| {
-                for side in [ReplicaSide::Laptop, ReplicaSide::Server] {
-                    replicas.ensure_databases_settled(cfg, side, &scope, &databases)?;
-                }
-                if let Some(guard) = &mass_delete_guard
-                    && let Some(md) = guard.check(cfg, actions)?
-                {
-                    update.mass_delete = Some(md.clone());
-                    return Err(SyncError::MassDeleteBlocked {
-                        folder: accepted.folder_id.clone(),
-                        side: md.side,
-                        delete_count: md.delete_count,
-                        total_count: md.total_count,
-                    });
-                }
+    let result = with_app_guard(
+        cfg,
+        &accepted.folder_id,
+        &replicas,
+        &databases,
+        &mut report,
+        |app_guard| {
+            unison::sync_with_guard(
+                &UnisonRun {
+                    unison_cmd: &cfg.unison_command,
+                    local_root: &accepted.path,
+                    rel_home: &accepted.rel_home,
+                    transport,
+                    server_name: cfg.remote_name(),
+                    scope: &scope,
+                    ignores: &ignores,
+                    guard: app_guard,
+                },
+                |actions| {
+                    for side in [ReplicaSide::Laptop, ReplicaSide::Server] {
+                        replicas.ensure_databases_settled(cfg, side, &scope, &databases)?;
+                    }
+                    if let Some(guard) = app_guard {
+                        guard.ensure_databases_idle()?;
+                    }
+                    if let Some(guard) = &mass_delete_guard
+                        && let Some(md) = guard.check(cfg, actions)?
+                    {
+                        update.mass_delete = Some(md.clone());
+                        return Err(SyncError::MassDeleteBlocked {
+                            folder: accepted.folder_id.clone(),
+                            side: md.side,
+                            delete_count: md.delete_count,
+                            total_count: md.total_count,
+                        });
+                    }
 
-                let new_conflicts = save_conflict_copies(
-                    state_dir,
-                    &accepted.folder_id,
-                    &accepted.path,
-                    actions,
-                    now,
-                )?;
-                if !new_conflicts.is_empty() {
-                    run_conflicts.clone_from(&new_conflicts);
-                    update.conflicts = new_conflicts;
-                    // Persist backup records immediately under lock so a mid-apply failure keeps them.
-                    let _ = save_sync_state_locked(state_dir, accepted, update);
-                }
-                Ok(())
-            },
-        )
-    });
+                    let new_conflicts = save_conflict_copies(
+                        state_dir,
+                        &accepted.folder_id,
+                        &accepted.path,
+                        actions,
+                        now,
+                    )?;
+                    if !new_conflicts.is_empty() {
+                        run_conflicts.clone_from(&new_conflicts);
+                        update.conflicts = new_conflicts;
+                        // Persist backup records immediately under lock so a mid-apply failure keeps them.
+                        let _ = save_sync_state_locked(state_dir, accepted, update);
+                    }
+                    Ok(())
+                },
+            )
+        },
+    );
     update.guard_report = report;
 
     match result? {
@@ -902,6 +944,7 @@ fn databases_in(
 /// declares hooks. Whatever comes of `sync`, the app may run again before this returns.
 fn with_app_guard<T>(
     cfg: &Config,
+    folder_id: &str,
     replicas: &ReplicaScope<'_>,
     databases: &BTreeSet<String>,
     report: &mut GuardReport,
@@ -910,6 +953,7 @@ fn with_app_guard<T>(
     let Some(app) = &replicas.manifest.app_guard else {
         return sync(None);
     };
+    let run = discarded_dir_name(now_unix());
     let guard = FolderGuard {
         app,
         laptop_root: replicas.local_root,
@@ -919,7 +963,9 @@ fn with_app_guard<T>(
         server_name: cfg.remote_name(),
         databases,
         state_dir: cfg.resolved_state_dir(),
-        run: discarded_dir_name(now_unix()),
+        discarded: discarded_dir(Path::new(""), folder_id).join(&run),
+        run,
+        retention_days: cfg.discarded_retention_days,
     }
     .start(report)?;
     let result = sync(Some(&guard));

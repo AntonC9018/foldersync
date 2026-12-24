@@ -111,6 +111,10 @@ pub struct FolderState {
     pub mass_delete: Option<MassDeleteRecord>,
     #[serde(default)]
     pub unpushed_work: Vec<UnpushedWorkState>,
+    /// Databases that an old log may have damaged. The folder does not sync until the user has
+    /// checked them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub leftover_logs: Vec<String>,
     #[serde(default)]
     pub consecutive_lock_skips: u32,
     #[serde(default)]
