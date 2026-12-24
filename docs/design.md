@@ -163,9 +163,13 @@ Each guard also holds `~/.local/state/foldersync/.app-<folder>.lock` on its host
 finished. A second sync of the folder that comes too early is skipped as busy, so it cannot start or
 stop the app under the first one. The laptop's file is in its configured state directory.
 
-Hooks run with `sh` in the folder. Their text never shows in a command line, so
-`check-running = "pgrep -f app"` does not find itself. It would find the folder's path in
-`foldersync enroll <folder>`. A folder with `[databases]` must declare one of the three.
+Hooks run with `sh` in the home directory, not in the folder. The control center can put files
+into the folder, and many commands pick up files from where they run, such as a compose file. A
+hook that names a file in the folder still trusts the control center with what that file says.
+
+A hook's text never shows in a command line, so `check-running = "pgrep -f app"` does not find
+itself. It would find the folder's path in `foldersync enroll <folder>`. A folder with
+`[databases]` must declare one of the three.
 
 ### Groups
 

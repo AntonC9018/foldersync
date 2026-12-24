@@ -23,9 +23,12 @@ report_later() {
   logger -t foldersync "$folder: $2" 2>/dev/null || :
 }
 # Hooks must not touch stdin and stdout, which carry Unison's protocol. Their text stays out of
-# every command line, where a hook such as `pgrep -f app` would find itself.
+# every command line, where a hook such as `pgrep -f app` would find itself. They run in the home
+# directory, as the other host can put files into the folder that a command picks up from where it
+# runs, such as a compose file.
 run_hook() (
-  cd -- "$folder" || exit 126
+  # An empty path would leave them where they are.
+  [ -n "$HOME" ] && cd -- "$HOME" || exit 126
   export FOLDERSYNC_HOOK="$1"
   # An app that `start` leaves running must not keep the lock.
   exec 8>&-
@@ -171,10 +174,11 @@ esac
 # Caught rather than ignored, so that commands started here still react to them.
 trap : HUP INT TERM PIPE
 
-root=$(cd -- "$folder" 2>/dev/null && pwd -P) \
-  && case $state/ in
-    "$root"/*) stop_with failed "foldersync's own state directory is inside the folder" ;;
-  esac
+# Creating it for the lock would make every file in it look deleted.
+root=$(cd -- "$folder" 2>/dev/null && pwd -P) || stop_with failed "cannot open the folder"
+case $state/ in
+  "$root"/*) stop_with failed "foldersync's own state directory is inside the folder" ;;
+esac
 # `true`, because a failed redirection of the special built-in `:` ends the shell.
 true >>"$lock_file" || stop_with failed "cannot create $lock_file"
 exec 8<>"$lock_file"

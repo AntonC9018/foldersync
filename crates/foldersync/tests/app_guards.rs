@@ -353,8 +353,45 @@ fn an_open_database_skips_the_folder() {
     assert_eq!(sql(&hosts.server.join("x.db"), "SELECT v FROM t"), "open");
 }
 
+/// Neither host may take a missing folder for one whose files were all deleted.
+#[test]
+fn a_missing_folder_refuses_the_sync() {
+    for hooks in [LOCK, STOP_START, "[hooks]\ncheck-running = \"false\"\n"] {
+        let hosts = hosts(hooks);
+        hosts.cli.run_ok(&hosts.enroll_args());
+        let elsewhere = hosts.server.with_extension("moved");
+        fs::rename(&hosts.server, &elsewhere).unwrap();
+        let text = hosts.cli.run_err(&["sync", "--no-notify"]);
+        assert!(
+            text.contains("cannot open the folder on control-center"),
+            "{text}"
+        );
+        assert!(!hosts.server.exists());
+        assert!(hosts.laptop.join("file").exists());
+
+        fs::rename(&elsewhere, &hosts.server).unwrap();
+        assert_eq!(hosts.sync()["outcome"], "ok");
+    }
+}
+
+/// A command must not pick up what the other host put into the folder, such as a compose file.
+#[test]
+fn hooks_run_in_the_home_directory() {
+    for hooks in [
+        "stop = \"pwd >>$HOME/where\"\nstart = \"pwd >>$HOME/where\"\n",
+        "check-running = \"pwd >>$HOME/where; false\"\n",
+    ] {
+        let hosts = hosts(&format!("[hooks]\n{hooks}"));
+        hosts.cli.run_ok(&hosts.enroll_args());
+        for side in hosts.sides() {
+            let expected = format!("{0}\n{0}\n", home(side).display());
+            wait_for_log(&home(side).join("where"), &expected);
+        }
+    }
+}
+
 const STOP_START: &str = "[hooks]\n\
-     stop = \"test ! -e refuse && echo stop >>$HOME/log && echo noise\"\n\
+     stop = \"test ! -e $HOME/apps/App/refuse && echo stop >>$HOME/log && echo noise\"\n\
      start = \"echo start >>$HOME/log\"\n";
 
 #[test]
@@ -623,15 +660,6 @@ fn a_check_that_fails_refuses_the_sync() {
         }
         fs::remove_file(&how).unwrap();
     }
-    // Without the folder, the check has nowhere to run.
-    let elsewhere = hosts.server.with_extension("moved");
-    fs::rename(&hosts.server, &elsewhere).unwrap();
-    let text = hosts.cli.run_err(&["sync", "--no-notify"]);
-    assert!(
-        text.contains("the check-running command failed on control-center"),
-        "{text}"
-    );
-    fs::rename(&elsewhere, &hosts.server).unwrap();
     assert_eq!(
         fs::read_to_string(hosts.server.join("file")).unwrap(),
         "v1\n"
@@ -658,7 +686,7 @@ fn a_check_that_fails_refuses_the_sync() {
 /// Hooks whose `start` notes whether it would let the app meet an old log.
 const STOP_START_DATABASES: &str = "[hooks]\n\
      stop = \"true\"\n\
-     start = \"if test -e x.db-wal; then echo damaged; else echo clean; fi >>$HOME/log\"\n\
+     start = \"if test -e $HOME/apps/App/x.db-wal; then echo damaged; else echo clean; fi >>$HOME/log\"\n\
      [databases]\nsqlite = [\"*.db\"]\n";
 
 /// Folder with databases `x.db`, which has changed since on `changed`, and `y.db`, which has not.
