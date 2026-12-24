@@ -70,18 +70,29 @@ impl SupervisedChild {
         Ok(status)
     }
 
+    /// Asks the child's whole process group to terminate (a no-op once reaped).
+    pub fn terminate(&self) {
+        if !self.reaped {
+            self.signal_group(Signal::TERM);
+        }
+    }
+
     /// Kills the child's whole process group and reaps the child (a no-op once reaped).
     pub fn kill(&mut self) {
         if self.reaped {
             return;
         }
-        // The unreaped child keeps its PID, and with it the process group ID, from being reused.
-        if let Some(pgid) = i32::try_from(self.child.id()).ok().and_then(Pid::from_raw) {
-            let _ = kill_process_group(pgid, Signal::KILL);
-        }
+        self.signal_group(Signal::KILL);
         let _ = self.child.kill();
         let _ = self.child.wait();
         self.reaped = true;
+    }
+
+    /// The unreaped child keeps its PID, and with it the process group ID, from being reused.
+    fn signal_group(&self, signal: Signal) {
+        if let Some(pgid) = i32::try_from(self.child.id()).ok().and_then(Pid::from_raw) {
+            let _ = kill_process_group(pgid, signal);
+        }
     }
 }
 
@@ -247,6 +258,28 @@ pub fn output_with_stdin(
         stdout: stdout.bytes,
         stderr: stderr.bytes,
     })
+}
+
+/// Waits until `pipe` delivers output, discarding it. Returns `false` if it closes first.
+pub fn wait_for_output(
+    pipe: &mut ChildStdout,
+    label: &str,
+    timeout: Duration,
+) -> Result<bool, SyncError> {
+    let deadline = deadline_after(timeout);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(SyncError::CommandTimedOut {
+                command: label.to_owned(),
+                seconds: timeout.as_secs(),
+                may_have_applied_changes: false,
+            });
+        }
+        if poll_ready(Some(pipe), None, left.min(POLL_STEP))?.0 {
+            return Ok(read_retrying(pipe, &mut [0u8; 64])? > 0);
+        }
+    }
 }
 
 /// Captures everything `child` writes to `stdout` / `stderr` and waits for it to exit, all before

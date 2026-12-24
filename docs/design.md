@@ -141,16 +141,35 @@ One of three mechanisms keeps the app and the sync apart:
 - **`lock`:** a file the app holds with a *shared* `flock` while it runs. foldersync takes it
   *exclusively* on both hosts for the whole run. On the control center the lock is held through
   unison's server command (`flock -n <lock> unison …`), so it cannot drop halfway through.
+  - The lock is a path inside the folder. It never syncs, and foldersync creates it if it is
+    missing.
   - If either side is busy, foldersync skips the folder until the next hour.
   - An app that starts during a sync waits.
   - After 6 skipped hours in a row, foldersync notifies.
-- **`stop` / `start`:** shell commands run on both hosts. If `stop` fails, the folder is skipped.
-  On the control center they run under a guard, so `start` still runs if the laptop disconnects.
-- **`check-running`:** a command that exits 0 while the app runs. If it does, the
-  folder is skipped. foldersync runs it before and after the sync and warns if the app started in
-  between. The race in that gap is documented. It is meant for apps that start rarely.
+- **`stop` / `start`:** shell commands run on both hosts. If `stop` fails, the sync fails, and
+  `start` runs anyway, as the app may have been stopped halfway.
+  - They run under a guard on each host that lasts until Unison has exited there. `start` still
+    runs, and never too early, if foldersync dies or the laptop disconnects. The control center's
+    sshd needs `ClientAliveInterval`, or it takes hours to notice a lost laptop.
+  - A failed `start` fails the sync, which names the folder and the host. If the laptop is gone by
+    then, the control center only logs it to its journal.
+- **`check-running`:** a command that exits 0 while the app runs. If it does, the folder is
+  skipped. If the command cannot run or is killed (status 126 or higher), the sync fails. Any other
+  status means that the app is not running. foldersync runs it before and after the sync and warns
+  if the app started in between. The race in that gap is documented. It is meant for apps that
+  start rarely.
 
-A folder with `[databases]` must declare one of the three.
+Each guard also holds `~/.local/state/foldersync/.app-<folder>.lock` on its host until `start` has
+finished. A second sync of the folder that comes too early is skipped as busy, so it cannot start or
+stop the app under the first one. The laptop's file is in its configured state directory.
+
+Hooks run with `sh` in the home directory, not in the folder. The control center can put files
+into the folder, and many commands pick up files from where they run, such as a compose file. A
+hook that names a file in the folder still trusts the control center with what that file says.
+
+A hook's text never shows in a command line, so `check-running = "pgrep -f app"` does not find
+itself. It would find the folder's path in `foldersync enroll <folder>`. A folder with
+`[databases]` must declare one of the three.
 
 ### Groups
 
@@ -167,10 +186,24 @@ Folders that belong to one app sync together, for example ScheduleLib's
 This works with either journal mode and imposes no structure on the app.
 
 1. With the lock or `stop` in effect, foldersync runs `PRAGMA wal_checkpoint(TRUNCATE)` on each
-   host. This is a no-op in rollback-journal mode. `x.db` alone now holds the whole database.
+   host, using the `sqlite3` command. This is a no-op in rollback-journal mode. `x.db` alone now
+   holds the whole database.
+   - A database that is open in WAL mode, or in the middle of a transaction, skips the folder. This
+     is checked again right before Unison replaces anything. An app that has a rollback-journal
+     database open without using it goes unnoticed.
+   - One that fails `PRAGMA quick_check` fails the sync, so that the damage does not spread. A
+     database whose schema needs the app's own functions or collations cannot be checked, and syncs
+     unchecked.
 2. unison copies `x.db` like any other file. It writes a temporary file and renames it into place.
-3. `-journal`, `-wal` and `-shm` are never copied. The receiving side deletes stale ones, so
-   SQLite never applies an old write-ahead log to a new file.
+3. `-journal`, `-wal` and `-shm` are never copied. Before the copy, each side deletes the ones
+   whose database is missing, so SQLite never applies an old write-ahead log to a new file.
+4. After the copy, and before `start`, each side looks for a log beside every database that was
+   replaced. One there comes from an app that had the old database open, and would damage the new
+   one. It goes to `discarded/` in foldersync's state directory on that host.
+   - The sync fails, and the folder stays blocked until the user has checked the database and runs
+     `foldersync sync --databases-checked`, or re-enrolls it.
+   - An app that starts right after its database was replaced looks the same, so its last changes
+     may have to be recovered from that log.
 
 The control center's Restic job takes a `VACUUM INTO` copy without the lock and backs that copy
 up.

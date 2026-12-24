@@ -16,6 +16,9 @@ use crate::manifest::{CompiledSecretRule, MANIFEST_FILE, ValidatedManifest};
 use crate::registry::{AcceptedManifest, Registry};
 use crate::ssh::{RemoteTransport, list_local_files};
 
+/// Hourly syncs in a row that may skip a folder because its app is running before the user is told.
+pub const LOCK_SKIP_ALERT: u32 = 6;
+
 /// Outcome of the most recent sync attempt for a folder.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -108,6 +111,10 @@ pub struct FolderState {
     pub mass_delete: Option<MassDeleteRecord>,
     #[serde(default)]
     pub unpushed_work: Vec<UnpushedWorkState>,
+    /// Databases that an old log may have damaged. The folder does not sync until the user has
+    /// checked them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub leftover_logs: Vec<String>,
     #[serde(default)]
     pub consecutive_lock_skips: u32,
     #[serde(default)]
@@ -212,7 +219,7 @@ impl FolderStatus {
             || !self.conflicts.is_empty()
             || self.mass_delete.is_some()
             || !self.unpushed_work.is_empty()
-            || self.consecutive_lock_skips >= 6
+            || self.consecutive_lock_skips >= LOCK_SKIP_ALERT
             || self.manifest_changed
             || self.manifest_error.is_some()
             || self.missing_secrets.values().any(|v| !v.is_empty())

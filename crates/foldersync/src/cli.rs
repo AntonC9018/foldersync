@@ -115,6 +115,9 @@ pub enum Command {
         /// Override the mass-deletion safety guard for this run
         #[arg(long)]
         allow_mass_delete: bool,
+        /// Sync again after checking the databases that were open while a sync replaced them
+        #[arg(long)]
+        databases_checked: bool,
         /// Suppress desktop summary notifications
         #[arg(long)]
         no_notify: bool,
@@ -293,12 +296,14 @@ fn dispatch(cli: Cli) -> Result<i32, SyncError> {
             folder,
             if_online,
             allow_mass_delete,
+            databases_checked,
             no_notify,
             json,
         } => {
             let opts = SyncOptions {
                 if_online,
                 allow_mass_delete,
+                databases_checked,
                 no_notify,
             };
             let report = sync_folders(&cfg, &folder, &opts)?;
@@ -319,6 +324,9 @@ fn dispatch(cli: Cli) -> Result<i32, SyncError> {
                     );
                     if let Some(err) = &f.error {
                         warn!("  {}: {err}", f.folder_id);
+                    }
+                    if let Some(warning) = &f.warning {
+                        warn!("  {}: {warning}", f.folder_id);
                     }
                 }
             }

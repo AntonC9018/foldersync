@@ -95,18 +95,64 @@ pub struct HooksConfig {
     pub check_running: Option<String>,
 }
 
-impl HooksConfig {
-    #[must_use]
-    pub fn has_mechanism(&self) -> bool {
-        self.lock.as_deref().is_some_and(|s| !s.trim().is_empty())
-            || (self.stop.as_deref().is_some_and(|s| !s.trim().is_empty())
-                && self.start.as_deref().is_some_and(|s| !s.trim().is_empty()))
-            || self
-                .check_running
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty())
+/// How an app is kept from using its folder while the folder syncs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppGuard {
+    /// Folder-relative file the app holds with a shared `flock` while it runs.
+    Lock(String),
+    /// Shell commands that stop and start the app.
+    StopStart { stop: String, start: String },
+    /// Shell command that succeeds while the app runs.
+    CheckRunning(String),
+}
+
+impl AppGuard {
+    /// The one mechanism `hooks` declares, or `None` if it declares nothing.
+    fn from_hooks(hooks: &HooksConfig) -> Result<Option<Self>, String> {
+        let declared = |hook: &Option<String>| hook.clone().filter(|s| !s.trim().is_empty());
+        match (
+            declared(&hooks.lock),
+            declared(&hooks.stop),
+            declared(&hooks.start),
+            declared(&hooks.check_running),
+        ) {
+            (None, None, None, None) => Ok(None),
+            (Some(lock), None, None, None) => {
+                validate_lock_path(&lock)?;
+                Ok(Some(Self::Lock(lock)))
+            }
+            (None, Some(stop), Some(start), None) => Ok(Some(Self::StopStart { stop, start })),
+            (None, None, None, Some(command)) => Ok(Some(Self::CheckRunning(command))),
+            (None, _, _, None) => {
+                Err("hooks must declare both 'stop' and 'start' together".to_owned())
+            }
+            _ => Err(
+                "hooks must choose only one mechanism: 'lock', 'stop'/'start', or 'check-running'"
+                    .to_owned(),
+            ),
+        }
     }
 }
+
+/// The lock file is also excluded from sync by its path, so it must read the same as a glob.
+fn validate_lock_path(path: &str) -> Result<(), String> {
+    let plain = path
+        .split('/')
+        .all(|segment| !matches!(segment, "" | "." | ".."))
+        && !path.contains(['*', '?', '[', ']', '\\', '!'])
+        && !path.chars().any(char::is_control)
+        && !path.starts_with('~');
+    if plain {
+        Ok(())
+    } else {
+        Err(format!(
+            "hook lock '{path}' must be a plain path inside the folder"
+        ))
+    }
+}
+
+/// Files `SQLite` keeps next to a database. They are never copied.
+const SQLITE_SIDECARS: [&str; 3] = ["-journal", "-wal", "-shm"];
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -159,6 +205,8 @@ pub struct ValidatedManifest {
     pub secrets: Vec<CompiledSecretRule>,
     pub all_sync_excludes: GlobSet,
     pub sqlite_globs: GlobSet,
+    /// How the folder's app is kept away during a sync, if the manifest declares hooks.
+    pub app_guard: Option<AppGuard>,
 }
 
 impl ValidatedManifest {
@@ -205,6 +253,14 @@ impl ValidatedManifest {
         let mut sqlite_patterns = Vec::new();
         for pat in &raw.databases.sqlite {
             sqlite_patterns.push(GlobPattern::parse(pat)?);
+            if pat.ends_with(['/', '*']) {
+                return Err(fail(&format!(
+                    "[databases] pattern '{pat}' must name database files, for example '*.db'"
+                )));
+            }
+            for suffix in SQLITE_SIDECARS {
+                exclude_patterns.push(GlobPattern::parse(&format!("{pat}{suffix}"))?);
+            }
         }
 
         // Validate [scan].allow globs.
@@ -212,34 +268,28 @@ impl ValidatedManifest {
             let _ = GlobPattern::parse(pat)?;
         }
 
-        // Validate hooks consistency.
-        if let Some(hooks) = &raw.hooks {
-            validate_hooks(hooks).map_err(|m| fail(&m))?;
-        }
         if let Some(group) = &raw.group {
             validate_identifier("group name", &group.name).map_err(|m| fail(&m))?;
-            if let Some(hooks) = &group.hooks {
-                validate_hooks(hooks).map_err(|m| fail(&m))?;
-            }
-            if raw.hooks.is_some() && group.hooks.is_some() {
-                return Err(fail(
-                    "declare hooks under either [hooks] or [group.hooks], not both",
-                ));
-            }
         }
-
-        // Design rule: a folder with [databases] must declare one of the three hook mechanisms.
-        if !raw.databases.sqlite.is_empty() {
-            let effective_hooks = raw
-                .group
-                .as_ref()
-                .and_then(|g| g.hooks.as_ref())
-                .or(raw.hooks.as_ref());
-            if !effective_hooks.is_some_and(HooksConfig::has_mechanism) {
-                return Err(fail(
-                    "[databases] requires a lock, stop/start, or check-running hook in [hooks] or [group.hooks]",
-                ));
-            }
+        let group_hooks = raw.group.as_ref().and_then(|g| g.hooks.as_ref());
+        if raw.hooks.is_some() && group_hooks.is_some() {
+            return Err(fail(
+                "declare hooks under either [hooks] or [group.hooks], not both",
+            ));
+        }
+        let app_guard = group_hooks
+            .or(raw.hooks.as_ref())
+            .map_or(Ok(None), AppGuard::from_hooks)
+            .map_err(|m| fail(&m))?;
+        if let Some(AppGuard::Lock(path)) = &app_guard {
+            // Unison replaces files by renaming, which would leave the app and foldersync locking
+            // different files.
+            exclude_patterns.push(GlobPattern::parse(&format!("/{path}"))?);
+        }
+        if !raw.databases.sqlite.is_empty() && app_guard.is_none() {
+            return Err(fail(
+                "[databases] requires a lock, stop/start, or check-running hook in [hooks] or [group.hooks]",
+            ));
         }
 
         // Validate [[secret]] rules and compile their globs.
@@ -285,6 +335,7 @@ impl ValidatedManifest {
             secrets: compiled_secrets,
             all_sync_excludes: GlobSet::from_patterns(sync_exclude_patterns),
             sqlite_globs: GlobSet::from_patterns(sqlite_patterns),
+            app_guard,
         })
     }
 
@@ -347,6 +398,12 @@ impl ValidatedManifest {
     #[must_use]
     pub fn is_excluded_from_sync(&self, rel_path: &str) -> bool {
         self.all_sync_excludes.matches(rel_path)
+    }
+
+    /// True if `[databases]` declares the file at `rel_path` (never a file `SQLite` keeps beside one).
+    #[must_use]
+    pub fn is_database(&self, rel_path: &str) -> bool {
+        self.sqlite_globs.matches(rel_path) && !self.is_excluded_from_sync(rel_path)
     }
 
     /// Returns a filter deciding which folder-relative paths guarded sync never propagates.
@@ -439,28 +496,6 @@ fn check_secret_overlaps(
                 }
             }
         }
-    }
-    Ok(())
-}
-
-fn validate_hooks(hooks: &HooksConfig) -> Result<(), String> {
-    let has_lock = hooks.lock.as_deref().is_some_and(|s| !s.trim().is_empty());
-    let has_stop = hooks.stop.as_deref().is_some_and(|s| !s.trim().is_empty());
-    let has_start = hooks.start.as_deref().is_some_and(|s| !s.trim().is_empty());
-    let has_check = hooks
-        .check_running
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty());
-
-    if has_stop != has_start {
-        return Err("hooks must declare both 'stop' and 'start' together".to_owned());
-    }
-    let mechanisms = usize::from(has_lock) + usize::from(has_stop) + usize::from(has_check);
-    if mechanisms > 1 {
-        return Err(
-            "hooks must choose only one mechanism: 'lock', 'stop'/'start', or 'check-running'"
-                .to_owned(),
-        );
     }
     Ok(())
 }
@@ -704,6 +739,39 @@ sqlite = ["data/*.db"]
 "#;
         let err = ValidatedManifest::parse_str(toml, Path::new("/tmp/app/.sync.toml")).unwrap_err();
         assert!(err.to_string().contains("requires a lock"), "{err}");
+    }
+
+    #[test]
+    fn hooks_pick_one_guard_and_exclude_what_must_not_sync() {
+        let parse = |text: &str| ValidatedManifest::parse_str(text, Path::new(".sync.toml"));
+        let m =
+            parse("[hooks]\nlock = \"run/app.lock\"\n[databases]\nsqlite = [\"*.db\"]\n").unwrap();
+        assert_eq!(m.app_guard, Some(AppGuard::Lock("run/app.lock".to_owned())));
+        for skipped in ["run/app.lock", "d/x.db-wal", "x.db-shm", "x.db-journal"] {
+            assert!(m.is_excluded_from_sync(skipped), "{skipped}");
+            assert!(!m.is_database(skipped), "{skipped}");
+        }
+        assert!(m.is_database("d/x.db"));
+        assert!(!m.is_excluded_from_sync("other/run/app.lock"));
+
+        for lock in [
+            "/run/lock",
+            "../lock",
+            "~/lock",
+            "*.lock",
+            "run/",
+            "a//b",
+            " ",
+        ] {
+            let hooks = format!("[hooks]\nlock = \"{lock}\"\n[databases]\nsqlite = [\"*.db\"]\n");
+            assert!(parse(&hooks).is_err(), "{lock}");
+        }
+        for pattern in ["data/", "data/**", "data/*"] {
+            let databases =
+                format!("[hooks]\nlock = \"lock\"\n[databases]\nsqlite = [\"{pattern}\"]\n");
+            assert!(parse(&databases).is_err(), "{pattern}");
+        }
+        assert!(parse("[hooks]\nstop = \"a\"\nstart = \"b\"\nlock = \"c\"\n").is_err());
     }
 
     #[test]

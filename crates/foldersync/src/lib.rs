@@ -1,3 +1,4 @@
+pub mod app_guard;
 pub mod cli;
 pub mod config;
 pub mod discovery;

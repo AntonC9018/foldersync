@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use fetch_guard::tray::format::escape_notification_body;
 use foldersync::notify::{Urgency, send_on_connection};
+use foldersync::status::LOCK_SKIP_ALERT;
 use review_view::sanitize_line;
 
 use crate::sources::TraySnapshot;
@@ -240,7 +241,7 @@ fn snapshot_state_map(snapshot: &TraySnapshot) -> HashMap<String, (String, Notif
                     ),
                 );
             }
-            if folder.consecutive_lock_skips >= 6 {
+            if folder.consecutive_lock_skips >= LOCK_SKIP_ALERT {
                 map.insert(
                     format!("fs:lock_skip:{}", folder.id),
                     (

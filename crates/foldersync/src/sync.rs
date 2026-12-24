@@ -1,7 +1,7 @@
 //! High-level `foldersync` operations: enroll, re-enroll, accept, single-process guarded sync,
 //! discarded retention, mass-deletion guard, and sanitized review/approve helpers.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _};
 use std::os::unix::fs::PermissionsExt;
@@ -18,21 +18,24 @@ use similar::TextDiff;
 use tempfile::NamedTempFile;
 use walkdir::WalkDir;
 
+use crate::app_guard::{ActiveGuard, FolderGuard, GuardReport, leftover_logs_problem};
 use crate::config::{Config, folder_storage_key, realpath_lossy, relative_to_home};
 use crate::discovery::{
     DiscoveredFolder, discover_folders_with_known, find_nested_manifest, preferred_folder_id,
 };
 use crate::error::SyncError;
 use crate::git::{GitFolder, GitPlan, Replica, SyncScope};
-use crate::manifest::{HooksConfig, MANIFEST_FILE, SyncPathFilter, ValidatedManifest};
+use crate::manifest::{MANIFEST_FILE, SyncPathFilter, ValidatedManifest};
 use crate::notify::{Urgency, notify_once_per_state};
 use crate::registry::{AcceptedManifest, LenientManifestLoad, Registry, RegistryEntry, now_unix};
 use crate::ssh::{EntryKinds, RemoteTransport, list_local_tree};
 use crate::status::{
-    ConflictRecord, FolderState, MassDeleteRecord, ProbeStamp, SyncOutcome, UnpushedWorkState,
-    acquire_state_lock, read_status, record_remote_offline,
+    ConflictRecord, FolderState, LOCK_SKIP_ALERT, MassDeleteRecord, ProbeStamp, SyncOutcome,
+    UnpushedWorkState, acquire_state_lock, read_status, record_remote_offline,
 };
-use crate::unison::{self, ApplySummary, GuardedSyncResult, PlannedAction, SyncDirection};
+use crate::unison::{
+    self, ApplySummary, GuardedSyncResult, PlannedAction, SyncDirection, UnisonRun,
+};
 
 const SECONDS_PER_DAY: u64 = 86_400;
 
@@ -41,6 +44,8 @@ const SECONDS_PER_DAY: u64 = 86_400;
 pub struct SyncOptions {
     pub if_online: bool,
     pub allow_mass_delete: bool,
+    /// The user has checked the databases that [`FolderState::leftover_logs`] blocks the folder for.
+    pub databases_checked: bool,
     pub no_notify: bool,
 }
 
@@ -54,6 +59,11 @@ pub struct FolderSyncReport {
     pub conflicts: Vec<ConflictRecord>,
     pub mass_delete: Option<MassDeleteRecord>,
     pub error: Option<String>,
+    /// Why the folder was skipped, or a problem that did not stop the sync.
+    pub warning: Option<String>,
+    /// A problem with the app's hooks or databases, such as a failed `start`. Also part of `error`.
+    pub hook_problem: Option<String>,
+    pub consecutive_lock_skips: u32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -344,14 +354,42 @@ pub fn enroll_folder(
     let server = replicas.list(ReplicaSide::Server)?;
     let GitPlan { scope, unpushed } = git_folder.plan(&laptop, &server)?;
 
-    let summary = unison::run_enroll(
-        &cfg.unison_command,
-        &accepted.path,
-        &accepted.rel_home,
-        &transport,
-        &scope,
-        &validated.unison_ignores_os(),
-    )?;
+    let databases = databases_in(&validated, &scope, [&laptop, &server]);
+    let mut report = GuardReport::default();
+    let result = with_app_guard(
+        cfg,
+        &accepted.folder_id,
+        &replicas,
+        &databases,
+        &mut report,
+        |guard| {
+            replicas.ensure_databases_settled(cfg, ReplicaSide::Laptop, &scope, &databases)?;
+            unison::run_enroll(&UnisonRun {
+                unison_cmd: &cfg.unison_command,
+                local_root: &accepted.path,
+                rel_home: &accepted.rel_home,
+                transport: &transport,
+                server_name: cfg.remote_name(),
+                scope: &scope,
+                ignores: &validated.unison_ignores_os(),
+                guard,
+            })
+        },
+    );
+    let problem = report.problem();
+    let summary = match (result, &problem) {
+        (Err(err), Some(problem)) => {
+            if !report.leftover_logs.is_empty() {
+                let _lock = acquire_state_lock(&state_dir)?;
+                if let Some(mut state) = FolderState::load(&state_dir, &accepted.folder_id)? {
+                    state.leftover_logs = report.leftover_logs;
+                    state.save(&state_dir)?;
+                }
+            }
+            return Err(SyncError::refused(format!("{}; {problem}", err.detail())));
+        }
+        (result, _) => result?,
+    };
 
     let _lock = acquire_state_lock(&state_dir)?;
     commit_acceptance(cfg, &accepted)?;
@@ -365,7 +403,8 @@ pub fn enroll_folder(
     let incomplete = summary.incomplete_reason();
     state.enrolled = incomplete.is_none() || was_enrolled;
     state.last_sync_at = Some(now_unix());
-    state.outcome = if incomplete.is_some() {
+    state.error = join_problems([incomplete, problem.clone()]);
+    state.outcome = if state.error.is_some() {
         SyncOutcome::Error
     } else {
         SyncOutcome::Ok
@@ -376,9 +415,22 @@ pub fn enroll_folder(
     state.conflicts.clear();
     state.mass_delete = None;
     state.unpushed_work = unpushed;
-    state.error = incomplete;
+    state.leftover_logs.clone_from(&report.leftover_logs);
+    state.consecutive_lock_skips = 0;
     state.save(&state_dir)?;
-    Ok((accepted, summary))
+    match join_problems([problem, report.warning()]) {
+        Some(problem) => Err(SyncError::refused(format!(
+            "'{}' was copied to the control center, but {problem}",
+            accepted.folder_id
+        ))),
+        None => Ok((accepted, summary)),
+    }
+}
+
+/// One text for all problems there are, if any.
+fn join_problems(problems: [Option<String>; 2]) -> Option<String> {
+    let problems: Vec<String> = problems.into_iter().flatten().collect();
+    (!problems.is_empty()).then(|| problems.join("; "))
 }
 
 /// Runs bidirectional sync for selected folders (or all enrolled folders when empty).
@@ -409,16 +461,10 @@ pub fn sync_folders(
         .collect();
     if selected.is_empty() {
         for (path, err) in damaged {
-            reports.push(FolderSyncReport {
-                folder_id: path.display().to_string(),
-                outcome: SyncOutcome::Error,
-                transferred: 0,
-                skipped: 0,
-                failed: 0,
-                conflicts: Vec::new(),
-                mass_delete: None,
-                error: Some(format!("damaged accepted manifest: {err}")),
-            });
+            reports.push(FolderSyncReport::failed(
+                &path.display().to_string(),
+                format!("damaged accepted manifest: {err}"),
+            ));
         }
     }
 
@@ -494,7 +540,12 @@ struct SyncStateUpdate {
     conflicts: Vec<ConflictRecord>,
     mass_delete: Option<MassDeleteRecord>,
     unpushed_work: Vec<UnpushedWorkState>,
+    leftover_logs: Vec<String>,
     error: Option<String>,
+    consecutive_lock_skips: u32,
+    /// Only reported, not saved.
+    warning: Option<String>,
+    guard_report: GuardReport,
 }
 
 /// Reloads the latest `FolderState` under `.state.lock`, applies only sync-owned fields
@@ -517,7 +568,9 @@ fn save_sync_state_locked(
     latest.conflicts.clone_from(&update.conflicts);
     latest.mass_delete.clone_from(&update.mass_delete);
     latest.unpushed_work.clone_from(&update.unpushed_work);
+    latest.leftover_logs.clone_from(&update.leftover_logs);
     latest.error.clone_from(&update.error);
+    latest.consecutive_lock_skips = update.consecutive_lock_skips;
     latest.save(state_dir)
 }
 
@@ -532,6 +585,9 @@ impl FolderSyncReport {
             conflicts: Vec::new(),
             mass_delete: None,
             error: Some(error),
+            warning: None,
+            hook_problem: None,
+            consecutive_lock_skips: 0,
         }
     }
 }
@@ -595,7 +651,11 @@ fn sync_one_folder(
         conflicts: initial_state.conflicts,
         mass_delete: initial_state.mass_delete,
         unpushed_work: initial_state.unpushed_work,
+        leftover_logs: initial_state.leftover_logs,
         error: initial_state.error,
+        consecutive_lock_skips: 0,
+        warning: None,
+        guard_report: GuardReport::default(),
     };
 
     let mut run_conflicts = Vec::new();
@@ -608,15 +668,38 @@ fn sync_one_folder(
         &mut run_conflicts,
         opts,
     ) {
-        update.last_sync_at = Some(now_unix());
-        update.outcome = if matches!(err, SyncError::MassDeleteBlocked { .. }) {
-            SyncOutcome::MassDeleteBlocked
+        let detail = err.detail();
+        if matches!(err, SyncError::FolderBusy { .. }) {
+            // Nothing ran, so the last sync's results still stand.
+            update.outcome = SyncOutcome::LockSkipped;
+            update.consecutive_lock_skips = initial_state.consecutive_lock_skips.saturating_add(1);
+            update.warning = Some(detail);
         } else {
-            // Clear stale mass-delete alert so new errors are surfaced and notified.
-            update.mass_delete = None;
-            SyncOutcome::Error
-        };
-        update.error = Some(err.detail());
+            update.last_sync_at = Some(now_unix());
+            update.outcome = if matches!(err, SyncError::MassDeleteBlocked { .. }) {
+                SyncOutcome::MassDeleteBlocked
+            } else {
+                // Clear stale mass-delete alert so new errors are surfaced and notified.
+                update.mass_delete = None;
+                SyncOutcome::Error
+            };
+            update.error = Some(detail);
+        }
+    }
+    if !update.guard_report.leftover_logs.is_empty() {
+        update
+            .leftover_logs
+            .clone_from(&update.guard_report.leftover_logs);
+    }
+    let hook_problem = update.guard_report.problem();
+    if let Some(problem) = &hook_problem {
+        if update.outcome == SyncOutcome::LockSkipped {
+            update.error = update.warning.take();
+        }
+        if update.outcome != SyncOutcome::MassDeleteBlocked {
+            update.outcome = SyncOutcome::Error;
+        }
+        update.error = join_problems([update.error.take(), Some(problem.clone())]);
     }
 
     if let Err(save_err) = save_sync_state_locked(state_dir, &accepted, &update) {
@@ -628,6 +711,11 @@ fn sync_one_folder(
         });
     }
 
+    if update.outcome == SyncOutcome::LockSkipped {
+        // Kept in the folder's state, but this run did not fail.
+        update.error = None;
+        update.mass_delete = None;
+    }
     FolderSyncReport {
         folder_id: accepted.folder_id,
         outcome: update.outcome,
@@ -637,6 +725,9 @@ fn sync_one_folder(
         conflicts: run_conflicts,
         mass_delete: update.mass_delete,
         error: update.error,
+        warning: update.warning,
+        hook_problem,
+        consecutive_lock_skips: update.consecutive_lock_skips,
     }
 }
 
@@ -694,6 +785,13 @@ fn sync_one_inner(
         .conflicts
         .retain(|c| fs::symlink_metadata(&c.discarded_path).is_ok());
 
+    if opts.databases_checked {
+        update.leftover_logs.clear();
+    }
+    if let Some(problem) = leftover_logs_problem(&update.leftover_logs) {
+        return Err(SyncError::refused(problem));
+    }
+
     let ignores = validated.unison_ignores_os();
     let now = now_unix();
     let replicas = ReplicaScope {
@@ -708,58 +806,89 @@ fn sync_one_inner(
     let GitPlan { scope, unpushed } =
         git_folder(cfg, accepted, transport).plan(&laptop, &server)?;
     update.unpushed_work = unpushed;
-    let guard = (!opts.allow_mass_delete).then(|| MassDeleteGuard {
+    let databases = databases_in(&validated, &scope, [&laptop, &server]);
+    let mass_delete_guard = (!opts.allow_mass_delete).then(|| MassDeleteGuard {
         replicas,
         scope: &scope,
         baseline: GuardBaseline::new(laptop, server),
     });
 
-    let result = unison::sync_with_guard(
-        &cfg.unison_command,
-        &accepted.path,
-        &accepted.rel_home,
-        transport,
-        &scope,
-        &ignores,
-        |actions| {
-            if let Some(guard) = &guard
-                && let Some(md) = guard.check(cfg, actions)?
-            {
-                update.mass_delete = Some(md.clone());
-                return Err(SyncError::MassDeleteBlocked {
-                    folder: accepted.folder_id.clone(),
-                    side: md.side,
-                    delete_count: md.delete_count,
-                    total_count: md.total_count,
-                });
-            }
+    let mut report = GuardReport::default();
+    let result = with_app_guard(
+        cfg,
+        &accepted.folder_id,
+        &replicas,
+        &databases,
+        &mut report,
+        |app_guard| {
+            unison::sync_with_guard(
+                &UnisonRun {
+                    unison_cmd: &cfg.unison_command,
+                    local_root: &accepted.path,
+                    rel_home: &accepted.rel_home,
+                    transport,
+                    server_name: cfg.remote_name(),
+                    scope: &scope,
+                    ignores: &ignores,
+                    guard: app_guard,
+                },
+                |actions| {
+                    for side in [ReplicaSide::Laptop, ReplicaSide::Server] {
+                        replicas.ensure_databases_settled(cfg, side, &scope, &databases)?;
+                    }
+                    if let Some(guard) = app_guard {
+                        guard.ensure_databases_idle()?;
+                    }
+                    if let Some(guard) = &mass_delete_guard
+                        && let Some(md) = guard.check(cfg, actions)?
+                    {
+                        update.mass_delete = Some(md.clone());
+                        return Err(SyncError::MassDeleteBlocked {
+                            folder: accepted.folder_id.clone(),
+                            side: md.side,
+                            delete_count: md.delete_count,
+                            total_count: md.total_count,
+                        });
+                    }
 
-            let new_conflicts =
-                save_conflict_copies(state_dir, &accepted.folder_id, &accepted.path, actions, now)?;
-            if !new_conflicts.is_empty() {
-                run_conflicts.clone_from(&new_conflicts);
-                update.conflicts = new_conflicts;
-                // Persist backup records immediately under lock so a mid-apply failure keeps them.
-                let _ = save_sync_state_locked(state_dir, accepted, update);
-            }
-            Ok(())
+                    let new_conflicts = save_conflict_copies(
+                        state_dir,
+                        &accepted.folder_id,
+                        &accepted.path,
+                        actions,
+                        now,
+                    )?;
+                    if !new_conflicts.is_empty() {
+                        run_conflicts.clone_from(&new_conflicts);
+                        update.conflicts = new_conflicts;
+                        // Persist backup records immediately under lock so a mid-apply failure keeps them.
+                        let _ = save_sync_state_locked(state_dir, accepted, update);
+                    }
+                    Ok(())
+                },
+            )
         },
-    )?;
+    );
+    update.guard_report = report;
 
-    match result {
+    match result? {
         GuardedSyncResult::MissingArchive {
             inconsistent_single_side: true,
-        } => Err(SyncError::refused(format!(
-            "unison archive for '{}' is missing on only one host; inspect both hosts before re-enrolling (re-enroll overwrites the control center with the laptop's copy)",
-            accepted.folder_id,
-        ))),
+        } => {
+            return Err(SyncError::refused(format!(
+                "unison archive for '{}' is missing on only one host; inspect both hosts before re-enrolling (re-enroll overwrites the control center with the laptop's copy)",
+                accepted.folder_id,
+            )));
+        }
         GuardedSyncResult::MissingArchive {
             inconsistent_single_side: false,
-        } => Err(SyncError::refused(format!(
-            "no unison archive found on either host for '{}' (run `foldersync enroll --re-enroll {}` if the laptop's copy should be the truth)",
-            accepted.folder_id,
-            accepted.path.display()
-        ))),
+        } => {
+            return Err(SyncError::refused(format!(
+                "no unison archive found on either host for '{}' (run `foldersync enroll --re-enroll {}` if the laptop's copy should be the truth)",
+                accepted.folder_id,
+                accepted.path.display()
+            )));
+        }
         GuardedSyncResult::UpToDate => {
             update.last_sync_at = Some(now);
             update.outcome = SyncOutcome::Ok;
@@ -768,7 +897,6 @@ fn sync_one_inner(
             update.last_failed = 0;
             update.mass_delete = None;
             update.error = None;
-            Ok(())
         }
         GuardedSyncResult::Applied(summary) => {
             update.last_sync_at = Some(now);
@@ -792,9 +920,57 @@ fn sync_one_inner(
                 };
                 update.error = None;
             }
-            Ok(())
         }
     }
+    update.warning = update.guard_report.warning();
+    Ok(())
+}
+
+/// Databases on either host that this run may copy.
+fn databases_in(
+    manifest: &ValidatedManifest,
+    scope: &SyncScope,
+    replicas: [&Replica; 2],
+) -> BTreeSet<String> {
+    replicas
+        .into_iter()
+        .flat_map(|replica| &replica.files)
+        .filter(|rel| manifest.is_database(rel) && scope.contains(rel))
+        .cloned()
+        .collect()
+}
+
+/// Runs `sync` while the folder's app is kept away and `databases` are settled, if the manifest
+/// declares hooks. Whatever comes of `sync`, the app may run again before this returns.
+fn with_app_guard<T>(
+    cfg: &Config,
+    folder_id: &str,
+    replicas: &ReplicaScope<'_>,
+    databases: &BTreeSet<String>,
+    report: &mut GuardReport,
+    sync: impl FnOnce(Option<&ActiveGuard<'_>>) -> Result<T, SyncError>,
+) -> Result<T, SyncError> {
+    let Some(app) = &replicas.manifest.app_guard else {
+        return sync(None);
+    };
+    let run = discarded_dir_name(now_unix());
+    let guard = FolderGuard {
+        app,
+        laptop_root: replicas.local_root,
+        laptop_name: &cfg.local_host_name,
+        rel_home: replicas.rel_home,
+        transport: replicas.transport,
+        server_name: cfg.remote_name(),
+        databases,
+        state_dir: cfg.resolved_state_dir(),
+        discarded: discarded_dir(Path::new(""), folder_id).join(&run),
+        run,
+        retention_days: cfg.discarded_retention_days,
+    }
+    .start(report)?;
+    let result = sync(Some(&guard));
+    guard.finish(result.is_ok(), report);
+    result
 }
 
 fn git_folder<'a>(
@@ -899,6 +1075,31 @@ impl ReplicaScope<'_> {
                 .filter(|rel| rel.is_empty() || !filter.skips(rel))
                 .collect(),
         })
+    }
+
+    /// Fails if `side` holds a database that is not among `settled`: one created after the
+    /// listing the guard worked from, which may still have changes outside its main file.
+    fn ensure_databases_settled(
+        &self,
+        cfg: &Config,
+        side: ReplicaSide,
+        scope: &SyncScope,
+        settled: &BTreeSet<String>,
+    ) -> Result<(), SyncError> {
+        if self.manifest.raw.databases.sqlite.is_empty() {
+            return Ok(());
+        }
+        let replica = self.list(side)?;
+        let new = replica.files.iter().find(|rel| {
+            self.manifest.is_database(rel) && scope.contains(rel) && !settled.contains(*rel)
+        });
+        match new {
+            None => Ok(()),
+            Some(rel) => Err(SyncError::FolderBusy {
+                host: side.display_name(cfg),
+                reason: format!("database {rel} was just created"),
+            }),
+        }
     }
 }
 
@@ -1081,11 +1282,7 @@ fn save_conflict_copies(
     if losing.is_empty() {
         return Ok(Vec::new());
     }
-    let subsec_nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.subsec_nanos());
-    let discarded_root =
-        discarded_dir(state_dir, folder_id).join(format!("{timestamp}-{subsec_nanos:09}"));
+    let discarded_root = discarded_dir(state_dir, folder_id).join(discarded_dir_name(timestamp));
     ensure_private_dir(state_dir)?;
     ensure_private_dir(&discarded_root)?;
 
@@ -1319,7 +1516,15 @@ fn build_sync_notification(reports: &[FolderSyncReport]) -> (Option<String>, Str
     let mut critical = false;
 
     for r in reports {
-        if let Some(md) = &r.mass_delete {
+        if r.outcome == SyncOutcome::LockSkipped {
+            if r.consecutive_lock_skips >= LOCK_SKIP_ALERT {
+                parts.push(format!(
+                    "{}: skipped {} times in a row because its app keeps running",
+                    r.folder_id, r.consecutive_lock_skips
+                ));
+                fp_parts.push(format!("busy:{}", r.folder_id));
+            }
+        } else if let Some(md) = &r.mass_delete {
             critical = true;
             parts.push(format!(
                 "{}: stopped (would delete {}/{} files on {})",
@@ -1344,6 +1549,16 @@ fn build_sync_notification(reports: &[FolderSyncReport]) -> (Option<String>, Str
         } else if let Some(err) = &r.error {
             parts.push(format!("{}: sync error ({err})", r.folder_id));
             fp_parts.push(format!("err:{}:{err}", r.folder_id));
+        } else if let Some(warning) = &r.warning {
+            parts.push(format!("{}: {warning}", r.folder_id));
+            fp_parts.push(format!("warn:{}:{warning}", r.folder_id));
+        }
+        let shows_error = r.mass_delete.is_none() && r.conflicts.is_empty();
+        if let Some(problem) = &r.hook_problem
+            && !shows_error
+        {
+            parts.push(format!("{}: {problem}", r.folder_id));
+            fp_parts.push(format!("hook:{}:{problem}", r.folder_id));
         }
     }
     if parts.is_empty() {
@@ -1405,6 +1620,14 @@ pub fn write_discarded_diff(
         &read_preview_text(&current_path),
         rel_path,
     )
+}
+
+/// Name of a new directory for what a sync at `timestamp` discards.
+fn discarded_dir_name(timestamp: u64) -> String {
+    let subsec_nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    format!("{timestamp}-{subsec_nanos:09}")
 }
 
 fn parse_discarded_dir_key(name: &str) -> Option<(u64, u32)> {
@@ -1739,18 +1962,11 @@ fn resolve_sync_targets(
     Ok((chosen, damaged))
 }
 
-/// Fails closed on manifest features whose sync support is not implemented yet (#7).
+/// Fails closed on groups, which sync cannot handle yet (#7).
 fn ensure_manifest_supported(manifest: &ValidatedManifest) -> Result<(), SyncError> {
-    if !manifest.raw.databases.sqlite.is_empty()
-        || manifest
-            .raw
-            .hooks
-            .as_ref()
-            .is_some_and(HooksConfig::has_mechanism)
-        || manifest.raw.group.is_some()
-    {
+    if manifest.raw.group.is_some() {
         return Err(SyncError::refused(
-            "manifests declaring [databases], [hooks], or [group] cannot be enrolled or synced yet (locks/hooks/SQLite support is tracked in #7)",
+            "manifests declaring [group] cannot be enrolled or synced yet (tracked in #7)",
         ));
     }
     Ok(())
@@ -1886,6 +2102,25 @@ mod tests {
         DestructiveTargets::for_side(ReplicaSide::Laptop, actions)
             .affected(side_files)
             .0
+    }
+
+    #[test]
+    fn a_hook_problem_is_notified_beside_a_blocked_deletion() {
+        let mut report = FolderSyncReport::failed("app", "blocked; start failed".to_owned());
+        report.outcome = SyncOutcome::MassDeleteBlocked;
+        report.mass_delete = Some(MassDeleteRecord {
+            side: "laptop".to_owned(),
+            delete_count: 9,
+            total_count: 10,
+            sample_paths: Vec::new(),
+            at: 0,
+        });
+        report.hook_problem = Some("start failed".to_owned());
+        let (summary, _, _) = build_sync_notification(&[report]);
+        assert_eq!(
+            summary.as_deref(),
+            Some("app: stopped (would delete 9/10 files on laptop); app: start failed")
+        );
     }
 
     #[test]

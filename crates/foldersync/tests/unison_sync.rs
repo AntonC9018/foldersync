@@ -752,7 +752,7 @@ plugin = "report"
         String::from_utf8_lossy(&collide_res.stderr)
     );
 
-    // Greptile G4: manifests with `[databases]` / `[hooks]` must fail closed on `enroll` until #7.
+    // Hooks cannot guard a control center that is only a local directory, so enrolling must fail.
     let db_folder = laptop_home.join("apps/DbApp");
     fs::create_dir_all(&db_folder).unwrap();
     fs::write(
@@ -763,7 +763,7 @@ plugin = "report"
     let db_enr = run_cli(&["enroll", db_folder.to_str().unwrap()]);
     assert!(!db_enr.status.success());
     assert!(
-        String::from_utf8_lossy(&db_enr.stderr).contains("#7"),
+        String::from_utf8_lossy(&db_enr.stderr).contains("over SSH"),
         "{}",
         String::from_utf8_lossy(&db_enr.stderr)
     );
